@@ -24,7 +24,7 @@ WAN_IF=${WAN_IF:-$(ip route show default | awk '{print $5; exit}')}
 # route, so moving to a new router needs no edit here (a fixed 192.168.0.0/24
 # locked the LAN out when the network moved to 10.123.1.0/24). Checked before
 # either chain is touched, so a miss leaves the current rules in place.
-LAN_CIDR=${LAN_CIDR:-$(ip -4 route show dev "$WAN_IF" proto kernel scope link | awk '{print $1; exit}')}
+LAN_CIDR=${LAN_CIDR:-$(ip -4 route show dev "$WAN_IF" proto kernel scope link 2>/dev/null | awk '{print $1; exit}' || true)}
 [ -n "$LAN_CIDR" ] || { echo "no IPv4 subnet on $WAN_IF - set LAN_CIDR" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 
