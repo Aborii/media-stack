@@ -2,7 +2,7 @@
 // now, what is ready, what is sitting out a retry delay, what is still giving
 // Bazarr time, and what failed.
 import type { Item } from '../store.ts';
-import { actions, ago, button, clock, esc, itemLink, liveMark, page, pageHeader } from './layout.ts';
+import { actions, ago, button, clock, esc, itemLink, liveMark, moveOps, page, pageHeader } from './layout.ts';
 import { renderNodes } from './overview.ts';
 import type { View } from './view.ts';
 
@@ -25,9 +25,10 @@ function movers(i: Item, n: number, last: boolean): string {
     ['down', '\u2193', 'One down'],
     ['bottom', '\u2913', 'To the bottom'],
   ];
+  const allowed = moveOps(n === 0, last);
   return `<span class="movers">${ops
     .map(([op, sign, title]) =>
-      (n === 0 && (op === 'top' || op === 'up')) || (last && (op === 'down' || op === 'bottom'))
+      !allowed.includes(op)
         ? `<span class="btn ghost" aria-hidden="true">${sign}</span>`
         : button(i.key, op, sign, '/queue', 'mv').replace('<button class="btn mv">', `<button class="btn mv" title="${title}" aria-label="${title}">`),
     )

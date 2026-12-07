@@ -4,7 +4,7 @@
 import type { Subtitle } from '../bazarr.ts';
 import { ARABIC_STATUSES, type ArabicStatus, type StatusCounts } from '../library.ts';
 import type { NodeState } from '../nodes.ts';
-import { EXCLUDED_NOTE, type Item, type State } from '../store.ts';
+import { EXCLUDED_NOTE, MARK_REFUSED_OPS, type Item, type State } from '../store.ts';
 import type { View } from './view.ts';
 
 export function esc(text: unknown): string {
@@ -119,14 +119,37 @@ export function button(key: string, op: string, label: string, back: string, kin
   return `<form method="post" action="/action" class="inline"><input type="hidden" name="key" value="${esc(key)}"><input type="hidden" name="op" value="${esc(op)}"><input type="hidden" name="back" value="${esc(back)}"><button class="btn${kind ? ` ${kind}` : ''}">${esc(label)}</button></form>`;
 }
 
-export function actions(item: Item, back: string): string {
-  const ops: [string, string, string][] = [];
-  if (item.state === 'waiting' || item.state === 'eligible') ops.push(['now', 'Translate now', '']);
-  if (item.state === 'failed') ops.push(['retry', 'Retry', 'primary']);
-  if (['waiting', 'eligible', 'failed', 'no_source'].includes(item.state)) ops.push(['skip', 'Skip', '']);
+// Moving a ready item by hand: the ends leave out the moves that would do nothing.
+export function moveOps(first: boolean, last: boolean): string[] {
+  return ['top', 'up', 'down', 'bottom'].filter((op) => !(first && (op === 'top' || op === 'up')) && !(last && (op === 'down' || op === 'bottom')));
+}
+
+// The ops an item offers right now, for the page's buttons and the API alike.
+// `place` is where a ready item sits in the queue, for the moves; `marked`
+// is whether its show or film is marked not to translate.
+export function itemOps(item: Item, opts: { marked: boolean; place?: { first: boolean; last: boolean } }): string[] {
+  const ops: string[] = [];
+  if (item.state === 'waiting' || item.state === 'eligible') ops.push('now');
+  if (item.state === 'failed') ops.push('retry');
+  if (['waiting', 'eligible', 'failed', 'no_source'].includes(item.state)) ops.push('skip');
   // One set aside by its show's or film's mark comes back by lifting the mark.
-  if (item.state === 'skipped' && item.note !== EXCLUDED_NOTE) ops.push(['unskip', 'Undo skip', '']);
-  return ops.length ? `<span class="acts">${ops.map(([op, label, kind]) => button(item.key, op, label, back, kind)).join('')}</span>` : '';
+  if (item.state === 'skipped' && item.note !== EXCLUDED_NOTE) ops.push('unskip');
+  if (item.state === 'done') ops.push('again');
+  if (opts.place) ops.push(...moveOps(opts.place.first, opts.place.last));
+  return opts.marked ? ops.filter((op) => !MARK_REFUSED_OPS.includes(op)) : ops;
+}
+
+// The row buttons; "translate again" and the moves have their own places.
+const ACTION_BUTTONS: Record<string, [string, string]> = {
+  now: ['Translate now', ''],
+  retry: ['Retry', 'primary'],
+  skip: ['Skip', ''],
+  unskip: ['Undo skip', ''],
+};
+
+export function actions(item: Item, back: string): string {
+  const ops = itemOps(item, { marked: false }).filter((op) => Object.hasOwn(ACTION_BUTTONS, op));
+  return ops.length ? `<span class="acts">${ops.map((op) => button(item.key, op, ACTION_BUTTONS[op][0], back, ACTION_BUTTONS[op][1])).join('')}</span>` : '';
 }
 
 // The button that marks a show ("series:<id>") or film ("movie:<id>") not to

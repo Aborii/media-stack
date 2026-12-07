@@ -69,6 +69,10 @@ export type LogLine = { at: number; message: string };
 // episode the owner skipped on its own stays skipped.
 export const EXCLUDED_NOTE = 'not translated: you marked it so';
 
+// The item ops that would put back in the queue an item whose show or film is
+// marked not to translate: the worker refuses them, and nothing offers them.
+export const MARK_REFUSED_OPS: readonly string[] = ['now', 'retry', 'unskip', 'again', 'top', 'up'];
+
 // Columns added after the first release, so a database made before them gains
 // them at start. Each is nullable or has a default, so old rows need nothing.
 const ADDED_COLUMNS: [string, string][] = [
@@ -371,6 +375,15 @@ export class Store {
     return this.db
       .prepare(`SELECT * FROM items WHERE state = 'done' AND finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT ?`)
       .all(limit) as Item[];
+  }
+
+  // Items the owner skipped one by one, the most recently skipped first, and
+  // how many there are. Not the ones a show's or film's mark set aside.
+  skippedByOwner(limit: number): { items: Item[]; total: number } {
+    const where = `state = 'skipped' AND (note IS NULL OR note != ?)`;
+    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM items WHERE ${where}`).get(EXCLUDED_NOTE) as { n: number }).n);
+    const items = this.db.prepare(`SELECT * FROM items WHERE ${where} ORDER BY updated_at DESC LIMIT ?`).all(EXCLUDED_NOTE, limit) as Item[];
+    return { items, total };
   }
 
   // Eligible items sitting out a retry delay, the soonest first.

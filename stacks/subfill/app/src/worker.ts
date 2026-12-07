@@ -13,7 +13,7 @@ import { extractEmbedded, INSIDE_REASON, NoTextTrack, type InsideReason } from '
 import { Unavailable } from './errors.ts';
 import { OllamaCrash } from './ollama.ts';
 import { checkAligned, cleanStyled, markRtl, parseSrt, rebuild, segmentsOf, serializeSrt } from './srt.ts';
-import { EXCLUDED_NOTE, type Item, type State, type Store } from './store.ts';
+import { EXCLUDED_NOTE, MARK_REFUSED_OPS, type Item, type State, type Store } from './store.ts';
 import { languageOf, translateAll, type Generate, type Language } from './translate.ts';
 
 export const MARKER = 'machine';
@@ -451,11 +451,11 @@ export class Worker {
     return null;
   }
 
-  // Owner actions from the page.
+  // Owner actions from the page and the API.
   act(key: string, op: string): string | null {
     const item = this.store.get(key);
     if (!item) return 'no such item';
-    if (['now', 'retry', 'unskip', 'again', 'top', 'up'].includes(op) && this.store.isItemMarked(key)) {
+    if (MARK_REFUSED_OPS.includes(op) && this.store.isItemMarked(key)) {
       return 'its show or film is marked not to translate; lift the mark first';
     }
     const ok = (() => {
