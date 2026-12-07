@@ -69,6 +69,10 @@ export type LogLine = { at: number; message: string };
 // episode the owner skipped on its own stays skipped.
 export const EXCLUDED_NOTE = 'not translated: you marked it so';
 
+// The item ops that would put back in the queue an item whose show or film is
+// marked not to translate: the worker refuses them, and nothing offers them.
+export const MARK_REFUSED_OPS: readonly string[] = ['now', 'retry', 'unskip', 'again', 'top', 'up'];
+
 // Columns added after the first release, so a database made before them gains
 // them at start. Each is nullable or has a default, so old rows need nothing.
 const ADDED_COLUMNS: [string, string][] = [
@@ -291,6 +295,14 @@ export class Store {
       .all(now, now, limit) as Item[];
   }
 
+  // Where a ready item sits in the queue (1 is next), and how many are ready;
+  // null when it is not ready.
+  readyPlace(key: string, now: number): { place: number; total: number } | null {
+    const order = this.readyOrder(now);
+    const at = order.findIndex((r) => r.key === key);
+    return at < 0 ? null : { place: at + 1, total: order.length };
+  }
+
   // The ready items the queue page shows, in their order, for moving by hand.
   private readyOrder(now: number): { key: string; priority: number }[] {
     return this.db
@@ -373,7 +385,21 @@ export class Store {
       .all(limit) as Item[];
   }
 
+  // Items the owner skipped one by one, the most recently skipped first, and
+  // how many there are. Not the ones a show's or film's mark set aside.
+  skippedByOwner(limit: number): { items: Item[]; total: number } {
+    const where = `state = 'skipped' AND (note IS NULL OR note != ?)`;
+    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM items WHERE ${where}`).get(EXCLUDED_NOTE) as { n: number }).n);
+    const items = this.db.prepare(`SELECT * FROM items WHERE ${where} ORDER BY updated_at DESC LIMIT ?`).all(EXCLUDED_NOTE, limit) as Item[];
+    return { items, total };
+  }
+
   // Eligible items sitting out a retry delay, the soonest first.
+  // How many are waiting on a retry: the same condition retrying() lists by.
+  retryingCount(now: number): number {
+    return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM items WHERE state = 'eligible' AND eligible_at > ?`).get(now) as { n: number }).n);
+  }
+
   retrying(now: number, limit: number): Item[] {
     return this.db
       .prepare(`SELECT * FROM items WHERE state = 'eligible' AND eligible_at > ? ORDER BY eligible_at ASC LIMIT ?`)

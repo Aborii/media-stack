@@ -13,7 +13,7 @@ import { extractEmbedded, INSIDE_REASON, NoTextTrack, type InsideReason } from '
 import { Unavailable } from './errors.ts';
 import { OllamaCrash } from './ollama.ts';
 import { checkAligned, cleanStyled, markRtl, parseSrt, rebuild, segmentsOf, serializeSrt } from './srt.ts';
-import { EXCLUDED_NOTE, type Item, type State, type Store } from './store.ts';
+import { EXCLUDED_NOTE, MARK_REFUSED_OPS, type Item, type State, type Store } from './store.ts';
 import { languageOf, translateAll, type Generate, type Language } from './translate.ts';
 
 export const MARKER = 'machine';
@@ -451,18 +451,23 @@ export class Worker {
     return null;
   }
 
-  // Owner actions from the page.
+  // Owner actions from the page and the API.
   act(key: string, op: string): string | null {
     const item = this.store.get(key);
     if (!item) return 'no such item';
-    if (['now', 'retry', 'unskip', 'again', 'top', 'up'].includes(op) && this.store.isItemMarked(key)) {
+    if (MARK_REFUSED_OPS.includes(op) && this.store.isItemMarked(key)) {
       return 'its show or film is marked not to translate; lift the mark first';
     }
     const ok = (() => {
       switch (op) {
         case 'now':
-          // To the top of the queue, waiting for Bazarr or not.
-          return this.store.move(key, ['waiting', 'eligible'], 'eligible', { eligible_at: this.now() }) && this.store.place(key, 'top', this.now());
+          // To the top of the queue, waiting for Bazarr or not. An episode
+          // sharing its video with one being translated is ready now but
+          // cannot be placed: it is done when that one is, so moving it is
+          // the whole of what was asked, not a refusal.
+          if (!this.store.move(key, ['waiting', 'eligible'], 'eligible', { eligible_at: this.now() })) return false;
+          this.store.place(key, 'top', this.now());
+          return true;
         case 'top':
         case 'up':
         case 'down':

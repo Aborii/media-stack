@@ -10,15 +10,17 @@
 // /login and /logout are passed through to it. If the gate cannot be reached
 // the page stays closed rather than open.
 //
-// /api is for Malak, which asks the owner whether to wake the PC. It takes a
-// bearer token (SUBFILL_API_TOKEN) instead of a session, and is off when the
-// token is not set.
+// /api is for Malak, which asks the owner whether to wake the PC, and offers
+// the page's controls in chat: the queue and the shows to read, and the same
+// item, show and node actions as the page's buttons. It takes a bearer token
+// (SUBFILL_API_TOKEN) instead of a session, and is off when the token is not
+// set.
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { LibraryStore } from './library.ts';
 import { fileFor, loadPair, type SubtitleDeps } from './subtitles.ts';
-import type { Store } from './store.ts';
-import { esc, page, problemPage, renderSideNodes } from './views/layout.ts';
+import type { Item, State, Store } from './store.ts';
+import { canGoFirst, esc, GROUPS, itemOps, page, problemPage, renderSideNodes, sum } from './views/layout.ts';
 import { renderActivity, renderItem, renderItems, renderMovies } from './views/lists.ts';
 import { renderKpis, renderNodes, renderOverview } from './views/overview.ts';
 import { renderQueue } from './views/queue.ts';
@@ -67,12 +69,113 @@ export function summary(deps: WebDeps): Record<string, unknown> {
     nodes: deps.status().nodes.map((n) => ({
       name: n.name,
       state: n.state,
+      // Paused by the owner: a node still finishing its item says 'working'
+      // until it is done, so the state alone does not tell.
+      paused: n.paused,
       current: n.current ? { title: n.current.title, done: n.current.done, total: n.current.total } : null,
       // When its Ollama last answered, or null if it never has (a PC whose
       // subtitle Ollama is not installed yet): Malak asks only for one that has.
       lastSeen: n.lastSeen,
     })),
   };
+}
+
+// The item ops /api/item takes, and the show ops /api/show takes.
+const ITEM_OPS = ['now', 'top', 'up', 'down', 'bottom', 'retry', 'skip', 'unskip', 'again'];
+const SHOW_OPS = ['now', 'exclude', 'include'];
+
+type QueueEntry = { key: string; title: string; state: State; note: string | null; seriesId: number | null; at: number; ops: string[] };
+
+// The queue for Malak, list by list as the queue page shows it, each item
+// with the ops it offers right now. `at` is when it is ready for the ready,
+// retrying and waiting ones, when it last changed for the failed and skipped,
+// and when it finished for the done.
+function entryOf(deps: WebDeps, i: Item, at: number, place?: { first: boolean; last: boolean }): QueueEntry {
+  return {
+    key: i.key,
+    title: i.title,
+    state: i.state,
+    note: i.note,
+    seriesId: i.series_id,
+    at,
+    ops: itemOps(i, { marked: deps.store.isItemMarked(i.key), place }),
+  };
+}
+
+export function queueJson(deps: WebDeps, limit: number): Record<string, unknown> {
+  const now = (deps.now ?? Date.now)();
+  const { store } = deps;
+  const counts = store.counts();
+  const readyTotal = store.readyCount(now);
+  const entry = (i: Item, at: number, place?: { first: boolean; last: boolean }) => entryOf(deps, i, at, place);
+  // One more than asked for, to know whether the last one shown is the last ready.
+  const next = store.queue(now, limit + 1);
+  const ready = next.slice(0, limit).map((i, n) => entry(i, i.eligible_at, { first: n === 0, last: n === next.length - 1 }));
+  const skipped = store.skippedByOwner(limit);
+  return {
+    ready,
+    readyTotal,
+    retrying: store.retrying(now, limit).map((i) => entry(i, i.eligible_at)),
+    retryingTotal: store.retryingCount(now),
+    waiting: store.waitingSoonest(limit).map((i) => entry(i, i.eligible_at)),
+    waitingTotal: counts.waiting,
+    failed: store.inState('failed', limit).map((i) => entry(i, i.updated_at)),
+    failedTotal: counts.failed,
+    skipped: skipped.items.map((i) => entry(i, i.updated_at)),
+    skippedTotal: skipped.total,
+    done: store.recentlyFinished(limit).map((i) => entry(i, i.finished_at ?? i.updated_at)),
+    doneTotal: counts.done,
+  };
+}
+
+// One item for Malak, wherever it is: the list the queue would show it in,
+// and for a ready one its place, so a move far down the queue still finds it.
+// null when subfill does not track it.
+export function itemJson(deps: WebDeps, key: string): Record<string, unknown> | null {
+  const now = (deps.now ?? Date.now)();
+  const item = deps.store.get(key);
+  if (!item) return null;
+  const ready = item.state === 'eligible' ? deps.store.readyPlace(key, now) : null;
+  if (ready) {
+    return {
+      entry: entryOf(deps, item, item.eligible_at, { first: ready.place === 1, last: ready.place === ready.total }),
+      list: 'ready',
+      place: ready.place,
+      readyTotal: ready.total,
+    };
+  }
+  // An eligible item that is not ready is waiting on a retry, set aside by
+  // its show's mark, or 'blocked': sharing its video with one being
+  // translated, so it is done when that one is.
+  const list =
+    item.state !== 'eligible' ? item.state : item.eligible_at > now ? 'retrying' : deps.store.isItemMarked(key) ? 'marked' : 'blocked';
+  const at = ['retrying', 'waiting'].includes(list) ? item.eligible_at : list === 'done' ? (item.finished_at ?? item.updated_at) : item.updated_at;
+  return { entry: entryOf(deps, item, at), list };
+}
+
+// Every show for Malak, by title, with what is queued and what is missing.
+// `canGoFirst` is the page's rule for "translate this show now"
+// (views/layout.ts canGoFirst): something putFirst can move.
+export function showsJson(deps: WebDeps): Record<string, unknown> {
+  return {
+    shows: deps.library.shows().map((s) => ({
+      key: `series:${s.id}`,
+      title: s.title,
+      year: s.year,
+      episodes: s.episodes,
+      queued: sum(s.counts, GROUPS.queue),
+      missing: s.excluded ? 0 : sum(s.counts, GROUPS.needs),
+      excluded: s.excluded,
+      canGoFirst: canGoFirst(s),
+    })),
+  };
+}
+
+// The ?limit of /api/queue: 1 to 50, 10 when not given; null when it is not.
+function queueLimit(value: string | null): number | null {
+  if (value === null || value === '') return 10;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 50 ? n : null;
 }
 
 function readBody(req: IncomingMessage, limit: number): Promise<string> {
@@ -143,10 +246,21 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
     return { ok: false, redirect: safeBack(r.headers.get('x-login-redirect')) };
   }
 
-  async function api(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+  async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    const path = url.pathname;
     if (!deps.apiToken) return sendJson(res, 404, { error: 'the API is off: SUBFILL_API_TOKEN is not set' });
     if (!tokenMatches(req.headers.authorization, deps.apiToken)) return sendJson(res, 401, { error: 'wrong or missing token' });
     if (req.method === 'GET' && path === '/api/summary') return sendJson(res, 200, summary(deps));
+    if (req.method === 'GET' && path === '/api/queue') {
+      const limit = queueLimit(url.searchParams.get('limit'));
+      if (limit === null) return sendJson(res, 400, { error: 'limit must be a whole number from 1 to 50' });
+      return sendJson(res, 200, queueJson(deps, limit));
+    }
+    if (req.method === 'GET' && path === '/api/shows') return sendJson(res, 200, showsJson(deps));
+    if (req.method === 'GET' && path === '/api/item') {
+      const found = itemJson(deps, url.searchParams.get('key') ?? '');
+      return found ? sendJson(res, 200, found) : sendJson(res, 404, { error: 'no such item' });
+    }
     if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
     let parsed: unknown;
     try {
@@ -180,6 +294,24 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
       }
       return sendJson(res, 400, { error: 'answer must be "wake" or "later"' });
     }
+    // The same calls the page's buttons make; the worker logs each one.
+    const acted = (problem: string | null) => (problem ? sendJson(res, 409, { error: problem }) : sendJson(res, 200, { ok: true }));
+    if (path === '/api/item') {
+      if (typeof body.key !== 'string' || !body.key) return sendJson(res, 400, { error: 'key must be an item key' });
+      if (typeof body.op !== 'string' || !ITEM_OPS.includes(body.op)) return sendJson(res, 400, { error: `op must be one of ${ITEM_OPS.join(', ')}` });
+      return acted(deps.worker.act(body.key, body.op));
+    }
+    if (path === '/api/show') {
+      if (typeof body.key !== 'string' || !/^series:\d+$/.test(body.key)) return sendJson(res, 400, { error: 'key must be "series:<id>"' });
+      if (typeof body.op !== 'string' || !SHOW_OPS.includes(body.op)) return sendJson(res, 400, { error: `op must be one of ${SHOW_OPS.join(', ')}` });
+      const key = body.key;
+      return acted(body.op === 'now' ? deps.worker.showFirst(key, itemsOf(key)) : deps.worker.exclude(key, body.op === 'exclude', itemsOf(key)));
+    }
+    if (path === '/api/node') {
+      if (typeof body.name !== 'string' || !body.name) return sendJson(res, 400, { error: 'name must be a node name' });
+      if (typeof body.paused !== 'boolean') return sendJson(res, 400, { error: 'paused must be true or false' });
+      return acted(deps.setNodePaused(body.name, body.paused));
+    }
     return sendJson(res, 404, { error: 'no such route' });
   }
 
@@ -187,7 +319,7 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
     const url = new URL(req.url ?? '/', 'http://subfill.local');
     try {
       if (url.pathname === '/healthz') return send(res, 200, 'ok', { 'content-type': 'text/plain; charset=utf-8' });
-      if (url.pathname.startsWith('/api/')) return await api(req, res, url.pathname);
+      if (url.pathname.startsWith('/api/')) return await api(req, res, url);
       if (url.pathname.startsWith('/login') || url.pathname === '/logout') return await passToGate(req, res);
 
       let auth: Awaited<ReturnType<typeof signedIn>>;

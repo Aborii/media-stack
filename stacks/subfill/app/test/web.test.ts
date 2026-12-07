@@ -3,7 +3,8 @@ import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, test } from 'node:test';
 import { LibraryStore } from '../src/library.ts';
-import { Store } from '../src/store.ts';
+import { EXCLUDED_NOTE, Store, type Item } from '../src/store.ts';
+import { itemOps, moveOps } from '../src/views/layout.ts';
 import { esc, startWeb, type Status } from '../src/web.ts';
 
 // The page runs on a loopback port; the sign-in gate is a fake fetch, so
@@ -303,6 +304,48 @@ test('the API holds an item for the PC and lets it go', async () => {
   assert.equal((await call('/api/ask', { token: API_TOKEN })).status, 405);
 });
 
+test('the summary says a node is paused while it still finishes its item', async () => {
+  const r = await call('/api/summary', { token: API_TOKEN });
+  const { nodes } = JSON.parse(r.body) as { nodes: { name: string; state: string; paused: boolean }[] };
+  assert.deepEqual(nodes.map((n) => [n.name, n.state, n.paused]), [['mini', 'working', true], ['pc', 'offline', false]]);
+});
+
+test('one item is found wherever it is, with its place when it is ready', async () => {
+  const keys = ['ia', 'ib', 'ic', 'if', 'id'];
+  try {
+    put('ia', 'eligible', { priority: 3 });
+    put('ib', 'eligible', { priority: 2 });
+    put('ic', 'eligible', { priority: 1 });
+    put('if', 'failed', { note: 'boom', updated_at: 7_000 });
+    put('id', 'done', { finished_at: 9_000 });
+    const get = async (key: string) => JSON.parse((await call(`/api/item?key=${encodeURIComponent(key)}`, { token: API_TOKEN })).body);
+    const last = await get('ic');
+    assert.deepEqual([last.list, last.place, last.readyTotal, last.entry.ops], ['ready', 3, 3, ['now', 'skip', 'top', 'up']]);
+    // Ready in time but sharing its video with one being translated: it waits for that one, not for a retry.
+    put('it', 'translating', { video_path: '/data/shared.mkv' });
+    put('ish', 'eligible', { video_path: '/data/shared.mkv' });
+    put('ilater', 'eligible', { eligible_at: Date.now() + 3_600_000 });
+    try {
+      assert.equal((await get('ish')).list, 'blocked');
+      assert.equal((await get('ilater')).list, 'retrying');
+      const q = JSON.parse((await call('/api/queue', { token: API_TOKEN })).body) as QueueBody;
+      assert.deepEqual([q.retrying.map((e) => e.key), q.retryingTotal], [['ilater'], 1]);
+    } finally {
+      for (const k of ['it', 'ish', 'ilater']) store.remove(k);
+    }
+    const first = await get('ia');
+    assert.deepEqual([first.place, first.entry.ops], [1, ['now', 'skip', 'down', 'bottom']]);
+    const failed = await get('if');
+    assert.deepEqual([failed.list, failed.place, failed.entry.ops, failed.entry.at], ['failed', undefined, ['retry', 'skip'], 7_000]);
+    const done = await get('id');
+    assert.deepEqual([done.list, done.entry.ops, done.entry.at], ['done', ['again'], 9_000]);
+    assert.equal((await call('/api/item?key=nope', { token: API_TOKEN })).status, 404);
+    assert.equal((await call('/api/item?key=ia')).status, 401);
+  } finally {
+    for (const k of keys) store.remove(k);
+  }
+});
+
 test('a paused node that is still working says so, and offers Resume', async () => {
   const r = await call('/', { cookie: 'subfill_session=good' });
   assert.match(r.body, /pauses after this item/);
@@ -423,4 +466,259 @@ test('the Turn on button wakes the PC through the page, and a refusal shows why'
   const r = await call('/action', { method: 'POST', cookie: 'subfill_session=good', body: 'key=pc&op=pc-turn-on&back=%2F' });
   assert.equal(r.status, 409);
   assert.match(r.body, /not set up/);
+});
+
+// Items for the control API's tests, each with its own video, in a state.
+function put(key: string, state: Item['state'], extra: Partial<Item> = {}): void {
+  store.insert({ key, kind: 'episode', bazarr_id: 0, title: `T ${key}`, video_path: `/data/${key}.mkv`, source_path: null, source_lang: null, out_path: null, state, note: null, eligible_at: 0 });
+  const fields = Object.keys(extra);
+  if (fields.length) {
+    store.db.prepare(`UPDATE items SET ${fields.map((f) => `${f} = ?`).join(', ')} WHERE key = ?`).run(...fields.map((f) => (extra as Record<string, string | number | null>)[f]), key);
+  }
+}
+
+type Entry = { key: string; title: string; state: string; note: string | null; seriesId: number | null; at: number; ops: string[] };
+type QueueBody = Record<'ready' | 'retrying' | 'waiting' | 'failed' | 'skipped' | 'done', Entry[]> & Record<'readyTotal' | 'retryingTotal' | 'waitingTotal' | 'failedTotal' | 'skippedTotal', number>;
+
+test('the control API wants its token, and is off without one', async () => {
+  for (const [path, method] of [['/api/queue', 'GET'], ['/api/shows', 'GET'], ['/api/item', 'POST'], ['/api/show', 'POST'], ['/api/node', 'POST']]) {
+    assert.equal((await call(path, { method })).status, 401, path);
+    assert.equal((await call(path, { method, token: 'wrong' })).status, 401, path);
+    assert.equal((await call(path, { method, cookie: 'subfill_session=good' })).status, 401, path);
+  }
+  const off = startWeb({ store, library, worker: {} as never, status: () => status, setNodePaused: () => null, loginUrl: 'http://subfill-login:8000', fetcher: gate }, 0);
+  try {
+    await new Promise((r) => off.once('listening', r));
+    const port = (off.address() as AddressInfo).port;
+    const r = await new Promise<number>((resolve, reject) => {
+      const req = request(`http://127.0.0.1:${port}/api/queue`, { headers: { authorization: `Bearer ${API_TOKEN}` } });
+      req.on('response', (res) => (res.resume(), resolve(res.statusCode ?? 0)));
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(r, 404);
+  } finally {
+    off.close();
+  }
+  // The reads are GET only; the acts are POST only. GET /api/item reads one item.
+  assert.equal((await call('/api/show', { token: API_TOKEN })).status, 405);
+  assert.equal((await call('/api/item', { token: API_TOKEN })).status, 404);
+  assert.equal((await call('/api/queue', { method: 'POST', token: API_TOKEN, json: true, body: '{}' })).status, 404);
+});
+
+test('the queue lists each part in its order, with totals and the ops each item offers', async () => {
+  const later = Date.now() + 3_600_000;
+  store.setExcluded('series:50', true, []);
+  const keys = ['r1', 'r2', 'r3', 'retry1', 'wait1', 'wait2', 'fail1', 'failm', 'skip1', 'skip2', 'skipm', 'done1', 'done2', 'donem', 'waitm'];
+  try {
+    put('r1', 'eligible', { priority: 3, series_id: 7 });
+    put('r2', 'eligible', { priority: 2 });
+    put('r3', 'eligible', { priority: 1 });
+    put('retry1', 'eligible', { eligible_at: later, note: 'failed, will try again' });
+    put('wait1', 'waiting', { eligible_at: later + 2 });
+    put('wait2', 'waiting', { eligible_at: later + 1 });
+    put('fail1', 'failed', { note: 'boom', updated_at: 5_000 });
+    put('failm', 'failed', { series_id: 50, updated_at: 4_000 });
+    put('skip1', 'skipped', { note: 'skipped by you', updated_at: 1_000 });
+    put('skip2', 'skipped', { note: 'skipped by you', updated_at: 2_000 });
+    put('skipm', 'skipped', { note: EXCLUDED_NOTE, updated_at: 3_000 });
+    put('done1', 'done', { finished_at: 10_000 });
+    put('done2', 'done', { finished_at: 20_000 });
+    put('donem', 'done', { finished_at: 15_000, series_id: 50 });
+    put('waitm', 'waiting', { eligible_at: later + 3, series_id: 50 });
+
+    const r = await call('/api/queue', { token: API_TOKEN });
+    assert.equal(r.status, 200);
+    assert.match(String(r.headers['content-type']), /application\/json/);
+    const q = JSON.parse(r.body) as QueueBody;
+    // Ready, in the order the nodes take them: the first cannot go up, the last cannot go down.
+    assert.deepEqual(q.ready.map((e) => [e.key, e.ops]), [
+      ['r1', ['now', 'skip', 'down', 'bottom']],
+      ['r2', ['now', 'skip', 'top', 'up', 'down', 'bottom']],
+      ['r3', ['now', 'skip', 'top', 'up']],
+    ]);
+    assert.deepEqual(q.ready[0], { key: 'r1', title: 'T r1', state: 'eligible', note: null, seriesId: 7, at: 0, ops: ['now', 'skip', 'down', 'bottom'] });
+    assert.equal(q.readyTotal, 3);
+    assert.deepEqual(q.retrying.map((e) => [e.key, e.at, e.ops]), [['retry1', later, ['now', 'skip']]]);
+    assert.equal(q.retryingTotal, 1);
+    // Waiting, soonest first; a marked one offers only Skip.
+    assert.deepEqual(q.waiting.map((e) => [e.key, e.ops]), [
+      ['wait2', ['now', 'skip']],
+      ['wait1', ['now', 'skip']],
+      ['waitm', ['skip']],
+    ]);
+    assert.equal(q.waitingTotal, 3);
+    // Failed, newest first (episode:1 from the start of this file is the newest).
+    assert.deepEqual(q.failed.map((e) => [e.key, e.ops]).slice(-2), [
+      ['fail1', ['retry', 'skip']],
+      ['failm', ['skip']],
+    ]);
+    assert.equal(q.failed.find((e) => e.key === 'fail1')?.at, 5_000);
+    assert.equal(q.failedTotal, 3);
+    // Skipped by the owner only, newest first: the one a mark set aside is not here.
+    assert.deepEqual(q.skipped.map((e) => [e.key, e.at, e.ops]), [
+      ['skip2', 2_000, ['unskip']],
+      ['skip1', 1_000, ['unskip']],
+    ]);
+    assert.equal(q.skippedTotal, 2);
+    // Done, most recently finished first, each offering Translate again unless marked.
+    assert.deepEqual(q.done.map((e) => [e.key, e.at, e.ops]), [
+      ['done2', 20_000, ['again']],
+      ['donem', 15_000, []],
+      ['done1', 10_000, ['again']],
+    ]);
+    // The real count of finished items, not the few listed.
+    assert.equal((q as unknown as { doneTotal: number }).doneTotal, store.counts().done);
+
+    // A limit cuts every list; the last ready shown is not the last ready, so it can still go down.
+    const two = JSON.parse((await call('/api/queue?limit=2', { token: API_TOKEN })).body) as QueueBody;
+    assert.deepEqual(two.ready.map((e) => [e.key, e.ops]), [
+      ['r1', ['now', 'skip', 'down', 'bottom']],
+      ['r2', ['now', 'skip', 'top', 'up', 'down', 'bottom']],
+    ]);
+    assert.equal(two.readyTotal, 3);
+    for (const part of ['waiting', 'failed', 'done'] as const) assert.equal(two[part].length, 2, part);
+    const one = JSON.parse((await call('/api/queue?limit=1', { token: API_TOKEN })).body) as QueueBody;
+    assert.deepEqual(one.ready[0].ops, ['now', 'skip', 'down', 'bottom']);
+    for (const bad of ['0', '51', 'abc', '2.5', '-1']) {
+      const b = await call(`/api/queue?limit=${bad}`, { token: API_TOKEN });
+      assert.equal(b.status, 400, bad);
+      assert.match(JSON.parse(b.body).error, /limit/);
+    }
+  } finally {
+    for (const k of keys) store.remove(k);
+    store.setExcluded('series:50', false, []);
+  }
+});
+
+test('a lone ready item offers no moves, and an empty queue is empty lists', async () => {
+  put('alone', 'eligible');
+  try {
+    const q = JSON.parse((await call('/api/queue', { token: API_TOKEN })).body) as QueueBody;
+    assert.deepEqual(q.ready.map((e) => [e.key, e.ops]), [['alone', ['now', 'skip']]]);
+  } finally {
+    store.remove('alone');
+  }
+  const q = JSON.parse((await call('/api/queue', { token: API_TOKEN })).body) as QueueBody;
+  assert.deepEqual([q.ready, q.retrying, q.skipped, q.done], [[], [], [], []]);
+  assert.deepEqual([q.readyTotal, q.retryingTotal, q.skippedTotal], [0, 0, 0]);
+});
+
+test('the item ops follow the page rules, and a mark takes away the ones that bring an item back', () => {
+  const item = (state: Item['state'], note: string | null = null) => ({ key: 'k', state, note }) as Item;
+  assert.deepEqual(itemOps(item('waiting'), { marked: false }), ['now', 'skip']);
+  assert.deepEqual(itemOps(item('eligible'), { marked: false, place: { first: true, last: true } }), ['now', 'skip']);
+  assert.deepEqual(itemOps(item('failed'), { marked: false }), ['retry', 'skip']);
+  assert.deepEqual(itemOps(item('no_source'), { marked: false }), ['skip']);
+  assert.deepEqual(itemOps(item('skipped', 'skipped by you'), { marked: false }), ['unskip']);
+  assert.deepEqual(itemOps(item('skipped', EXCLUDED_NOTE), { marked: false }), []);
+  assert.deepEqual(itemOps(item('done'), { marked: false }), ['again']);
+  for (const s of ['translating', 'replaced', 'gone'] as const) assert.deepEqual(itemOps(item(s), { marked: false }), [], s);
+  // Marked: Skip, Down and Bottom stay, the rest go.
+  assert.deepEqual(itemOps(item('eligible'), { marked: true, place: { first: false, last: false } }), ['skip', 'down', 'bottom']);
+  assert.deepEqual(itemOps(item('done'), { marked: true }), []);
+  assert.deepEqual(itemOps(item('skipped'), { marked: true }), []);
+  assert.deepEqual(itemOps(item('failed'), { marked: true }), ['skip']);
+  assert.deepEqual(moveOps(false, false), ['top', 'up', 'down', 'bottom']);
+});
+
+test('the shows list names each show by title with its queued and missing counts', async () => {
+  const r = await call('/api/shows', { token: API_TOKEN });
+  assert.equal(r.status, 200);
+  const { shows } = JSON.parse(r.body) as { shows: Record<string, unknown>[] };
+  assert.deepEqual(shows, [
+    { key: 'series:8', title: 'Empty', year: null, episodes: 0, queued: 0, missing: 0, excluded: false, canGoFirst: false },
+    // Its one gap is a failed episode, which "translate this show now" moves.
+    { key: 'series:7', title: 'Show <b>bold</b>', year: '2020', episodes: 2, queued: 0, missing: 1, excluded: false, canGoFirst: true },
+  ]);
+  // Its failed episode back in the queue: queued, no longer missing.
+  store.db.prepare(`UPDATE items SET state = 'eligible' WHERE key = 'episode:1'`).run();
+  // With no source subtitle instead, it lacks Arabic but nothing can put it first.
+  store.db.prepare(`UPDATE items SET state = 'no_source' WHERE key = 'episode:1'`).run();
+  try {
+    const s7 = (JSON.parse((await call('/api/shows', { token: API_TOKEN })).body) as { shows: Record<string, unknown>[] }).shows[1];
+    assert.deepEqual([s7.missing, s7.canGoFirst], [1, false]);
+  } finally {
+    store.db.prepare(`UPDATE items SET state = 'eligible' WHERE key = 'episode:1'`).run();
+  }
+  try {
+    const s7 = (JSON.parse((await call('/api/shows', { token: API_TOKEN })).body) as { shows: Record<string, unknown>[] }).shows[1];
+    assert.deepEqual([s7.queued, s7.missing], [1, 0]);
+  } finally {
+    store.db.prepare(`UPDATE items SET state = 'failed' WHERE key = 'episode:1'`).run();
+  }
+  store.setExcluded('series:7', true, []);
+  try {
+    const s7 = (JSON.parse((await call('/api/shows', { token: API_TOKEN })).body) as { shows: Record<string, unknown>[] }).shows[1];
+    assert.deepEqual([s7.excluded, s7.missing, s7.canGoFirst], [true, 0, false]);
+  } finally {
+    store.setExcluded('series:7', false, []);
+  }
+});
+test('a show whose only queued episode is being translated cannot go first, on the API or the page', async () => {
+  store.db.prepare(`UPDATE items SET state = 'translating' WHERE key = 'episode:1'`).run();
+  try {
+    const s7 = (JSON.parse((await call('/api/shows', { token: API_TOKEN })).body) as { shows: Record<string, unknown>[] }).shows[1];
+    assert.deepEqual([s7.queued, s7.canGoFirst], [1, false]);
+    const page = await call('/show?id=7', { cookie: 'subfill_session=good' });
+    assert.doesNotMatch(page.body, /value="show-now"/);
+  } finally {
+    store.db.prepare(`UPDATE items SET state = 'failed' WHERE key = 'episode:1'`).run();
+  }
+});
+
+
+test('an item op goes to the worker, and its refusal comes back as a 409', async () => {
+  const post = (path: string, body: unknown) => call(path, { method: 'POST', token: API_TOKEN, json: true, body: typeof body === 'string' ? body : JSON.stringify(body) });
+  for (const op of ['now', 'top', 'up', 'down', 'bottom', 'retry', 'skip', 'unskip', 'again']) {
+    const r = await post('/api/item', { key: 'episode:1', op });
+    assert.equal(r.status, 200, op);
+    assert.deepEqual(JSON.parse(r.body), { ok: true });
+    assert.deepEqual(acted.at(-1), ['episode:1', op]);
+  }
+  const refused = await post('/api/item', { key: 'bad', op: 'retry' });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(JSON.parse(refused.body), { error: 'cannot do that' });
+  const before = acted.length;
+  for (const body of [{ key: 'episode:1', op: 'explode' }, { key: 'episode:1' }, { op: 'skip' }, { key: '', op: 'skip' }, { key: 5, op: 'skip' }, { key: 'episode:1', op: 'pause-node' }, 'not json', '[1]']) {
+    const r = await post('/api/item', body);
+    assert.equal(r.status, 400, JSON.stringify(body));
+    assert.equal(typeof JSON.parse(r.body).error, 'string');
+  }
+  assert.equal(acted.length, before);
+});
+
+test('a show op marks it, lifts the mark, or puts it first, and a refusal comes back as a 409', async () => {
+  const post = (body: unknown) => call('/api/show', { method: 'POST', token: API_TOKEN, json: true, body: JSON.stringify(body) });
+  assert.equal((await post({ key: 'series:7', op: 'exclude' })).status, 200);
+  assert.deepEqual(marks.at(-1), ['series:7', true, ['episode:1', 'episode:2']]);
+  assert.equal((await post({ key: 'series:7', op: 'include' })).status, 200);
+  assert.deepEqual(marks.at(-1), ['series:7', false, ['episode:1', 'episode:2']]);
+  const before = marks.length;
+  assert.equal((await post({ key: 'series:7', op: 'now' })).status, 200);
+  assert.deepEqual(marks.at(-1), ['series:7', true, ['episode:1', 'episode:2']]);
+  assert.equal(marks.length, before + 1);
+  const refused = await post({ key: 'series:9', op: 'now' });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(JSON.parse(refused.body), { error: 'nothing in this show is waiting to be translated' });
+  const count = marks.length;
+  for (const body of [{ key: 'movie:5', op: 'exclude' }, { key: 'series:x', op: 'now' }, { key: 'series:7', op: 'skip' }, { key: 'series:7' }, {}]) {
+    assert.equal((await post(body)).status, 400, JSON.stringify(body));
+  }
+  assert.equal(marks.length, count);
+});
+
+test('a node is paused and resumed through the API, and an unknown one is a 409', async () => {
+  const post = (body: unknown) => call('/api/node', { method: 'POST', token: API_TOKEN, json: true, body: JSON.stringify(body) });
+  assert.equal((await post({ name: 'pc', paused: true })).status, 200);
+  assert.equal((await post({ name: 'pc', paused: false })).status, 200);
+  assert.deepEqual(paused.slice(-2), [['pc', true], ['pc', false]]);
+  const unknown = await post({ name: 'nope', paused: true });
+  assert.equal(unknown.status, 409);
+  assert.deepEqual(JSON.parse(unknown.body), { error: 'no node called nope' });
+  const count = paused.length;
+  for (const body of [{ name: 'pc', paused: 'yes' }, { name: 'pc' }, { paused: true }, { name: '', paused: true }]) {
+    assert.equal((await post(body)).status, 400, JSON.stringify(body));
+  }
+  assert.equal(paused.length, count);
 });
