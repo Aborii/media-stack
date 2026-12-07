@@ -212,6 +212,18 @@ test('owner actions only apply in the states they make sense in', async () => {
   assert.match(worker.act('episode:1', 'explode')!, /cannot explode/);
 });
 
+test('Translate now on an episode sharing its video with one being translated is done, not refused', async () => {
+  const root = mediaDir();
+  const { store, worker } = setup([episode(root, 1, 'Show'), episode(root, 2, 'Show')], { waitMs: 3600_000 });
+  await worker.sync();
+  const video = store.get('episode:1')!.video_path;
+  store.db.prepare(`UPDATE items SET state = 'translating' WHERE key = 'episode:1'`).run();
+  store.db.prepare(`UPDATE items SET video_path = ? WHERE key = 'episode:2'`).run(video);
+  // It cannot go to the top while its video is being translated, but it is now ready: that is what was asked.
+  assert.equal(worker.act('episode:2', 'now'), null);
+  assert.equal(store.get('episode:2')!.state, 'eligible');
+});
+
 test('an old Windows-1252 subtitle is read, not mangled', () => {
   assert.equal(decode(new Uint8Array([0x63, 0x61, 0x66, 0xe9])), 'café');
   assert.equal(decode(new TextEncoder().encode('café')), 'café');

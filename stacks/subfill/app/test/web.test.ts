@@ -321,6 +321,18 @@ test('one item is found wherever it is, with its place when it is ready', async 
     const get = async (key: string) => JSON.parse((await call(`/api/item?key=${encodeURIComponent(key)}`, { token: API_TOKEN })).body);
     const last = await get('ic');
     assert.deepEqual([last.list, last.place, last.readyTotal, last.entry.ops], ['ready', 3, 3, ['now', 'skip', 'top', 'up']]);
+    // Ready in time but sharing its video with one being translated: it waits for that one, not for a retry.
+    put('it', 'translating', { video_path: '/data/shared.mkv' });
+    put('ish', 'eligible', { video_path: '/data/shared.mkv' });
+    put('ilater', 'eligible', { eligible_at: Date.now() + 3_600_000 });
+    try {
+      assert.equal((await get('ish')).list, 'blocked');
+      assert.equal((await get('ilater')).list, 'retrying');
+      const q = JSON.parse((await call('/api/queue', { token: API_TOKEN })).body) as QueueBody;
+      assert.deepEqual([q.retrying.map((e) => e.key), q.retryingTotal], [['ilater'], 1]);
+    } finally {
+      for (const k of ['it', 'ish', 'ilater']) store.remove(k);
+    }
     const first = await get('ia');
     assert.deepEqual([first.place, first.entry.ops], [1, ['now', 'skip', 'down', 'bottom']]);
     const failed = await get('if');
@@ -555,6 +567,8 @@ test('the queue lists each part in its order, with totals and the ops each item 
       ['donem', 15_000, []],
       ['done1', 10_000, ['again']],
     ]);
+    // The real count of finished items, not the few listed.
+    assert.equal((q as unknown as { doneTotal: number }).doneTotal, store.counts().done);
 
     // A limit cuts every list; the last ready shown is not the last ready, so it can still go down.
     const two = JSON.parse((await call('/api/queue?limit=2', { token: API_TOKEN })).body) as QueueBody;
@@ -641,6 +655,18 @@ test('the shows list names each show by title with its queued and missing counts
     store.setExcluded('series:7', false, []);
   }
 });
+test('a show whose only queued episode is being translated cannot go first, on the API or the page', async () => {
+  store.db.prepare(`UPDATE items SET state = 'translating' WHERE key = 'episode:1'`).run();
+  try {
+    const s7 = (JSON.parse((await call('/api/shows', { token: API_TOKEN })).body) as { shows: Record<string, unknown>[] }).shows[1];
+    assert.deepEqual([s7.queued, s7.canGoFirst], [1, false]);
+    const page = await call('/show?id=7', { cookie: 'subfill_session=good' });
+    assert.doesNotMatch(page.body, /value="show-now"/);
+  } finally {
+    store.db.prepare(`UPDATE items SET state = 'failed' WHERE key = 'episode:1'`).run();
+  }
+});
+
 
 test('an item op goes to the worker, and its refusal comes back as a 409', async () => {
   const post = (path: string, body: unknown) => call(path, { method: 'POST', token: API_TOKEN, json: true, body: typeof body === 'string' ? body : JSON.stringify(body) });

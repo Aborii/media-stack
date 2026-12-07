@@ -461,8 +461,13 @@ export class Worker {
     const ok = (() => {
       switch (op) {
         case 'now':
-          // To the top of the queue, waiting for Bazarr or not.
-          return this.store.move(key, ['waiting', 'eligible'], 'eligible', { eligible_at: this.now() }) && this.store.place(key, 'top', this.now());
+          // To the top of the queue, waiting for Bazarr or not. An episode
+          // sharing its video with one being translated is ready now but
+          // cannot be placed: it is done when that one is, so moving it is
+          // the whole of what was asked, not a refusal.
+          if (!this.store.move(key, ['waiting', 'eligible'], 'eligible', { eligible_at: this.now() })) return false;
+          this.store.place(key, 'top', this.now());
+          return true;
         case 'top':
         case 'up':
         case 'down':

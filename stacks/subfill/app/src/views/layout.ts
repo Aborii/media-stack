@@ -72,6 +72,14 @@ export function sum(counts: StatusCounts, statuses: readonly ArabicStatus[]): nu
   return statuses.reduce((a, s) => a + counts[s], 0);
 }
 
+// Whether "translate this show now" has anything to move: what putFirst
+// moves is ready, retrying, waiting or failed. An episode being translated
+// already is not among them, so a show whose only queued one is translating
+// cannot go first. The page's button and the API's canGoFirst both ask this.
+export function canGoFirst(show: { excluded: boolean; counts: StatusCounts }): boolean {
+  return !show.excluded && sum(show.counts, ['ready', 'retrying', 'waiting', 'failed']) > 0;
+}
+
 export function badge(status: ArabicStatus): string {
   return `<span class="badge s-${status}">${esc(STATUS_LABEL[status])}</span>`;
 }

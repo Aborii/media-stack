@@ -395,6 +395,11 @@ export class Store {
   }
 
   // Eligible items sitting out a retry delay, the soonest first.
+  // How many are waiting on a retry: the same condition retrying() lists by.
+  retryingCount(now: number): number {
+    return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM items WHERE state = 'eligible' AND eligible_at > ?`).get(now) as { n: number }).n);
+  }
+
   retrying(now: number, limit: number): Item[] {
     return this.db
       .prepare(`SELECT * FROM items WHERE state = 'eligible' AND eligible_at > ? ORDER BY eligible_at ASC LIMIT ?`)

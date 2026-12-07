@@ -20,7 +20,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { LibraryStore } from './library.ts';
 import { fileFor, loadPair, type SubtitleDeps } from './subtitles.ts';
 import type { Item, State, Store } from './store.ts';
-import { esc, GROUPS, itemOps, page, problemPage, renderSideNodes, sum } from './views/layout.ts';
+import { canGoFirst, esc, GROUPS, itemOps, page, problemPage, renderSideNodes, sum } from './views/layout.ts';
 import { renderActivity, renderItem, renderItems, renderMovies } from './views/lists.ts';
 import { renderKpis, renderNodes, renderOverview } from './views/overview.ts';
 import { renderQueue } from './views/queue.ts';
@@ -116,7 +116,7 @@ export function queueJson(deps: WebDeps, limit: number): Record<string, unknown>
     ready,
     readyTotal,
     retrying: store.retrying(now, limit).map((i) => entry(i, i.eligible_at)),
-    retryingTotal: counts.eligible - readyTotal,
+    retryingTotal: store.retryingCount(now),
     waiting: store.waitingSoonest(limit).map((i) => entry(i, i.eligible_at)),
     waitingTotal: counts.waiting,
     failed: store.inState('failed', limit).map((i) => entry(i, i.updated_at)),
@@ -124,6 +124,7 @@ export function queueJson(deps: WebDeps, limit: number): Record<string, unknown>
     skipped: skipped.items.map((i) => entry(i, i.updated_at)),
     skippedTotal: skipped.total,
     done: store.recentlyFinished(limit).map((i) => entry(i, i.finished_at ?? i.updated_at)),
+    doneTotal: counts.done,
   };
 }
 
@@ -143,14 +144,18 @@ export function itemJson(deps: WebDeps, key: string): Record<string, unknown> | 
       readyTotal: ready.total,
     };
   }
-  const list = item.state === 'eligible' ? 'retrying' : item.state;
+  // An eligible item that is not ready is waiting on a retry, set aside by
+  // its show's mark, or 'blocked': sharing its video with one being
+  // translated, so it is done when that one is.
+  const list =
+    item.state !== 'eligible' ? item.state : item.eligible_at > now ? 'retrying' : deps.store.isItemMarked(key) ? 'marked' : 'blocked';
   const at = ['retrying', 'waiting'].includes(list) ? item.eligible_at : list === 'done' ? (item.finished_at ?? item.updated_at) : item.updated_at;
   return { entry: entryOf(deps, item, at), list };
 }
 
 // Every show for Malak, by title, with what is queued and what is missing.
-// `canGoFirst` is the page's rule for "translate this show now": something
-// queued or failed, which is all putFirst moves.
+// `canGoFirst` is the page's rule for "translate this show now"
+// (views/layout.ts canGoFirst): something putFirst can move.
 export function showsJson(deps: WebDeps): Record<string, unknown> {
   return {
     shows: deps.library.shows().map((s) => ({
@@ -161,7 +166,7 @@ export function showsJson(deps: WebDeps): Record<string, unknown> {
       queued: sum(s.counts, GROUPS.queue),
       missing: s.excluded ? 0 : sum(s.counts, GROUPS.needs),
       excluded: s.excluded,
-      canGoFirst: !s.excluded && sum(s.counts, GROUPS.queue) + s.counts.failed > 0,
+      canGoFirst: canGoFirst(s),
     })),
   };
 }
