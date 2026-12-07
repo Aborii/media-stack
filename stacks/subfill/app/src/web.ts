@@ -69,6 +69,9 @@ export function summary(deps: WebDeps): Record<string, unknown> {
     nodes: deps.status().nodes.map((n) => ({
       name: n.name,
       state: n.state,
+      // Paused by the owner: a node still finishing its item says 'working'
+      // until it is done, so the state alone does not tell.
+      paused: n.paused,
       current: n.current ? { title: n.current.title, done: n.current.done, total: n.current.total } : null,
       // When its Ollama last answered, or null if it never has (a PC whose
       // subtitle Ollama is not installed yet): Malak asks only for one that has.
@@ -87,20 +90,24 @@ type QueueEntry = { key: string; title: string; state: State; note: string | nul
 // with the ops it offers right now. `at` is when it is ready for the ready,
 // retrying and waiting ones, when it last changed for the failed and skipped,
 // and when it finished for the done.
-export function queueJson(deps: WebDeps, limit: number): Record<string, unknown> {
-  const now = (deps.now ?? Date.now)();
-  const { store } = deps;
-  const counts = store.counts();
-  const readyTotal = store.readyCount(now);
-  const entry = (i: Item, at: number, place?: { first: boolean; last: boolean }): QueueEntry => ({
+function entryOf(deps: WebDeps, i: Item, at: number, place?: { first: boolean; last: boolean }): QueueEntry {
+  return {
     key: i.key,
     title: i.title,
     state: i.state,
     note: i.note,
     seriesId: i.series_id,
     at,
-    ops: itemOps(i, { marked: store.isItemMarked(i.key), place }),
-  });
+    ops: itemOps(i, { marked: deps.store.isItemMarked(i.key), place }),
+  };
+}
+
+export function queueJson(deps: WebDeps, limit: number): Record<string, unknown> {
+  const now = (deps.now ?? Date.now)();
+  const { store } = deps;
+  const counts = store.counts();
+  const readyTotal = store.readyCount(now);
+  const entry = (i: Item, at: number, place?: { first: boolean; last: boolean }) => entryOf(deps, i, at, place);
   // One more than asked for, to know whether the last one shown is the last ready.
   const next = store.queue(now, limit + 1);
   const ready = next.slice(0, limit).map((i, n) => entry(i, i.eligible_at, { first: n === 0, last: n === next.length - 1 }));
@@ -120,7 +127,30 @@ export function queueJson(deps: WebDeps, limit: number): Record<string, unknown>
   };
 }
 
+// One item for Malak, wherever it is: the list the queue would show it in,
+// and for a ready one its place, so a move far down the queue still finds it.
+// null when subfill does not track it.
+export function itemJson(deps: WebDeps, key: string): Record<string, unknown> | null {
+  const now = (deps.now ?? Date.now)();
+  const item = deps.store.get(key);
+  if (!item) return null;
+  const ready = item.state === 'eligible' ? deps.store.readyPlace(key, now) : null;
+  if (ready) {
+    return {
+      entry: entryOf(deps, item, item.eligible_at, { first: ready.place === 1, last: ready.place === ready.total }),
+      list: 'ready',
+      place: ready.place,
+      readyTotal: ready.total,
+    };
+  }
+  const list = item.state === 'eligible' ? 'retrying' : item.state;
+  const at = ['retrying', 'waiting'].includes(list) ? item.eligible_at : list === 'done' ? (item.finished_at ?? item.updated_at) : item.updated_at;
+  return { entry: entryOf(deps, item, at), list };
+}
+
 // Every show for Malak, by title, with what is queued and what is missing.
+// `canGoFirst` is the page's rule for "translate this show now": something
+// queued or failed, which is all putFirst moves.
 export function showsJson(deps: WebDeps): Record<string, unknown> {
   return {
     shows: deps.library.shows().map((s) => ({
@@ -131,6 +161,7 @@ export function showsJson(deps: WebDeps): Record<string, unknown> {
       queued: sum(s.counts, GROUPS.queue),
       missing: s.excluded ? 0 : sum(s.counts, GROUPS.needs),
       excluded: s.excluded,
+      canGoFirst: !s.excluded && sum(s.counts, GROUPS.queue) + s.counts.failed > 0,
     })),
   };
 }
@@ -221,6 +252,10 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
       return sendJson(res, 200, queueJson(deps, limit));
     }
     if (req.method === 'GET' && path === '/api/shows') return sendJson(res, 200, showsJson(deps));
+    if (req.method === 'GET' && path === '/api/item') {
+      const found = itemJson(deps, url.searchParams.get('key') ?? '');
+      return found ? sendJson(res, 200, found) : sendJson(res, 404, { error: 'no such item' });
+    }
     if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
     let parsed: unknown;
     try {

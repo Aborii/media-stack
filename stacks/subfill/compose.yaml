@@ -60,8 +60,9 @@
 # is off without it.
 # Malak also offers the page's controls in chat through /api: it reads the
 # queue (GET /api/queue?limit=N: ready, retrying, waiting, failed, skipped and
-# recently done, each item with the actions it allows right now) and the shows
-# (GET /api/shows), and presses the same buttons as the page: an item's
+# recently done, each item with the actions it allows right now), one item
+# wherever it is, with its place when ready (GET /api/item?key=), and the shows
+# (GET /api/shows, each saying whether it can go first), and presses the same buttons as the page: an item's
 # Translate now, move, Retry, Skip, Undo skip or Translate again
 # (POST /api/item), a show's Translate now or its mark (POST /api/show), and a
 # node's Pause or Resume (POST /api/node). A refusal comes back as a 409 with

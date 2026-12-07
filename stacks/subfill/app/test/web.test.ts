@@ -304,6 +304,36 @@ test('the API holds an item for the PC and lets it go', async () => {
   assert.equal((await call('/api/ask', { token: API_TOKEN })).status, 405);
 });
 
+test('the summary says a node is paused while it still finishes its item', async () => {
+  const r = await call('/api/summary', { token: API_TOKEN });
+  const { nodes } = JSON.parse(r.body) as { nodes: { name: string; state: string; paused: boolean }[] };
+  assert.deepEqual(nodes.map((n) => [n.name, n.state, n.paused]), [['mini', 'working', true], ['pc', 'offline', false]]);
+});
+
+test('one item is found wherever it is, with its place when it is ready', async () => {
+  const keys = ['ia', 'ib', 'ic', 'if', 'id'];
+  try {
+    put('ia', 'eligible', { priority: 3 });
+    put('ib', 'eligible', { priority: 2 });
+    put('ic', 'eligible', { priority: 1 });
+    put('if', 'failed', { note: 'boom', updated_at: 7_000 });
+    put('id', 'done', { finished_at: 9_000 });
+    const get = async (key: string) => JSON.parse((await call(`/api/item?key=${encodeURIComponent(key)}`, { token: API_TOKEN })).body);
+    const last = await get('ic');
+    assert.deepEqual([last.list, last.place, last.readyTotal, last.entry.ops], ['ready', 3, 3, ['now', 'skip', 'top', 'up']]);
+    const first = await get('ia');
+    assert.deepEqual([first.place, first.entry.ops], [1, ['now', 'skip', 'down', 'bottom']]);
+    const failed = await get('if');
+    assert.deepEqual([failed.list, failed.place, failed.entry.ops, failed.entry.at], ['failed', undefined, ['retry', 'skip'], 7_000]);
+    const done = await get('id');
+    assert.deepEqual([done.list, done.entry.ops, done.entry.at], ['done', ['again'], 9_000]);
+    assert.equal((await call('/api/item?key=nope', { token: API_TOKEN })).status, 404);
+    assert.equal((await call('/api/item?key=ia')).status, 401);
+  } finally {
+    for (const k of keys) store.remove(k);
+  }
+});
+
 test('a paused node that is still working says so, and offers Resume', async () => {
   const r = await call('/', { cookie: 'subfill_session=good' });
   assert.match(r.body, /pauses after this item/);
@@ -458,8 +488,9 @@ test('the control API wants its token, and is off without one', async () => {
   } finally {
     off.close();
   }
-  // The reads are GET only; the acts are POST only.
-  assert.equal((await call('/api/item', { token: API_TOKEN })).status, 405);
+  // The reads are GET only; the acts are POST only. GET /api/item reads one item.
+  assert.equal((await call('/api/show', { token: API_TOKEN })).status, 405);
+  assert.equal((await call('/api/item', { token: API_TOKEN })).status, 404);
   assert.equal((await call('/api/queue', { method: 'POST', token: API_TOKEN, json: true, body: '{}' })).status, 404);
 });
 
@@ -582,11 +613,20 @@ test('the shows list names each show by title with its queued and missing counts
   assert.equal(r.status, 200);
   const { shows } = JSON.parse(r.body) as { shows: Record<string, unknown>[] };
   assert.deepEqual(shows, [
-    { key: 'series:8', title: 'Empty', year: null, episodes: 0, queued: 0, missing: 0, excluded: false },
-    { key: 'series:7', title: 'Show <b>bold</b>', year: '2020', episodes: 2, queued: 0, missing: 1, excluded: false },
+    { key: 'series:8', title: 'Empty', year: null, episodes: 0, queued: 0, missing: 0, excluded: false, canGoFirst: false },
+    // Its one gap is a failed episode, which "translate this show now" moves.
+    { key: 'series:7', title: 'Show <b>bold</b>', year: '2020', episodes: 2, queued: 0, missing: 1, excluded: false, canGoFirst: true },
   ]);
   // Its failed episode back in the queue: queued, no longer missing.
   store.db.prepare(`UPDATE items SET state = 'eligible' WHERE key = 'episode:1'`).run();
+  // With no source subtitle instead, it lacks Arabic but nothing can put it first.
+  store.db.prepare(`UPDATE items SET state = 'no_source' WHERE key = 'episode:1'`).run();
+  try {
+    const s7 = (JSON.parse((await call('/api/shows', { token: API_TOKEN })).body) as { shows: Record<string, unknown>[] }).shows[1];
+    assert.deepEqual([s7.missing, s7.canGoFirst], [1, false]);
+  } finally {
+    store.db.prepare(`UPDATE items SET state = 'eligible' WHERE key = 'episode:1'`).run();
+  }
   try {
     const s7 = (JSON.parse((await call('/api/shows', { token: API_TOKEN })).body) as { shows: Record<string, unknown>[] }).shows[1];
     assert.deepEqual([s7.queued, s7.missing], [1, 0]);
@@ -596,7 +636,7 @@ test('the shows list names each show by title with its queued and missing counts
   store.setExcluded('series:7', true, []);
   try {
     const s7 = (JSON.parse((await call('/api/shows', { token: API_TOKEN })).body) as { shows: Record<string, unknown>[] }).shows[1];
-    assert.deepEqual([s7.excluded, s7.missing], [true, 0]);
+    assert.deepEqual([s7.excluded, s7.missing, s7.canGoFirst], [true, 0, false]);
   } finally {
     store.setExcluded('series:7', false, []);
   }

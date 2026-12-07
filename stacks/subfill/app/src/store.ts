@@ -295,6 +295,14 @@ export class Store {
       .all(now, now, limit) as Item[];
   }
 
+  // Where a ready item sits in the queue (1 is next), and how many are ready;
+  // null when it is not ready.
+  readyPlace(key: string, now: number): { place: number; total: number } | null {
+    const order = this.readyOrder(now);
+    const at = order.findIndex((r) => r.key === key);
+    return at < 0 ? null : { place: at + 1, total: order.length };
+  }
+
   // The ready items the queue page shows, in their order, for moving by hand.
   private readyOrder(now: number): { key: string; priority: number }[] {
     return this.db
