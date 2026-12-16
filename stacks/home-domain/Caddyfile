@@ -137,6 +137,19 @@
 	import app storychat 8101
 	import app code 8448
 
+	# App updates and downloads, put here by scripts/publish-app.sh: each app
+	# reads <app>/latest.json to find its next version. Files only, no listing,
+	# and nothing hidden (a publish's half-written files start with a dot).
+	@apps host apps.{$HOME_DOMAIN}
+	handle @apps {
+		root * /srv/apps
+		header /*/latest.json Cache-Control "no-cache"
+		header /apps.json Cache-Control "no-cache"
+		file_server {
+			hide .*
+		}
+	}
+
 	# The Claude web app's LAN door, as in ~/.config/claude-web/Caddyfile: it
 	# asks for its LAN password, and the Tailscale identity headers are dropped
 	# so nobody can claim to be a tailnet user through this name.
