@@ -2,8 +2,9 @@
 # Wi-Fi watchdog for aboriis-mini, run every minute by wifi-watchdog.timer.
 # The mini is only reachable over Wi-Fi, so when it loses the router it heals itself:
 # restart the Wi-Fi service, then reload the driver, then reboot (at most once per 6 h).
-# The router is what is checked, so an ISP outage triggers nothing; the internet
-# (1.1.1.1) is only asked before giving up on a saved network for the hotspot.
+# A check passes when the router answers, so an ISP outage triggers nothing, or
+# when the internet (1.1.1.1) answers through the radio, for a router that
+# ignores ping.
 #
 # When none of the saved networks is in range at all (the mini was carried
 # somewhere new), healing cannot help, so it starts the mini's own hotspot
