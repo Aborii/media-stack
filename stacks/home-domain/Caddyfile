@@ -20,6 +20,38 @@
 	admin off
 	auto_https disable_redirects
 	acme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	order sablier before reverse_proxy
+}
+
+# Wakes a sleeping app (stacks/idler explains it) before the request reaches
+# it. args: the Sablier group, the name on the waiting page.
+# A browser opening a page gets the waiting page; any other request (a phone
+# app, the page's own API calls) is held until the app answers. The matcher
+# names carry the group because a site may hold several of these.
+(wake) {
+	@{args[0]}_page header Accept *text/html*
+	@{args[0]}_other not header Accept *text/html*
+	sablier @{args[0]}_page http://127.0.0.1:10000 {
+		group {args[0]}
+		dynamic {
+			display_name {args[1]}
+		}
+	}
+	sablier @{args[0]}_other http://127.0.0.1:10000 {
+		group {args[0]}
+		blocking
+	}
+}
+
+# `app` for a sleeping app. args: name, port, Sablier group, waiting-page name.
+(sleepy) {
+	@{args[0]} host {args[0]}.{$HOME_DOMAIN}
+	handle @{args[0]} {
+		import wake {args[2]} {args[3]}
+		reverse_proxy 127.0.0.1:{args[1]} {
+			header_down Location "^http://(.*)$" "https://$1"
+		}
+	}
 }
 
 (app) {
@@ -92,7 +124,7 @@
 	# Documents and tools
 	import app paperless 8000
 	import app sftpgo 8080
-	import app stirling 8090
+	import sleepy stirling 28090 stirling-pdf Stirling-PDF
 	import app convertx 3006
 	import app searxng 8092
 	import app changedetection 5010
@@ -166,4 +198,12 @@
 	handle {
 		respond "Nothing is served at this name." 404
 	}
+}
+
+# Old ports of sleeping apps. The app itself moved to 127.0.0.1 on a port of
+# its own, so a visit to the old address wakes it like its name does. Plain
+# HTTP, as the port was before; tls-proxy's HTTPS mirror still points here.
+http://:8090 {
+	import wake stirling-pdf Stirling-PDF
+	reverse_proxy 127.0.0.1:28090
 }

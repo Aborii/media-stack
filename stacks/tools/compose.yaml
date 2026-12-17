@@ -41,8 +41,15 @@ services:
     container_name: stirling-pdf
     image: stirlingtools/stirling-pdf:latest
     restart: unless-stopped
+    # Sleeps after an hour idle and wakes on the next visit (stacks/idler).
+    # Its old port, 8090, is home-proxy's now, so that wakes it too; this
+    # port is for home-proxy only.
+    labels:
+      sablier.enable: 'true'
+      sablier.group: stirling-pdf
+      sablier.activity.enable: 'true'
     ports:
-      - '${STIRLING_PDF_PORT:-8090}:8080'
+      - '127.0.0.1:${STIRLING_PDF_BACKEND_PORT:-28090}:8080'
     environment:
       # No sign-in. It keeps no documents between uses, and the firewall
       # already limits it to the home network and the tailnet. Turning login

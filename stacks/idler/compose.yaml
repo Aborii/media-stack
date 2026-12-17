@@ -1,0 +1,124 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Idler — apps used once a day sleep when nobody uses them, and wake on the
+# next visit.
+#
+#   sablier   127.0.0.1:10000  stops a chosen app after it has been idle, and
+#                              starts it again when home-proxy asks
+#
+# HOW AN APP SLEEPS AND WAKES
+#
+# home-proxy (stacks/home-domain) asks Sablier before passing a request to a
+# sleeping app, both on its home name and on its old port, which home-proxy
+# now serves too. A stopped app is started there and then:
+#   - a browser gets the waiting page (themes/mini.html), which reloads itself
+#     until the app answers;
+#   - anything else (a phone app, the page's own API calls) is held until the
+#     app answers, so it only looks slow.
+# Each visit restarts the idle timer. Traffic counts too, not only visits:
+# Sablier counts each app's bytes with eBPF, so a long stream or WebSocket
+# (Firefox) keeps it awake. Small pollers like Glance's status check stay under
+# the 64 KB per 20 s it needs to count.
+#
+# PUTTING AN APP TO SLEEP
+#
+# 1. Labels on its service, then recreate it:
+#      sablier.enable: 'true'
+#      sablier.group: <name>              what home-proxy asks for
+#      sablier.activity.enable: 'true'
+#    Containers that must wake together (an app and its database) share the
+#    group. Without the labels Sablier does not touch a container.
+# 2. Publish it on 127.0.0.1 only, on a port of its own, and give its old
+#    port to home-proxy, so a visit there wakes it too.
+# 3. In stacks/home-domain/Caddyfile, `import sleepy` for its name and
+#    `import wake` in a site for its old port.
+#
+# Idle time is 1 hour unless the Caddyfile sets another for that app.
+#
+# A container started by hand or by `docker compose up` is given a normal
+# session, so it sleeps after the idle time like any other.
+#
+# The Docker access goes through a socket proxy that allows containers only.
+# Sablier has no sign-in of its own, so its port is on 127.0.0.1: anything on
+# the mini itself can wake or stop the managed apps, nothing else can.
+# ─────────────────────────────────────────────────────────────────────────────
+name: idler
+
+services:
+  sablier:
+    image: sablierapp/sablier:1.22.1
+    container_name: sablier
+    restart: unless-stopped
+    depends_on:
+      idler-dockerproxy:
+        condition: service_started
+    command:
+      - start
+      - --provider.name=docker
+      # At its own start Sablier leaves running apps alone and gives each a
+      # session instead, so a restart of Sablier never stops an app in use.
+      - --provider.auto-stop-on-startup=false
+      - --provider.auto-warm-externally-started=true
+      - --sessions.default-duration=1h
+      - --sessions.expiration-interval=1m
+      - --strategy.dynamic.default-theme=mini
+      - --strategy.dynamic.default-refresh-frequency=3s
+      # Long enough for the slowest app here to pass its health check
+      # (Stirling-PDF allows itself 120 s).
+      - --strategy.blocking.default-timeout=3m
+      - --activity.enabled=true
+    environment:
+      DOCKER_HOST: tcp://idler-dockerproxy:2375
+    # Activity tracking: eBPF counters on each app's cgroup. They only count;
+    # they never drop or change a packet.
+    cgroup: host
+    cap_add:
+      - BPF
+      - NET_ADMIN
+    ports:
+      # home-proxy runs on the host network, so it reaches Sablier here.
+      - '127.0.0.1:${SABLIER_PORT:-10000}:10000'
+    volumes:
+      # Read once at start: restart Sablier after changing a theme.
+      - ./themes:/etc/sablier/themes:ro
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
+    networks:
+      - default
+      - docker
+
+  # Sablier's only way to Docker. It lists, inspects, starts and stops
+  # containers and follows their events; images, volumes and networks are
+  # refused. POST is needed for start and stop.
+  idler-dockerproxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: idler-dockerproxy
+    restart: unless-stopped
+    environment:
+      - CONTAINERS=1
+      - EVENTS=1
+      - VERSION=1
+      - PING=1
+      # Activity tracking reads the daemon's info to find the cgroups.
+      - INFO=1
+      - POST=1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
+    networks:
+      - docker
+
+networks:
+  # The published port needs a normal bridge.
+  default:
+    name: idler
+  # Sablier and the socket proxy only, with no way out.
+  docker:
+    name: idler-docker
+    internal: true

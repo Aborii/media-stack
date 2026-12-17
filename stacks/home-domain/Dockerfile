@@ -1,4 +1,5 @@
-# Caddy with the Cloudflare DNS plugin, which the stock image does not have.
+# Caddy with the Cloudflare DNS plugin, which the stock image does not have,
+# and Sablier's, which wakes sleeping apps (stacks/idler).
 #
 # A wildcard certificate can only be proven through DNS: Let's Encrypt asks for
 # a TXT record under the domain, and the plugin writes it with the Cloudflare
@@ -10,7 +11,9 @@
 ARG CADDY_VERSION=2
 
 FROM caddy:${CADDY_VERSION}-builder AS build
-RUN xcaddy build --with github.com/caddy-dns/cloudflare
+RUN xcaddy build \
+    --with github.com/caddy-dns/cloudflare \
+    --with github.com/sablierapp/sablier-caddy-plugin@v1.0.2
 
 FROM caddy:${CADDY_VERSION}-alpine
 COPY --from=build /usr/bin/caddy /usr/bin/caddy
