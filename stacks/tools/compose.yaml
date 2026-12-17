@@ -28,6 +28,11 @@
 #   printf 'aborii:%s\n' "$(read -rsp 'Password: ' p; printf %s "$p" | python3 \
 #     ../monitoring/glances-web/login.py hash)" > /srv/appdata/omnitools/auth/users
 # Run it again to change the password; no restart is needed.
+#
+# Firefox's sign-in page (firefox-login) is made the same way, into
+# /srv/appdata/firefox-login/auth/users. The password is FIREFOX_PASSWORD in the env
+# file, kept there only so it can be read back; nothing passes it to a
+# container.
 # ─────────────────────────────────────────────────────────────────────────────
 name: tools
 
@@ -266,29 +271,22 @@ services:
 
   # A real Firefox on the mini, shown in a web page, so browsing from the
   # phone or the PC happens from the mini's own connection. Use
-  # https://firefox.home.almofleh.dev; the fallback is https://aboriis-mini:3011
-  # with the image's own self-signed certificate. Plain HTTP never works: the
-  # page needs a secure context for its video stream.
+  # https://firefox.home.almofleh.dev; the fallback is https://aboriis-mini:3011.
+  # Both go through firefox-web, below, which shows a sign-in page first.
   #
   # The profile in /config keeps every site signed in, so whoever gets past
-  # the password has those accounts, and the image's web page also has a
-  # terminal with sudo inside the container. The password is the only gate
-  # besides the firewall; keep it long.
+  # the sign-in has those accounts, and the image's web page also has a
+  # terminal with sudo inside the container. So it publishes no port and sits
+  # alone on its own network with the gate: no other container can reach it.
+  # The password is the only gate besides the firewall; keep it long.
   firefox:
     container_name: firefox
     image: lscr.io/linuxserver/firefox:latest
     restart: unless-stopped
-    ports:
-      - '${FIREFOX_PORT:-3011}:3001'
-      # Plain HTTP, for home-proxy only; it adds the HTTPS.
-      - '127.0.0.1:${FIREFOX_HTTP_PORT:-3012}:3000'
     environment:
       PUID: ${PUID:?err}
       PGID: ${PGID:?err}
       TZ: ${TIMEZONE:?err}
-      # Basic auth in the image's own nginx, on both ports.
-      CUSTOM_USER: ${FIREFOX_USER:?err}
-      PASSWORD: ${FIREFOX_PASSWORD:?err}
       TITLE: Firefox (mini)
     volumes:
       # The Firefox profile: sign-ins, history, extensions, saved settings.
@@ -302,9 +300,68 @@ services:
         max-size: '10m'
         max-file: '3'
     networks:
-      - mediastack
+      - firefox
+
+  # Firefox's front door: the sign-in page, then the stream. Its Caddyfile
+  # (firefox-web/, next to this file) explains both ports.
+  firefox-web:
+    image: caddy:2-alpine
+    container_name: firefox-web
+    restart: unless-stopped
+    depends_on:
+      firefox-login:
+        condition: service_started
+    ports:
+      - '${FIREFOX_PORT:-3011}:443'
+      # Plain HTTP, for home-proxy only; it adds the HTTPS.
+      - '127.0.0.1:${FIREFOX_HTTP_PORT:-3012}:80'
+    volumes:
+      - ./firefox-web/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Caddy's own CA and the certificates it made for the fallback port.
+      # Losing it only means a new certificate warning.
+      - ${FOLDER_FOR_DATA:?err}/firefox-web/data:/data
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
+    networks:
+      - firefox
+
+  # The same login.py as glances-login and omnitools-login, with its own users,
+  # signing secret and cookie name. Its folder is outside Firefox's /config on
+  # purpose: the terminal inside Firefox must not be able to rewrite the users.
+  firefox-login:
+    image: python:3.12-alpine
+    container_name: firefox-login
+    restart: unless-stopped
+    command: ['python', '/app/login.py', 'serve']
+    environment:
+      TZ: ${TIMEZONE:?err}
+      LOGIN_TITLE: Firefox
+      LOGIN_COOKIE: firefox_session
+    volumes:
+      - ../monitoring/glances-web/login.py:/app/login.py:ro
+      - ${FOLDER_FOR_DATA:?err}/firefox-login/auth:/data
+    healthcheck:
+      test: ['CMD', 'python', '-c', "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=3)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
+    networks:
+      - firefox
 
 networks:
   mediastack:
     name: mediastack
     external: true
+  # Firefox, its gate and its front door only. A normal bridge, so Firefox
+  # still reaches the internet.
+  firefox:
+    name: firefox

@@ -1,0 +1,55 @@
+# firefox-web: the only way into the firefox container, behind a sign-in page.
+#
+# The form and the session check are firefox-login, a third copy of the gate
+# glances-web uses (stacks/monitoring/glances-web/login.py, which explains it).
+# Every request except the form first asks it "is this browser signed in?".
+# A 401 carries X-Login-Redirect, which becomes a 302 to the form with ?next=
+# set to where the browser was going. The stream is a WebSocket on the same
+# host, so the session cookie covers it too.
+#
+#   :80     plain HTTP on 127.0.0.1:3012, for home-proxy, which adds HTTPS
+#           as https://firefox.home.almofleh.dev
+#   :443    published as 3011, the fallback when the home names are down,
+#           with a certificate from Caddy's own CA. Browsers warn about it
+#           once. Plain HTTP is never offered on the LAN: the page needs a
+#           secure context for its video stream.
+{
+	admin off
+	auto_https disable_redirects
+}
+
+(gated) {
+	handle /login* {
+		reverse_proxy firefox-login:8000
+	}
+	handle /logout {
+		reverse_proxy firefox-login:8000
+	}
+	handle {
+		forward_auth firefox-login:8000 {
+			uri /auth
+			# The check is a plain GET. Without these, a WebSocket request
+			# would ask the gate to upgrade too, and the gate cannot.
+			header_up -Connection
+			header_up -Upgrade
+			@denied status 401
+			handle_response @denied {
+				redir {http.reverse_proxy.header.X-Login-Redirect}
+			}
+		}
+		reverse_proxy firefox:3000
+	}
+}
+
+:80 {
+	import gated
+}
+
+# Any name or address the mini is reached by. On-demand is safe here only
+# because the issuer is Caddy's own CA and the firewall keeps strangers out.
+https:// {
+	tls internal {
+		on_demand
+	}
+	import gated
+}
