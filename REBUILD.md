@@ -226,7 +226,7 @@ with an uplink, so the Pi's finding does not apply.
   failing gets the usual healing first, and the hotspot from the 10th failed
   check anyway (a home network still visible from the garden but too weak to
   use), unless the internet still answers over the radio (a router that ignores
-  ping). A scan that fails, or a hotspot that will not start, falls back to the
+  ping; such a router still gets the usual restarts and reloads, as before). A scan that fails, or a hotspot that will not start, falls back to the
   usual healing. netplan 1.2 writes saved names as `ssid=P"..."` with octal
   escapes, `wpa_cli` with hex ones; both are decoded to bytes before comparing,
   so a name like `café` still matches.
