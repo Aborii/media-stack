@@ -154,7 +154,8 @@ teardown
 
 hs_env() {
   export PASS_FILE=$T/password NET_DIR=$T/net WPA_CONF=$T/wpa.conf RUN_DIR=$T/hs
-  printf 'network={\n  ssid="Home Net"\n  psk="x"\n}\nnetwork={\n  ssid=""\n}\n' > "$WPA_CONF"
+  # netplan 1.2's own format: ssid=P"..." (see libnetplan's wpa template)
+  printf 'ctrl_interface=/run/wpa_supplicant\n\nnetwork={\n  ssid=P"Home Net"\n  key_mgmt=WPA-PSK\n  psk="x"\n}\nnetwork={\n  ssid=P""\n}\n' > "$WPA_CONF"
 }
 
 setup; hs_env
@@ -216,6 +217,52 @@ setup; hs_env
 check "known-visible: nothing saved → 1" test "$rc" = 1
 teardown
 
+setup; hs_env
+printf 'network={\n  ssid="Home Net"\n}\n' > "$WPA_CONF"
+printf 'aa\tbb\tcc\tdd\tHome Net\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: older netplan's ssid=\"...\" read too" test "$rc" = 0
+teardown
+
+setup; hs_env
+printf 'network={\n  ssid=50616e\n}\n' > "$WPA_CONF"
+printf 'aa\tbb\tcc\tdd\tCafe\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: networks saved in a form it cannot read → 2, not 'nothing saved'" test "$rc" = 2
+teardown
+
+setup
+echo 3 > "$T/run/fails"; KNOWN_RC=1 HOTSPOT_RC=1 watchdog
+check "hotspot fails to start: driver reload still runs at the 4th failure" logged "modprobe -r"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; KNOWN_RC=0 watchdog
+check "10th failure, saved network in range but never connects: hotspot anyway" logged "hotspot start"
+teardown
+
+setup
+echo 7 > "$T/run/fails"; KNOWN_RC=0 watchdog
+check "8th failure, saved network in range: no hotspot yet" not_logged "hotspot start"
+teardown
+
+setup
+: > "$T/hs/active"; STATIONS=0 KNOWN_RC=2 watchdog
+check "hotspot recheck, scan failed: stays a client" not_logged "hotspot start"
+teardown
+
+# ------------------------------------------------------------------ firewall
+
+setup
+stub() { printf '#!/bin/sh\n%s\n' "$2" > "$T/bin/$1"; chmod +x "$T/bin/$1"; }
+stub iptables  'echo "iptables $*" >> "$LOG"; case "$*" in *" -C "*|*"-L DOCKER-USER"*) exit 1 ;; esac; exit 0'
+stub ip6tables 'echo "ip6tables $*" >> "$LOG"; case "$*" in *" -C "*|*"-L DOCKER-USER"*) exit 1 ;; esac; exit 0'
+stub id 'echo 0'
+WAN_IF=wlan LAN_CIDR=10.42.0.0/24 bash "$HERE/host-firewall.sh" > "$T/out" 2>&1
+check "firewall: DHCP to the hotspot let in before the drop" \
+  sh -c 'grep -n "" "$1" | grep -F "iptables -A HOST-IN -p udp --sport 68 --dport 67 -j ACCEPT" >/dev/null &&
+         [ "$(grep -nF "iptables -A HOST-IN -p udp --sport 68 --dport 67 -j ACCEPT" "$1" | head -1 | cut -d: -f1)" -lt "$(grep -nF "iptables -A HOST-IN -j DROP" "$1" | head -1 | cut -d: -f1)" ]' _ "$T/log"
+check "firewall: hotspot subnet let in" logged "iptables -A HOST-IN -s 10.42.0.0/24 -j ACCEPT"
+teardown
+
 # join: the file must be one the page wrote
 setup; hs_env
 hotspot join /etc/passwd; rc=$?
@@ -245,6 +292,20 @@ check "join, never online: fails" test "$rc" -ne 0
 check "join, never online: file deleted" test ! -e "$J"
 check "join, never online: hotspot back" test -e "$T/hs/active"
 check "join, never online: says which network" grep -qF 'Could not join Cafe \"5G\"' "$T/hs/join-error"
+teardown
+
+setup; hs_env; joined
+printf 'old settings\n' > "$J.bak"
+JOIN_WAIT=10 hotspot join "$J"
+check "re-join fails: the network saved before comes back" grep -qx 'old settings' "$J"
+check "re-join fails: no backup left" test ! -e "$J.bak"
+teardown
+
+setup; hs_env; joined
+printf 'old settings\n' > "$J.bak"
+DEFAULT_GW=192.168.1.1 PING_RC=0 hotspot join "$J"
+check "re-join works: new settings kept, backup dropped" test ! -e "$J.bak" -a -f "$J"
+check "... and they are the new ones" grep -qF 'Cafe' "$J"
 teardown
 
 setup; hs_env; joined

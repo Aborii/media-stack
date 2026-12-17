@@ -40,6 +40,10 @@ host_in() {
   $ipt -A HOST-IN -p udp --dport 41641 -j ACCEPT
   $ipt -A HOST-IN -p tcp --dport 22 -j ACCEPT
   if [ "$ipt" = iptables ]; then
+    # DHCP requests to the mini's own hotspot (scripts/wifi-hotspot) come from
+    # 0.0.0.0, before a phone has an address in LAN_CIDR. Nothing listens on 67
+    # while the mini is a client, so this opens nothing at home.
+    $ipt -A HOST-IN -p udp --sport 68 --dport 67 -j ACCEPT
     $ipt -A HOST-IN -p icmp -j ACCEPT
     $ipt -A HOST-IN -s "$LAN_CIDR" -j ACCEPT
   else

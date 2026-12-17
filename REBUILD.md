@@ -223,7 +223,11 @@ with an uplink, so the Pi's finding does not apply.
   checks. From the third, it asks `wifi-hotspot known-visible`: if no saved
   network is in the scan, it runs `wifi-hotspot start` instead of the usual
   restart, driver reload and reboot. A saved network that is in range but
-  failing still gets the usual healing.
+  failing gets the usual healing first, and the hotspot from the 10th failed
+  check anyway (a home network still visible from the garden but too weak to
+  use). A scan that fails, or a hotspot that will not start, falls back to the
+  usual healing. netplan 1.2 writes saved names as `ssid=P"..."`; both that and
+  the older `ssid="..."` are read.
 - **What runs.** wpa_supplicant in access-point mode (`aboriis-mini`, WPA2,
   2.4 GHz channel 6; the card will not start an AP on 5 GHz under its
   regulatory rules) and a systemd-networkd file in `/run` that gives the radio
@@ -235,16 +239,21 @@ with an uplink, so the Pi's finding does not apply.
   Wi-Fi has no internet: tap "stay connected" or turn mobile data off.
 - **Joining.** The form writes `/etc/netplan/70-joined-<id>.yaml` and runs
   `wifi-hotspot join`, which stops the hotspot and tries the network for 90
-  seconds. If it cannot get online, the file is deleted and the hotspot comes
-  back with the reason on the page.
+  seconds. If it cannot get online, the settings from before come back (a
+  network joined earlier is kept as `.bak` meanwhile), and the hotspot comes
+  back with the reason on the page. Only a phone with a hotspot address may
+  post the form: containers, LXD guests and the cable to the PC can route to
+  10.42.0.1 too.
 - **Getting back.** Every 5 minutes with nobody on the hotspot, the watchdog
   stops it for about 40 seconds and looks for a saved network. A phone on it
   is never cut off. A reboot always comes back as a normal client: everything
   that marks the hotspot lives in `/run`.
-- **Firewall.** Nothing to change: `host-firewall.sh` takes the home network
-  from the radio's own route, which on the hotspot is `10.42.0.0/24`. The
-  hotspot re-runs it when it starts, and the watchdog re-runs it once a router
-  answers again.
+- **Firewall.** `host-firewall.sh` takes the home network from the radio's own
+  route, which on the hotspot is `10.42.0.0/24`. The hotspot re-runs it when it
+  starts, and the watchdog re-runs it once a router answers again. It also lets
+  in DHCP requests (UDP 68 → 67) at all times: they come from `0.0.0.0`, before
+  a phone has a hotspot address, and nothing listens on 67 while the mini is a
+  client.
 
 Install, or reinstall after a change:
 

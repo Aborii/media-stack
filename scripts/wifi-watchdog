@@ -22,6 +22,7 @@ DRY_RUN=${DRY_RUN:-0}                           # 1 = say what it would do, do n
 REBOOT_GAP=$((6 * 3600))
 MIN_UPTIME=$((30 * 60))
 HOTSPOT_AFTER=3            # failed checks before looking for a saved network
+HOTSPOT_ANYWAY=10          # failed checks before the hotspot, saved network or not
 HOTSPOT_RECHECK=$((5 * 60))
 # Long enough for the radio, once a client again, to find and join a network.
 SETTLE=${SETTLE:-30}
@@ -82,10 +83,14 @@ if [ -e "$HOTSPOT_DIR/active" ]; then
   echo "$now" > "$HOTSPOT_DIR/last-recheck"
   act stop_hotspot
   [ "$DRY_RUN" = 1 ] || sleep "$SETTLE"
+  # Only "nothing saved in range" brings the hotspot back. A saved network in
+  # range, or a scan that failed, stays a client: the failure count below
+  # still brings the hotspot back if it never connects.
   "$HOTSPOT" known-visible
   case $? in
+    1) echo "no saved network in range"; act start_hotspot ;;
     0) echo "a saved network is in range; staying off the hotspot" ;;
-    *) echo "no saved network in range"; act start_hotspot ;;
+    *) echo "could not scan; staying off the hotspot" ;;
   esac
   exit 0
 fi
@@ -108,16 +113,30 @@ echo "$fails" > "$RUN_DIR/fails"
 echo "router ${GW:-(none)} unreachable on $IF ($fails checks in a row)"
 
 # Nothing saved in range: restarting the radio or the box will not find one.
+# After HOTSPOT_ANYWAY failures the hotspot starts whatever the scan says: a
+# saved network can be in range and still unusable (too weak from the garden,
+# its password changed), and the 5-minute recheck goes back to it if it heals.
+# A hotspot that fails to start falls through to the usual healing.
 if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
-  "$HOTSPOT" known-visible
-  case $? in
-    1)
-      echo "no saved network in range"
-      act start_hotspot && echo 0 > "$RUN_DIR/fails"
+  if [ "$fails" -ge "$HOTSPOT_ANYWAY" ]; then
+    reason="still no router after $fails checks"
+    want_hotspot=1
+  else
+    "$HOTSPOT" known-visible
+    case $? in
+      1) reason="no saved network in range"; want_hotspot=1 ;;
+      2) echo "could not scan; healing as usual"; want_hotspot=0 ;;
+      *) want_hotspot=0 ;;
+    esac
+  fi
+  if [ "$want_hotspot" = 1 ]; then
+    echo "$reason"
+    if act start_hotspot; then
+      echo 0 > "$RUN_DIR/fails"
       exit 0
-      ;;
-    2) echo "could not scan; healing as usual" ;;
-  esac
+    fi
+    echo "the hotspot did not start; healing as usual"
+  fi
 fi
 
 if [ "$fails" -eq 2 ]; then

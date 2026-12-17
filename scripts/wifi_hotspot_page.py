@@ -19,6 +19,7 @@ hotspot runs.
 
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
@@ -37,6 +38,7 @@ CADDYFILE = os.environ.get(
 RUN_DIR = os.environ.get("RUN_DIR", "/run/wifi-hotspot")
 NETPLAN_DIR = os.environ.get("NETPLAN_DIR", "/etc/netplan")
 HOTSPOT = os.environ.get("HOTSPOT", "/usr/local/sbin/wifi-hotspot")
+HOTSPOT_NET = ipaddress.ip_network(f"{ADDR}/24", strict=False)
 JOIN_UNIT = "wifi-hotspot-join"
 MAX_BODY = 4096
 
@@ -249,6 +251,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/join":
             self.send_html(404, render_message("Nothing here."))
             return
+        if not may_join(self.client_address[0], self.headers.get("Origin"), self.headers.get("Referer")):
+            self.send_html(403, render_message("Only a phone on the hotspot can change the Wi-Fi."))
+            return
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
@@ -271,6 +276,26 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{self.address_string()} {fmt % args}", flush=True)
 
 
+def may_join(client, origin, referer):
+    """Only a phone on the hotspot, from this page. Containers, LXD guests and
+    the cable to the PC can route to 10.42.0.1 too, but their source address
+    is not a hotspot lease; the mini's own address is refused so nothing on
+    host networking passes. A form posted from another site carries that
+    site's Origin."""
+    try:
+        addr = ipaddress.ip_address(client)
+    except ValueError:
+        return False
+    if addr not in HOTSPOT_NET or str(addr) == ADDR:
+        return False
+    own = f"http://{ADDR}:{PORT}"
+    if origin is not None and origin != own:
+        return False
+    if origin is None and referer is not None and not referer.startswith(own + "/"):
+        return False
+    return True
+
+
 def handle_join(ssid, password):
     """(HTTP status, message) for one join request."""
     error = validate(ssid, password)
@@ -281,10 +306,19 @@ def handle_join(ssid, password):
     if join_running():
         return 409, "The mini is already trying a network. Wait for it to finish."
     path = joined_path(ssid)
+    # A network joined before is kept aside, so a failed retry (a typo, out of
+    # range) puts it back instead of losing it. `wifi-hotspot join` restores
+    # or drops this; netplan ignores the name, as it does not end in .yaml.
+    backup = path + ".bak"
+    if os.path.exists(path):
+        os.replace(path, backup)
     write_private(path, netplan_yaml(IFACE, ssid, password))
     if not start_join(path):
-        os.remove(path)
-        return 500, "Could not start joining. Nothing was saved."
+        if os.path.exists(backup):
+            os.replace(backup, path)
+        else:
+            os.remove(path)
+        return 500, "Could not start joining. Nothing changed."
     return 202, (
         f"Joining {ssid}. The hotspot turns off now. If the mini joins, reach it "
         "by its usual names on that network. If not, the hotspot comes back in "

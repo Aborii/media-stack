@@ -145,6 +145,29 @@ class Render(unittest.TestCase):
         self.assertEqual(page.read_scan("B\n\nA\nB\n  \n"), ["A", "B"])
 
 
+class MayJoin(unittest.TestCase):
+    OWN = "http://10.42.0.1:8099"
+
+    def test_phone_on_the_hotspot(self):
+        self.assertTrue(page.may_join("10.42.0.57", self.OWN, self.OWN + "/"))
+        self.assertTrue(page.may_join("10.42.0.57", None, None))
+
+    def test_not_from_a_container_lxd_or_the_cable(self):
+        for addr in ("172.28.10.5", "10.217.4.20", "10.10.10.1", "127.0.0.1", "100.70.1.2"):
+            self.assertFalse(page.may_join(addr, None, None), addr)
+
+    def test_not_from_the_mini_itself(self):
+        self.assertFalse(page.may_join("10.42.0.1", None, None))
+
+    def test_not_from_another_site(self):
+        self.assertFalse(page.may_join("10.42.0.57", "https://evil.example", None))
+        self.assertFalse(page.may_join("10.42.0.57", None, "https://evil.example/x"))
+        self.assertFalse(page.may_join("10.42.0.57", "null", None))
+
+    def test_garbage_address(self):
+        self.assertFalse(page.may_join("not-an-ip", None, None))
+
+
 class Join(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -178,6 +201,29 @@ class Join(unittest.TestCase):
         self.assertEqual(status, 202)
         path = page.joined_path("Cafe")
         start.assert_called_once_with(path)
+        self.assertEqual(self.files(), [os.path.basename(path)])
+
+    def test_rejoin_keeps_the_old_file_aside(self):
+        path = page.joined_path("Cafe")
+        with open(path, "w") as f:
+            f.write("old")
+        with mock.patch.object(page, "join_running", return_value=False), \
+             mock.patch.object(page, "start_join", return_value=True):
+            page.handle_join("Cafe", "longenough")
+        with open(path + ".bak") as f:
+            self.assertEqual(f.read(), "old")
+        with open(path) as f:
+            self.assertIn("longenough", f.read())
+
+    def test_rejoin_that_cannot_start_puts_the_old_file_back(self):
+        path = page.joined_path("Cafe")
+        with open(path, "w") as f:
+            f.write("old")
+        with mock.patch.object(page, "join_running", return_value=False), \
+             mock.patch.object(page, "start_join", return_value=False):
+            page.handle_join("Cafe", "longenough")
+        with open(path) as f:
+            self.assertEqual(f.read(), "old")
         self.assertEqual(self.files(), [os.path.basename(path)])
 
     def test_join_that_cannot_start_leaves_nothing(self):

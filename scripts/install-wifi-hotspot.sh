@@ -21,11 +21,10 @@ PASS_FILE=/etc/wifi-hotspot/password
 note() { printf '  %s\n' "$*"; }
 
 echo "== scripts =="
-install -m 755 "$REPO/scripts/wifi-watchdog" /usr/local/sbin/wifi-watchdog
 install -m 755 "$REPO/scripts/wifi-hotspot" /usr/local/sbin/wifi-hotspot
 install -d -m 755 /usr/local/lib/wifi-hotspot
 install -m 644 "$REPO/scripts/wifi_hotspot_page.py" /usr/local/lib/wifi-hotspot/page.py
-note "installed into /usr/local/sbin and /usr/local/lib/wifi-hotspot"
+note "installed into /usr/local/sbin and /usr/local/lib/wifi-hotspot (the watchdog comes last)"
 
 echo
 echo "== units =="
@@ -33,13 +32,11 @@ for unit in wifi-watchdog.service wifi-watchdog.timer wifi-hotspot-ap.service wi
   install -m 644 "$REPO/systemd/$unit" "$UNITS/$unit"
 done
 systemctl daemon-reload
-systemctl enable --now wifi-watchdog.timer
-note "watchdog timer enabled; the hotspot units are started by the watchdog only"
 
 echo
 echo "== settings =="
 # The page links each service by its name under the home domain.
-domain=$(sed -n 's/^HOME_DOMAIN=//p' "$REPO/docker-compose.env" | tail -n 1)
+domain=$(sed -n 's/^HOME_DOMAIN=//p' "$REPO/docker-compose.env" 2>/dev/null | tail -n 1 || true)
 printf 'HOME_DOMAIN=%s\n' "$domain" > /etc/default/wifi-hotspot
 note "home domain for the page: ${domain:-(none found, links by address only)}"
 
@@ -58,6 +55,18 @@ else
   unset p1 p2
   note "saved to $PASS_FILE"
 fi
+
+echo
+echo "== watchdog =="
+# Last, once the password is in: the firewall needs the DHCP rule for phones
+# on the hotspot, and the watchdog must not reach a hotspot it cannot start.
+if systemctl -q is-enabled media-stack-firewall.service 2>/dev/null; then
+  systemctl restart media-stack-firewall.service
+  note "firewall re-applied (DHCP for the hotspot)"
+fi
+install -m 755 "$REPO/scripts/wifi-watchdog" /usr/local/sbin/wifi-watchdog
+systemctl enable --now wifi-watchdog.timer
+note "watchdog installed and its timer enabled; the hotspot units are started by it only"
 
 echo
 echo "== by hand, once, in AdGuard (Filters -> Custom filtering rules) =="

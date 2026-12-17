@@ -47,10 +47,11 @@ reload_firewall() {
 }
 
 # The saved networks, one SSID per line, read from the file netplan generated
-# for wpa_supplicant. Only plain ssid="..." entries: netplan writes every
-# network that way.
+# for wpa_supplicant. netplan 1.2 writes ssid=P"..." (printf-escaped); older
+# ones ssid="...". Both are read; a name with escapes in it may not match the
+# scan, which only ever errs towards "cannot tell" or the hotspot.
 saved_ssids() {
-  sed -n 's/^[[:space:]]*ssid="\(.*\)"[[:space:]]*$/\1/p' "$WPA_CONF" 2>/dev/null
+  sed -n 's/^[[:space:]]*ssid=P\{0,1\}"\(.*\)"[[:space:]]*$/\1/p' "$WPA_CONF" 2>/dev/null
 }
 
 # The networks the client radio last saw, one SSID per line.
@@ -65,7 +66,13 @@ visible_ssids() {
 known_visible() {
   # Empty lines dropped: as a grep pattern an empty line matches everything.
   saved_ssids | grep -v '^$' > "$RUN_DIR/saved"
-  [ -s "$RUN_DIR/saved" ] || return 1
+  if [ ! -s "$RUN_DIR/saved" ]; then
+    # Networks in the file but none read: a format this does not know. Say
+    # "cannot tell" rather than "nothing saved", or the mini would leave a
+    # home network it could have rejoined.
+    grep -q 'network={' "$WPA_CONF" 2>/dev/null && return 2
+    return 1
+  fi
   visible=$(visible_ssids) || return 2
   printf '%s\n' "$visible" > "$RUN_DIR/scan"
   printf '%s\n' "$visible" | grep -qxF -f "$RUN_DIR/saved"
@@ -185,16 +192,18 @@ join() {
   if netplan generate && netplan apply; then
     waited=0
     while [ "$waited" -lt "$JOIN_WAIT" ]; do
-      if online; then say "joined"; return 0; fi
+      if online; then rm -f "$file.bak"; say "joined"; return 0; fi
       sleep 5
       waited=$((waited + 5))
     done
   fi
   ssid=$(sed -n 's/^ *"\(.*\)":\( {}\)\{0,1\}$/\1/p' "$file" | head -n 1)
-  rm -f "$file"
+  # The settings from before this try come back (a network joined earlier),
+  # or the new file goes.
+  if [ -f "$file.bak" ]; then mv -f "$file.bak" "$file"; else rm -f "$file"; fi
   netplan generate && netplan apply
   rm -f "$RUN_DIR/scan"
-  printf 'Could not join %s. It was not saved; check the password and try again.\n' "$ssid" > "$RUN_DIR/join-error"
+  printf 'Could not join %s. Nothing changed; check the password and try again.\n' "$ssid" > "$RUN_DIR/join-error"
   if start; then say "could not join; hotspot back"; else say "could not join, and the hotspot did not come back"; fi
   return 1
 }
