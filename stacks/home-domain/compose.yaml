@@ -25,7 +25,7 @@
 #   2. Move Glances off tailnet 443, or Caddy cannot bind it:
 #        tailscale serve --https=443 off
 #        tailscale serve --bg --https=8447 http://127.0.0.1:61210
-#   3. mkdir -p ${FOLDER_FOR_DATA}/home-proxy/{data,config}
+#   3. mkdir -p ${FOLDER_FOR_DATA}/home-proxy/{data,config} ${FOLDER_FOR_DATA}/apps
 #   4. docker compose up -d --build
 # ─────────────────────────────────────────────────────────────────────────────
 name: home-domain
@@ -48,6 +48,10 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ${FOLDER_FOR_DATA:?err}/home-proxy/data:/data
       - ${FOLDER_FOR_DATA:?err}/home-proxy/config:/config
+      # apps.<HOME_DOMAIN>: written by scripts/publish-app.sh, only read here.
+      # mkdir it as yourself before the `up` that adds this line: a folder
+      # Docker makes is root's, and publish-app.sh cannot write to it.
+      - ${FOLDER_FOR_DATA:?err}/apps:/srv/apps:ro
     logging:
       driver: 'json-file'
       options:
