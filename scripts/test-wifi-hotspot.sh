@@ -29,7 +29,14 @@ esac
 exit 0'
   stub iw         'case "$*" in *"station dump"*) i=0; while [ $i -lt ${STATIONS:-0} ]; do echo "Station aa:bb:cc:dd:ee:0$i (on wlan)"; i=$((i+1)); done ;; esac'
   stub ip         'echo "ip $*" >> "$LOG"
-case "$*" in *"route show default"*) [ -n "${DEFAULT_GW:-}" ] && echo "default via $DEFAULT_GW dev wlan proto dhcp" ;; esac
+case "$*" in *"route show default"*) gw=${DEFAULT_GW-192.168.70.1}; [ -n "$gw" ] && echo "default via $gw dev wlan proto dhcp" ;; esac
+exit 0'
+  stub systemctl  'echo "systemctl $*" >> "$LOG"
+case "$*" in
+  "start wifi-hotspot-ap.service") exit ${AP_RC:-0} ;;
+  *"is-active wifi-hotspot-ap.service"*) exit ${AP_ACTIVE_RC:-0} ;;
+  *is-enabled*) exit 0 ;;
+esac
 exit 0'
   stub wpa_cli    'case "$*" in
   *scan_results*) printf "bssid / frequency / signal level / flags / ssid\n"; [ -f "${SCAN_FILE:-/nonexistent}" ] && cat "$SCAN_FILE"; exit 0 ;;
@@ -39,8 +46,10 @@ esac'
   stub hotspot    'echo "hotspot $*" >> "$LOG"; [ "$1" = known-visible ] && exit ${KNOWN_RC:-1}; exit ${HOTSPOT_RC:-0}'
   export PATH="$T/bin:$PATH"
   export RUN_DIR=$T/run STATE_DIR=$T/state HOTSPOT_DIR=$T/hs HOTSPOT=$T/bin/hotspot
-  export IF=wlan GW=192.168.70.1 SETTLE=0 SCAN_WAIT=0 JOIN_DELAY=0
-  unset PING_RC PING_INTERNET_RC LOCK_WAIT KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
+  export IF=wlan SETTLE=0 SCAN_WAIT=0 JOIN_DELAY=0 NETPLAN_DIR=$T/netplan
+  # Booted 100 s ago unless a test says otherwise, so no reboot is allowed.
+  echo "100.00 200.00" > "$T/uptime"; export UPTIME_FILE=$T/uptime
+  unset GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
 }
 
 teardown() { rm -rf "$T"; }
@@ -100,7 +109,7 @@ check "2nd failure: no hotspot yet" not_logged "hotspot start"
 teardown
 
 setup
-GW= ; echo 5 > "$T/run/fails"; KNOWN_RC=1 GW= watchdog
+echo 5 > "$T/run/fails"; KNOWN_RC=1 DEFAULT_GW= watchdog
 check "no default route at all (boot somewhere new): hotspot starts" logged "hotspot start"
 teardown
 
@@ -110,8 +119,47 @@ check "hotspot fails to start: fails not reset, healing continues" test "$(cat "
 teardown
 
 setup
-: > "$T/hs/active"; STATIONS=1 watchdog
+: > "$T/hs/active"; echo $(( $(date +%s) - 600 )) > "$T/hs/last-recheck"; STATIONS=1 watchdog
 check "hotspot up, a phone on it: left alone" not_logged "hotspot stop"
+teardown
+
+setup
+: > "$T/hs/active"; echo $(( $(date +%s) - 4 * 3600 )) > "$T/hs/last-recheck"; STATIONS=1 KNOWN_RC=0 watchdog
+check "hotspot up 4 hours with a phone on it: rechecked anyway" logged "hotspot stop"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; AP_ACTIVE_RC=3 watchdog
+check "access point gone (networkd restart): hotspot brought back at once" logged "hotspot start"
+check "... after a clean stop" logged "hotspot stop"
+teardown
+
+setup
+: > "$T/hs/active"; STATIONS=0 KNOWN_RC=2 PING_RC=1 watchdog
+check "recheck, scan failed and nothing answers: hotspot back at the next failure" test "$(cat "$T/run/fails")" = 9
+teardown
+
+setup
+echo 3 > "$T/run/fails"; KNOWN_RC=0 PING_RC=1 PING_INTERNET_RC=0 watchdog
+check "router ignores ping, internet answers: no driver reload" not_logged "modprobe"
+check "router ignores ping, internet answers: no hotspot" not_logged "hotspot start"
+check "router ignores ping, internet answers: count reset" test "$(cat "$T/run/fails")" = 0
+teardown
+
+setup
+echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; KNOWN_RC=0 watchdog
+check "10th failure, saved network in range, reboot allowed: reboot first" logged "systemctl reboot"
+check "... not the hotspot" not_logged "hotspot start"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; KNOWN_RC=1 watchdog
+check "10th failure, nothing saved in range, reboot allowed: hotspot, no reboot" not_logged "systemctl reboot"
+teardown
+
+setup
+printf 'old\n' > "$T/netplan/70-joined-abc.yaml.bak"; PING_RC=0 watchdog
+check "connected: a leftover backup of the setup page is dropped" test ! -e "$T/netplan/70-joined-abc.yaml.bak"
 teardown
 
 setup
@@ -199,6 +247,12 @@ printf 'longenough\n' > "$PASS_FILE"; hotspot start; : > "$T/log"; hotspot stop
 check "stop: client back" logged "systemctl start netplan-wpa-wlan.service"
 check "stop: not active" test ! -e "$T/hs/active"
 check "stop: network file removed" test ! -e "$T/net/05-wifi-hotspot.network"
+teardown
+
+setup; hs_env
+printf 'Old Cafe\n' > "$T/hs/scan"; printf 'Could not join X.\n' > "$T/hs/join-error"; hotspot stop
+check "stop: the page's old network list goes" test ! -e "$T/hs/scan"
+check "stop: the page's old error goes" test ! -e "$T/hs/join-error"
 teardown
 
 setup; hs_env

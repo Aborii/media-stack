@@ -189,6 +189,9 @@ stop() {
   systemctl start "netplan-wpa-$IF.service"
   networkctl reconfigure "$IF"
   rm -f "$RUN_DIR/active"
+  # The page's list of networks and its last error belong to this hotspot; a
+  # later one scans afresh. join writes its own error after this.
+  rm -f "$RUN_DIR/scan" "$RUN_DIR/join-error"
   say "stopped; back to the saved networks"
 }
 

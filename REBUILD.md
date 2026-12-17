@@ -219,17 +219,20 @@ The mini does something else: with one radio, it becomes an access point only
 a garden, or to a new flat before the password is known. Nothing shares the air
 with an uplink, so the Pi's finding does not apply.
 
-- **How it starts.** `wifi-watchdog` (every minute) counts failed router
-  checks. From the third, it asks `wifi-hotspot known-visible`: if no saved
-  network is in the scan, it runs `wifi-hotspot start` instead of the usual
-  restart, driver reload and reboot. A saved network that is in range but
-  failing gets the usual healing first, and the hotspot from the 10th failed
-  check anyway (a home network still visible from the garden but too weak to
-  use), unless the internet still answers over the radio (a router that ignores
-  ping; such a router still gets the usual restarts and reloads, as before). A scan that fails, or a hotspot that will not start, falls back to the
-  usual healing. netplan 1.2 writes saved names as `ssid=P"..."` with octal
-  escapes, `wpa_cli` with hex ones; both are decoded to bytes before comparing,
-  so a name like `café` still matches.
+- **How it starts.** `wifi-watchdog` (every minute) counts failed checks: a
+  check passes when the router answers, or the internet (1.1.1.1) does through
+  the radio, so a router that ignores ping is left alone. From the third
+  failure, it asks `wifi-hotspot known-visible`: if no saved network is in the
+  scan, it runs `wifi-hotspot start` instead of the usual restart, driver
+  reload and reboot. A saved network that is in range but failing gets the
+  usual healing first, and the hotspot from the 10th failed check anyway (a
+  home network still visible from the garden but too weak to use), except that
+  a reboot the 6-hour rule allows comes before it, so a radio only a reboot
+  fixes is not left bouncing between hotspot and client. A scan that fails, or
+  a hotspot that will not start, falls back to the usual healing. netplan 1.2
+  writes saved names as `ssid=P"..."` with octal escapes, `wpa_cli` with hex
+  ones; both are decoded to bytes before comparing, so a name like `café`
+  still matches.
 - **What runs.** wpa_supplicant in access-point mode (`aboriis-mini`, WPA2,
   2.4 GHz channel 6; the card will not start an AP on 5 GHz under its
   regulatory rules) and a systemd-networkd file in `/run` that gives the radio
@@ -242,15 +245,21 @@ with an uplink, so the Pi's finding does not apply.
 - **Joining.** The form writes `/etc/netplan/70-joined-<id>.yaml` and runs
   `wifi-hotspot join`, which stops the hotspot and tries the network for 90
   seconds. If it cannot get online, the settings from before come back (a
-  network joined earlier is kept as `.bak` meanwhile), and the hotspot comes
-  back with the reason on the page. Only a phone with a hotspot address may
+  network joined earlier is kept as `.bak` meanwhile; the watchdog drops any
+  `.bak` once a network answers, so an old copy never comes back over working
+  settings), and the hotspot comes back with the reason on the page. Only a phone with a hotspot address may
   post the form: containers, LXD guests and the cable to the PC can route to
   10.42.0.1 too.
 - **Getting back.** Every 5 minutes with nobody on the hotspot, the watchdog
-  stops it for about a minute and looks for a saved network. If one is in
-  range but neither its router nor the internet answers once the radio has had
-  a minute to join, the hotspot is back at the next check. A phone on it is never cut off. A reboot always comes back as a normal client: everything
-  that marks the hotspot lives in `/run`.
+  stops it for about a minute and looks for a saved network. If none is in
+  range, or one is but nothing answers on it once the radio has had a minute
+  to join, the hotspot is back at the next check. A phone on it is not cut off
+  for 3 hours (a film); after that the check runs anyway, so a phone left
+  connected cannot keep the mini off its home network. If the access point
+  goes down on its own (a networkd restart stops it), the next check starts it
+  again. A reboot always comes back as a normal client: everything that marks
+  the hotspot lives in `/run`, and the page's network list and last error go
+  with each stop.
 - **Firewall.** `host-firewall.sh` takes the home network from the radio's own
   route, which on the hotspot is `10.42.0.0/24`. The hotspot re-runs it when it
   starts, and the watchdog re-runs it once a router answers again. It also lets

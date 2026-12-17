@@ -25,6 +25,9 @@ MIN_UPTIME=$((30 * 60))
 HOTSPOT_AFTER=3            # failed checks before looking for a saved network
 HOTSPOT_ANYWAY=10          # failed checks before the hotspot, saved network or not
 HOTSPOT_RECHECK=$((5 * 60))
+HOTSPOT_FORCE=$((3 * 3600)) # recheck even with a phone on the hotspot after this
+NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
+UPTIME_FILE=${UPTIME_FILE:-/proc/uptime}
 # Long enough for the radio, once a client again, to find and join a network.
 SETTLE=${SETTLE:-30}
 
@@ -57,8 +60,23 @@ reboot_box() {
 
 internet_ok() { ping -c 2 -W 2 -I "$IF" 1.1.1.1 >/dev/null 2>&1; }
 
+# The router answers, or the internet does through the radio (a router that
+# ignores ping on a network that works is not a failure to heal).
+connected() {
+  gw=$(ip -4 route show default dev "$IF" 2>/dev/null | awk '{print $3; exit}')
+  [ -n "$gw" ] || return 1
+  ping -c 3 -i 1 -W 2 -I "$IF" "$gw" >/dev/null 2>&1 || internet_ok
+}
+
+reboot_allowed() {
+  up=$(cut -d. -f1 "$UPTIME_FILE")
+  last_boot=$(cat "$STATE_DIR/last-reboot" 2>/dev/null || echo 0)
+  [ "$up" -ge "$MIN_UPTIME" ] && [ $(($(date +%s) - last_boot)) -ge "$REBOOT_GAP" ]
+}
+
 start_hotspot() { "$HOTSPOT" start; }
 stop_hotspot() { "$HOTSPOT" stop; }
+restart_hotspot() { "$HOTSPOT" stop; "$HOTSPOT" start; }
 
 # The hotspot let 10.42.0.0/24 through the firewall; the home network it is
 # back on gets its own rule once the router answers.
@@ -76,50 +94,60 @@ flock -n 9 || { echo "a join or another check is running"; exit 0; }
 
 if [ -e "$HOTSPOT_DIR/active" ]; then
   echo 0 > "$RUN_DIR/fails"
+  # The access point can go without the hotspot being stopped: a networkd
+  # restart (a package upgrade) starts the client service, which Conflicts=
+  # with it. Bring it straight back rather than at the next recheck.
+  if ! systemctl -q is-active wifi-hotspot-ap.service; then
+    echo "the hotspot's access point is down; starting it again"
+    act restart_hotspot
+    exit 0
+  fi
   now=$(date +%s)
   last=$(cat "$HOTSPOT_DIR/last-recheck" 2>/dev/null || echo 0)
   [ $((now - last)) -ge "$HOTSPOT_RECHECK" ] || exit 0
-  # Someone is on it, maybe half-way through a film: leave it alone.
-  if [ "$(iw dev "$IF" station dump 2>/dev/null | grep -c '^Station')" -gt 0 ]; then
+  # Someone is on it, maybe half-way through a film: leave it alone, but not
+  # for ever. A phone set to stay connected would otherwise keep the mini off
+  # its home network after the router comes back.
+  if [ $((now - last)) -lt "$HOTSPOT_FORCE" ] &&
+     [ "$(iw dev "$IF" station dump 2>/dev/null | grep -c '^Station')" -gt 0 ]; then
     exit 0
   fi
   echo "$now" > "$HOTSPOT_DIR/last-recheck"
   act stop_hotspot
   [ "$DRY_RUN" = 1 ] || sleep "$SETTLE"
-  # Only "nothing saved in range" brings the hotspot back. A saved network in
-  # range, or a scan that failed, stays a client: the failure count below
-  # still brings the hotspot back if it never connects.
+  # Only "nothing saved in range" brings the hotspot back at once. A saved
+  # network in range, or a scan that failed, stays a client for one more
+  # check: in range is not usable (the home network seen weakly from the
+  # garden), so if nothing answers once the radio has had time to join, the
+  # next failed check brings the hotspot back instead of after ten more.
   "$HOTSPOT" known-visible
   case $? in
-    1) echo "no saved network in range"; act start_hotspot ;;
-    0)
-      echo "a saved network is in range; staying off the hotspot"
-      # In range is not usable (the home network seen weakly from the
-      # garden): if no router answers once the radio has had time to join,
-      # the next failed check brings the hotspot straight back instead of
-      # after ten more.
-      [ "$DRY_RUN" = 1 ] || sleep "$SETTLE"
-      gw=$(ip -4 route show default dev "$IF" 2>/dev/null | awk '{print $3; exit}')
-      if [ -z "$gw" ] || { ! ping -c 3 -i 1 -W 2 -I "$IF" "$gw" >/dev/null 2>&1 && ! internet_ok; }; then
-        echo "but no router answers on it"
-        echo $((HOTSPOT_ANYWAY - 1)) > "$RUN_DIR/fails"
-      fi
-      ;;
-    *) echo "could not scan; staying off the hotspot" ;;
+    1) echo "no saved network in range"; act start_hotspot; exit 0 ;;
+    0) echo "a saved network is in range; trying it" ;;
+    *) echo "could not scan; trying the saved networks" ;;
   esac
+  [ "$DRY_RUN" = 1 ] || sleep "$SETTLE"
+  if ! connected; then
+    echo "but nothing answers on it"
+    echo $((HOTSPOT_ANYWAY - 1)) > "$RUN_DIR/fails"
+  fi
   exit 0
 fi
 
 fails=$(cat "$RUN_DIR/fails" 2>/dev/null || echo 0)
 
-if [ -n "$GW" ] && ping -c 3 -i 1 -W 2 -I "$IF" "$GW" >/dev/null 2>&1; then
-  [ "$fails" -gt 0 ] && echo "router reachable again after $fails failed checks"
+if connected; then
+  [ "$fails" -gt 0 ] && echo "connected again after $fails failed checks"
   echo 0 > "$RUN_DIR/fails"
   if [ -e "$HOTSPOT_DIR/firewall-stale" ]; then
     if act reload_firewall && [ "$DRY_RUN" != 1 ]; then
       rm -f "$HOTSPOT_DIR/firewall-stale"
     fi
   fi
+  # The settings the setup page set aside are only needed while a join is
+  # being tried (this holds the lock, so none is). The ones live now work, so
+  # an older copy must never come back over them.
+  [ "$DRY_RUN" = 1 ] || rm -f "$NETPLAN_DIR"/70-joined-*.yaml.bak
   exit 0
 fi
 
@@ -131,22 +159,23 @@ echo "router ${GW:-(none)} unreachable on $IF ($fails checks in a row)"
 # After HOTSPOT_ANYWAY failures the hotspot starts whatever the scan says: a
 # saved network can be in range and still unusable (too weak from the garden,
 # its password changed). The 5-minute recheck tries it again, and comes
-# straight back to the hotspot if its router still does not answer.
+# straight back to the hotspot if nothing answers on it. One exception: with
+# a saved network in range and a reboot allowed, the reboot comes first, so a
+# radio only a reboot fixes is not left bouncing between hotspot and client.
 # A hotspot that fails to start falls through to the usual healing.
 if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
+  "$HOTSPOT" known-visible
+  seen=$?
   if [ "$fails" -ge "$HOTSPOT_ANYWAY" ]; then
-    # A router that ignores ping on a network that works: not a reason to
-    # leave it.
-    if internet_ok; then
-      echo "the router does not answer ping, but the internet does over $IF"
+    if [ "$seen" = 0 ] && reboot_allowed; then
+      echo "a saved network is in range; rebooting before the hotspot"
       want_hotspot=0
     else
-      reason="still no router after $fails checks"
+      reason="still nothing after $fails checks"
       want_hotspot=1
     fi
   else
-    "$HOTSPOT" known-visible
-    case $? in
+    case $seen in
       1) reason="no saved network in range"; want_hotspot=1 ;;
       2) echo "could not scan; healing as usual"; want_hotspot=0 ;;
       *) want_hotspot=0 ;;
@@ -168,9 +197,9 @@ elif [ "$fails" -eq 4 ]; then
   act reload_driver
 elif [ "$fails" -ge 7 ]; then
   now=$(date +%s)
-  up=$(cut -d. -f1 /proc/uptime)
+  up=$(cut -d. -f1 "$UPTIME_FILE")
   last=$(cat "$STATE_DIR/last-reboot" 2>/dev/null || echo 0)
-  if [ "$up" -ge "$MIN_UPTIME" ] && [ $((now - last)) -ge "$REBOOT_GAP" ]; then
+  if reboot_allowed; then
     act reboot_box
   elif [ $(((fails - 4) % 5)) -eq 0 ]; then
     echo "reboot held back (uptime ${up}s, last watchdog reboot $((now - last))s ago)"
