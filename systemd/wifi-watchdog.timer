@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Wi-Fi watchdog every minute
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

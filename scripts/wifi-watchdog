@@ -1,0 +1,72 @@
+#!/bin/sh
+# Wi-Fi watchdog for aboriis-mini, run every minute by wifi-watchdog.timer.
+# The mini is only reachable over Wi-Fi, so when it loses the router it heals itself:
+# restart the Wi-Fi service, then reload the driver, then reboot (at most once per 6 h).
+# Only the router is checked, never the internet, so an ISP outage triggers nothing.
+# Stop it with: sudo systemctl disable --now wifi-watchdog.timer
+
+IF=${IF:-wlp132s0f0}
+# The router is read from the default route each run, so a new home network
+# (2026-12-02: 192.168.0.x -> 10.123.1.x) needs no edit here.
+GW=${GW:-$(ip -4 route show default dev "$IF" 2>/dev/null | awk '{print $3; exit}')}
+RUN_DIR=${RUN_DIR:-/run/wifi-watchdog}          # failure count; a reboot clears it
+STATE_DIR=${STATE_DIR:-/var/lib/wifi-watchdog}  # last watchdog reboot; survives reboots
+DRY_RUN=${DRY_RUN:-0}                           # 1 = say what it would do, do nothing
+REBOOT_GAP=$((6 * 3600))
+MIN_UPTIME=$((30 * 60))
+
+act() {
+  echo "action: $1"
+  [ "$DRY_RUN" = 1 ] || "$1"
+}
+
+restart_wifi() {
+  systemctl restart "netplan-wpa-$IF.service"
+  networkctl reconfigure "$IF"
+}
+
+# The Wi-Fi service Requires= the device, so it stops when the driver unloads and
+# does not come back by itself; it has to be started again by hand.
+reload_driver() {
+  systemctl stop "netplan-wpa-$IF.service"
+  modprobe -r iwlmld iwlwifi
+  sleep 3
+  modprobe iwlwifi
+  for i in $(seq 1 30); do [ -e "/sys/class/net/$IF" ] && break; sleep 1; done
+  systemctl restart "netplan-wpa-$IF.service"
+  networkctl reconfigure "$IF"
+}
+
+reboot_box() {
+  date +%s > "$STATE_DIR/last-reboot"
+  systemctl reboot
+}
+
+mkdir -p "$RUN_DIR" "$STATE_DIR"
+fails=$(cat "$RUN_DIR/fails" 2>/dev/null || echo 0)
+
+if ping -c 3 -i 1 -W 2 -I "$IF" "$GW" >/dev/null 2>&1; then
+  [ "$fails" -gt 0 ] && echo "router reachable again after $fails failed checks"
+  echo 0 > "$RUN_DIR/fails"
+  exit 0
+fi
+
+fails=$((fails + 1))
+echo "$fails" > "$RUN_DIR/fails"
+echo "router $GW unreachable on $IF ($fails checks in a row)"
+
+if [ "$fails" -eq 2 ]; then
+  act restart_wifi
+elif [ "$fails" -eq 4 ]; then
+  act reload_driver
+elif [ "$fails" -ge 7 ]; then
+  now=$(date +%s)
+  up=$(cut -d. -f1 /proc/uptime)
+  last=$(cat "$STATE_DIR/last-reboot" 2>/dev/null || echo 0)
+  if [ "$up" -ge "$MIN_UPTIME" ] && [ $((now - last)) -ge "$REBOOT_GAP" ]; then
+    act reboot_box
+  elif [ $(((fails - 4) % 5)) -eq 0 ]; then
+    echo "reboot held back (uptime ${up}s, last watchdog reboot $((now - last))s ago)"
+    act reload_driver
+  fi
+fi
