@@ -227,7 +227,8 @@ with an uplink, so the Pi's finding does not apply.
   reload and reboot. A saved network that is in range but failing gets the
   usual healing first, and the hotspot from the 10th failed check anyway (a
   home network still visible from the garden but too weak to use), except that
-  a reboot the 6-hour rule allows comes before it, so a radio only a reboot
+  a reboot the reboot rule allows (30 minutes up, 6 hours since the last
+  watchdog reboot) comes before it, so a radio only a reboot
   fixes is not left bouncing between hotspot and client. A scan that fails, or
   a hotspot that will not start, falls back to the usual healing. netplan 1.2
   writes saved names as `ssid=P"..."` with octal escapes, `wpa_cli` with hex

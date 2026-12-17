@@ -9,7 +9,8 @@
 # When none of the saved networks is in range at all (the mini was carried
 # somewhere new), healing cannot help, so it starts the mini's own hotspot
 # instead (scripts/wifi-hotspot). While the hotspot runs, every 5 minutes with
-# no phone on it, it looks for a saved network and goes back to it.
+# no phone on it (or after 3 hours with one), it looks for a saved network and
+# goes back to it.
 # Stop it with: sudo systemctl disable --now wifi-watchdog.timer
 
 IF=${IF:-wlp132s0f0}

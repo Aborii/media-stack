@@ -154,7 +154,13 @@ teardown
 
 setup
 echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; KNOWN_RC=1 watchdog
-check "10th failure, nothing saved in range, reboot allowed: hotspot, no reboot" not_logged "systemctl reboot"
+check "10th failure, nothing saved in range, reboot allowed: no reboot" not_logged "systemctl reboot"
+check "10th failure, nothing saved in range, reboot allowed: hotspot" logged "hotspot start"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; KNOWN_RC=0 watchdog
+check "10th failure, saved network in range, reboot not allowed: hotspot (the garden)" logged "hotspot start"
 teardown
 
 setup
