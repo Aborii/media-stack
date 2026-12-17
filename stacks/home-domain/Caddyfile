@@ -98,6 +98,7 @@
 	import app changedetection 5010
 	import app omnitools 8094
 	import app prices 3005
+	import app firefox 3012
 
 	# Each pins this name as its own address (VAULTWARDEN_DOMAIN, OpenCloud's
 	# OC_URL and the Euro-Office addresses), so the old ones stop signing in.

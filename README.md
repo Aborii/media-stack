@@ -92,6 +92,7 @@ docker compose down
 | | searxng | 8092 | private web search |
 | | changedetection | 5010 | watches pages for changes, with a Chrome for JavaScript sites |
 | | omnitools | 8094 | image, video, PDF and text tools that run in the browser; built with every engine inside, so nothing is fetched from outside; has a sign-in page |
+| | firefox | 3011 | a full Firefox running on the mini, used from a web page; keeps its sign-ins; HTTPS only, use `https://firefox.home.almofleh.dev` |
 | **Database** | postgres17 | 5432 | shared cluster, TLS required |
 
 Every web page above also has a name with a real certificate,

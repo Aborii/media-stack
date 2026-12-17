@@ -8,11 +8,14 @@
 #   changedetection  5010  watches web pages and alerts when they change
 #   omnitools        8094  small image, video, PDF and text tools that run in
 #                          the browser
+#   firefox          3011  a whole Firefox running on the mini, used from a
+#                          web page; HTTPS only, sign-in required
 #
 # Grouped because none of them owns data worth a stack of its own: Stirling
 # and ConvertX hold a file only while it is being worked on, SearXNG holds
-# nothing, and changedetection's watch list is small. Each is still its own
-# container, so one can be stopped without touching the rest.
+# nothing, and changedetection's watch list is small. Firefox's profile is the
+# exception, see its service. Each is still its own container, so one can be
+# stopped without touching the rest.
 #
 # First start, on the mini:
 #   docker compose up -d   (from this directory)
@@ -253,6 +256,46 @@ services:
       # watch list and keeps a burst of checks from eating the memory.
       MAX_CONCURRENT_CHROME_PROCESSES: '4'
     mem_limit: 2g
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
+    networks:
+      - mediastack
+
+  # A real Firefox on the mini, shown in a web page, so browsing from the
+  # phone or the PC happens from the mini's own connection. Use
+  # https://firefox.home.almofleh.dev; the fallback is https://aboriis-mini:3011
+  # with the image's own self-signed certificate. Plain HTTP never works: the
+  # page needs a secure context for its video stream.
+  #
+  # The profile in /config keeps every site signed in, so whoever gets past
+  # the password has those accounts, and the image's web page also has a
+  # terminal with sudo inside the container. The password is the only gate
+  # besides the firewall; keep it long.
+  firefox:
+    container_name: firefox
+    image: lscr.io/linuxserver/firefox:latest
+    restart: unless-stopped
+    ports:
+      - '${FIREFOX_PORT:-3011}:3001'
+      # Plain HTTP, for home-proxy only; it adds the HTTPS.
+      - '127.0.0.1:${FIREFOX_HTTP_PORT:-3012}:3000'
+    environment:
+      PUID: ${PUID:?err}
+      PGID: ${PGID:?err}
+      TZ: ${TIMEZONE:?err}
+      # Basic auth in the image's own nginx, on both ports.
+      CUSTOM_USER: ${FIREFOX_USER:?err}
+      PASSWORD: ${FIREFOX_PASSWORD:?err}
+      TITLE: Firefox (mini)
+    volumes:
+      # The Firefox profile: sign-ins, history, extensions, saved settings.
+      - ${FOLDER_FOR_DATA:?err}/firefox:/config
+    # The Docker default of 64 MB makes tabs crash.
+    shm_size: 1gb
+    mem_limit: 4g
     logging:
       driver: 'json-file'
       options:
