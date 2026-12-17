@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Tests for wifi-watchdog and wifi-hotspot, with every system command replaced
+# by a stub that logs what it was asked to do. Touches nothing on the host:
+# safe to run as aborii anywhere.
+#
+#   scripts/test-wifi-hotspot.sh
+set -uo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+PASS=0
+FAIL=0
+
+setup() {
+  T=$(mktemp -d "${TMPDIR:-/var/tmp}/wifi-hotspot-test-XXXXXX")
+  mkdir -p "$T/bin" "$T/run" "$T/hs" "$T/state" "$T/net" "$T/netplan"
+  : > "$T/log"
+  export LOG=$T/log
+  stub() { printf '#!/bin/sh\n%s\n' "$2" > "$T/bin/$1"; chmod +x "$T/bin/$1"; }
+  stub ping       'echo "ping $*" >> "$LOG"; exit ${PING_RC:-1}'
+  stub sleep      'exit 0'
+  stub modprobe   'echo "modprobe $*" >> "$LOG"'
+  stub networkctl 'echo "networkctl $*" >> "$LOG"'
+  stub netplan    'echo "netplan $*" >> "$LOG"; exit ${NETPLAN_RC:-0}'
+  stub systemctl  'echo "systemctl $*" >> "$LOG"
+case "$*" in
+  "start wifi-hotspot-ap.service") exit ${AP_RC:-0} ;;
+  *is-enabled*) exit 0 ;;
+esac
+exit 0'
+  stub iw         'case "$*" in *"station dump"*) i=0; while [ $i -lt ${STATIONS:-0} ]; do echo "Station aa:bb:cc:dd:ee:0$i (on wlan)"; i=$((i+1)); done ;; esac'
+  stub ip         'echo "ip $*" >> "$LOG"
+case "$*" in *"route show default"*) [ -n "${DEFAULT_GW:-}" ] && echo "default via $DEFAULT_GW dev wlan proto dhcp" ;; esac
+exit 0'
+  stub wpa_cli    'case "$*" in
+  *scan_results*) printf "bssid / frequency / signal level / flags / ssid\n"; [ -f "${SCAN_FILE:-/nonexistent}" ] && cat "$SCAN_FILE"; exit 0 ;;
+  *scan*) exit ${SCAN_RC:-0} ;;
+esac'
+  # The hotspot as the watchdog sees it: logs, and answers known-visible.
+  stub hotspot    'echo "hotspot $*" >> "$LOG"; [ "$1" = known-visible ] && exit ${KNOWN_RC:-1}; exit ${HOTSPOT_RC:-0}'
+  export PATH="$T/bin:$PATH"
+  export RUN_DIR=$T/run STATE_DIR=$T/state HOTSPOT_DIR=$T/hs HOTSPOT=$T/bin/hotspot
+  export IF=wlan GW=192.168.70.1 SETTLE=0 SCAN_WAIT=0 JOIN_DELAY=0
+  unset PING_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
+}
+
+teardown() { rm -rf "$T"; }
+
+check() {
+  local name=$1; shift
+  if "$@"; then PASS=$((PASS + 1)); echo "ok    $name"
+  else FAIL=$((FAIL + 1)); echo "FAIL  $name"; echo "----- log:"; cat "$T/log"; echo "----- output:"; cat "$T/out" 2>/dev/null; echo "-----"
+  fi
+}
+
+logged() { grep -qF -- "$1" "$T/log"; }
+not_logged() { ! grep -qF -- "$1" "$T/log"; }
+said() { grep -qF -- "$1" "$T/out"; }
+not_in_file() { ! grep -qF -- "$1" "$2"; }
+
+watchdog() { sh "$HERE/wifi-watchdog" > "$T/out" 2>&1; }
+hotspot() { sh "$HERE/wifi-hotspot" "$@" > "$T/out" 2>&1; }
+
+# ------------------------------------------------------------------ watchdog
+
+setup
+PING_RC=0 watchdog
+check "router up: no action, no hotspot" not_logged "hotspot"
+teardown
+
+setup
+echo 2 > "$T/run/fails"; KNOWN_RC=1 watchdog
+check "3rd failure, nothing saved in range: hotspot starts" logged "hotspot start"
+check "3rd failure, nothing saved in range: fails reset" test "$(cat "$T/run/fails")" = 0
+teardown
+
+setup
+echo 2 > "$T/run/fails"; KNOWN_RC=0 watchdog
+check "3rd failure, saved network in range: no hotspot" not_logged "hotspot start"
+teardown
+
+setup
+echo 3 > "$T/run/fails"; KNOWN_RC=0 watchdog
+check "4th failure, saved network in range: driver reload as before" logged "modprobe -r"
+teardown
+
+setup
+echo 2 > "$T/run/fails"; KNOWN_RC=2 watchdog
+check "scan failed: no hotspot, keeps healing" not_logged "hotspot start"
+teardown
+
+setup
+echo 0 > "$T/run/fails"; KNOWN_RC=1 watchdog
+check "1st failure: no scan yet" not_logged "known-visible"
+teardown
+
+setup
+echo 1 > "$T/run/fails"; KNOWN_RC=1 watchdog
+check "2nd failure: restart only, as before" logged "systemctl restart netplan-wpa-wlan.service"
+check "2nd failure: no hotspot yet" not_logged "hotspot start"
+teardown
+
+setup
+GW= ; echo 5 > "$T/run/fails"; KNOWN_RC=1 GW= watchdog
+check "no default route at all (boot somewhere new): hotspot starts" logged "hotspot start"
+teardown
+
+setup
+echo 2 > "$T/run/fails"; KNOWN_RC=1 HOTSPOT_RC=1 watchdog
+check "hotspot fails to start: fails not reset, healing continues" test "$(cat "$T/run/fails")" = 3
+teardown
+
+setup
+: > "$T/hs/active"; STATIONS=1 watchdog
+check "hotspot up, a phone on it: left alone" not_logged "hotspot stop"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; STATIONS=0 watchdog
+check "hotspot up, rechecked under 5 min ago: left alone" not_logged "hotspot stop"
+teardown
+
+setup
+: > "$T/hs/active"; STATIONS=0 KNOWN_RC=0 watchdog
+check "hotspot up, nobody on it, saved network back: hotspot stops" logged "hotspot stop"
+check "... and stays stopped" not_logged "hotspot start"
+teardown
+
+setup
+: > "$T/hs/active"; STATIONS=0 KNOWN_RC=1 watchdog
+check "hotspot up, nobody on it, nothing saved in range: restarted" logged "hotspot start"
+teardown
+
+setup
+: > "$T/hs/active"; echo 6 > "$T/run/fails"; STATIONS=1 watchdog
+check "hotspot up: never reloads the driver" not_logged "modprobe"
+check "hotspot up: never reboots" not_logged "systemctl reboot"
+check "hotspot up: fails reset" test "$(cat "$T/run/fails")" = 0
+teardown
+
+setup
+: > "$T/hs/firewall-stale"; PING_RC=0 watchdog
+check "router back after the hotspot: firewall re-run" logged "systemctl restart media-stack-firewall.service"
+check "... and the mark cleared" test ! -e "$T/hs/firewall-stale"
+teardown
+
+setup
+echo 1 > "$T/run/fails"; KNOWN_RC=1
+( exec 9>"$T/hs/lock"; flock 9; watchdog )
+check "a join holds the lock: watchdog does not restart the radio" not_logged "systemctl restart netplan-wpa"
+check "a join holds the lock: fails not counted" test "$(cat "$T/run/fails")" = 1
+teardown
+
+# ------------------------------------------------------------------- hotspot
+
+hs_env() {
+  export PASS_FILE=$T/password NET_DIR=$T/net WPA_CONF=$T/wpa.conf RUN_DIR=$T/hs
+  printf 'network={\n  ssid="Home Net"\n  psk="x"\n}\nnetwork={\n  ssid=""\n}\n' > "$WPA_CONF"
+}
+
+setup; hs_env
+hotspot start; rc=$?
+check "no password file: refuses" test "$rc" -ne 0
+check "no password file: radio untouched" not_logged "systemctl stop netplan-wpa"
+check "no password file: not marked active" test ! -e "$T/hs/active"
+teardown
+
+setup; hs_env
+printf 'short\n' > "$PASS_FILE"; hotspot start
+check "7-character password: refuses, radio untouched" not_logged "systemctl stop netplan-wpa"
+teardown
+
+setup; hs_env
+printf 'pa"ss\\word123\n' > "$PASS_FILE"; hotspot start
+check "start: marked active" test -e "$T/hs/active"
+check "start: client stopped" logged "systemctl stop netplan-wpa-wlan.service"
+check "start: access point started" logged "systemctl start wifi-hotspot-ap.service"
+check "start: page started" logged "systemctl start wifi-hotspot-page.service"
+check "start: firewall re-run" logged "systemctl restart media-stack-firewall.service"
+check "start: password stored only as a 64-hex key" grep -qE '^	psk=[0-9a-f]{64}$' "$T/hs/ap.conf"
+check "start: the passphrase itself is not in the config" not_in_file 'word123' "$T/hs/ap.conf"
+check "start: config readable by root only" test "$(stat -c %a "$T/hs/ap.conf")" = 600
+check "start: address and DHCP server" grep -qx 'DHCPServer=yes' "$T/net/05-wifi-hotspot.network"
+check "start: hands out itself as DNS" grep -qx 'DNS=10.42.0.1' "$T/net/05-wifi-hotspot.network"
+check "start: firewall marked for re-run once back home" test -e "$T/hs/firewall-stale"
+: > "$T/log"; hotspot start
+check "start twice: second does nothing" not_logged "systemctl stop netplan-wpa"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; AP_RC=1 hotspot start
+check "access point refuses: back to the saved networks" logged "systemctl start netplan-wpa-wlan.service"
+check "access point refuses: not left marked active" test ! -e "$T/hs/active"
+check "access point refuses: network file removed" test ! -e "$T/net/05-wifi-hotspot.network"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; hotspot start; : > "$T/log"; hotspot stop
+check "stop: client back" logged "systemctl start netplan-wpa-wlan.service"
+check "stop: not active" test ! -e "$T/hs/active"
+check "stop: network file removed" test ! -e "$T/net/05-wifi-hotspot.network"
+teardown
+
+setup; hs_env
+printf 'aa\tbb\tcc\tdd\tHome Net\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: saved network in the scan → 0" test "$rc" = 0
+printf 'aa\tbb\tcc\tdd\tCafe\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: only strangers → 1 (an empty saved ssid matches nothing)" test "$rc" = 1
+printf 'aa\tbb\tcc\tdd\tHome Net Guest\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: a longer name is not a match" test "$rc" = 1
+SCAN_RC=1 hotspot known-visible; rc=$?
+check "known-visible: scan failed → 2" test "$rc" = 2
+teardown
+
+setup; hs_env
+: > "$WPA_CONF"; hotspot known-visible; rc=$?
+check "known-visible: nothing saved → 1" test "$rc" = 1
+teardown
+
+# join: the file must be one the page wrote
+setup; hs_env
+hotspot join /etc/passwd; rc=$?
+check "join: refuses a file that is not a joined network" test "$rc" -ne 0
+check "join: ... and does not touch the radio" not_logged "systemctl"
+teardown
+
+joined() {
+  export NETPLAN_DIR=$T/netplan
+  J=$T/netplan/70-joined-abc.yaml
+  printf 'network:\n  wifis:\n    wlan:\n      access-points:\n        "Cafe \\"5G\\"":\n          password: "x"\n' > "$J"
+  printf 'longenough\n' > "$PASS_FILE"
+}
+
+setup; hs_env; joined
+: > "$T/hs/active"; DEFAULT_GW=192.168.1.1 PING_RC=0 hotspot join "$J"; rc=$?
+check "join, network answers: success" test "$rc" = 0
+check "join, network answers: file kept" test -f "$J"
+check "join, network answers: hotspot stopped" test ! -e "$T/hs/active"
+check "join, network answers: applied" logged "netplan apply"
+check "join, network answers: no error left" test ! -e "$T/hs/join-error"
+teardown
+
+setup; hs_env; joined
+: > "$T/hs/active"; JOIN_WAIT=10 hotspot join "$J"; rc=$?
+check "join, never online: fails" test "$rc" -ne 0
+check "join, never online: file deleted" test ! -e "$J"
+check "join, never online: hotspot back" test -e "$T/hs/active"
+check "join, never online: says which network" grep -qF 'Could not join Cafe \"5G\"' "$T/hs/join-error"
+teardown
+
+setup; hs_env; joined
+NETPLAN_RC=1 hotspot join "$J"; rc=$?
+check "join, netplan rejects the file: file deleted, hotspot back" test ! -e "$J" -a -e "$T/hs/active"
+teardown
+
+setup; hs_env; joined
+hotspot join "$T/netplan/../password"; rc=$?
+check "join: a path that climbs out of the folder is refused" test "$rc" -ne 0
+teardown
+
+echo
+echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

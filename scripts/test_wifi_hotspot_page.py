@@ -1,0 +1,192 @@
+"""Tests for the hotspot page. Standard library only:
+
+    python3 -I scripts/test_wifi_hotspot_page.py
+"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wifi_hotspot_page as page  # noqa: E402
+
+import yaml  # noqa: E402  (only the tests need it: the page never parses YAML)
+
+CADDY = """
+*.{$HOME_DOMAIN} {
+	# Libraries
+	import app jellyfin 8096
+	import app_upstream_host qbittorrent 8200
+	# import app old 1234 is a comment, not a service
+	reverse_proxy 127.0.0.1:80
+}
+"""
+
+SS = """LISTEN 0 4096 0.0.0.0:8096 0.0.0.0:*
+LISTEN 0 4096 127.0.0.1:8200 0.0.0.0:*
+LISTEN 0 4096 [::]:80 [::]:*
+LISTEN 0 4096 *:443 *:*
+"""
+
+
+class Services(unittest.TestCase):
+    def test_reads_every_app_line_and_glance(self):
+        self.assertEqual(
+            page.load_services(CADDY),
+            [("glance", 80), ("jellyfin", 8096), ("qbittorrent", 8200)],
+        )
+
+    def test_public_ports_skip_localhost_only(self):
+        self.assertEqual(page.public_ports(SS), {8096, 80, 443})
+
+
+class Validate(unittest.TestCase):
+    def test_accepts_normal(self):
+        self.assertIsNone(page.validate("SAWAMEDIA", "longenough"))
+
+    def test_open_network(self):
+        self.assertIsNone(page.validate("Cafe", ""))
+
+    def test_hex_key(self):
+        self.assertIsNone(page.validate("Cafe", "a" * 64))
+
+    def test_rejects_short_password(self):
+        self.assertIsNotNone(page.validate("Cafe", "1234567"))
+
+    def test_rejects_64_non_hex(self):
+        self.assertIsNotNone(page.validate("Cafe", "z" * 64))
+
+    def test_rejects_empty_and_long_names(self):
+        self.assertIsNotNone(page.validate("", "longenough"))
+        self.assertIsNotNone(page.validate("x" * 33, "longenough"))
+
+    def test_name_limit_is_bytes(self):
+        self.assertIsNotNone(page.validate("é" * 17, "longenough"))
+        self.assertIsNone(page.validate("é" * 16, "longenough"))
+
+    def test_rejects_control_characters(self):
+        self.assertIsNotNone(page.validate("Cafe\nnetwork:", "longenough"))
+        self.assertIsNotNone(page.validate("Cafe", "longenough\n"))
+
+
+class NetplanFile(unittest.TestCase):
+    def parse(self, ssid, password):
+        return yaml.safe_load(page.netplan_yaml("wlan", ssid, password))
+
+    def test_hostile_name_and_password_stay_data(self):
+        ssid = 'x": {}\n        evil'.replace("\n", "")  # quotes and braces, no newline
+        password = 'p"a\\s: s{}#w'
+        doc = self.parse(ssid, password)
+        aps = doc["network"]["wifis"]["wlan"]["access-points"]
+        self.assertEqual(list(aps), [ssid])
+        self.assertEqual(aps[ssid], {"password": password})
+
+    def test_unicode_name_kept_exactly(self):
+        doc = self.parse("مقهى ☕", "longenough")
+        self.assertIn("مقهى ☕", doc["network"]["wifis"]["wlan"]["access-points"])
+
+    def test_open_network(self):
+        doc = self.parse("Cafe", "")
+        self.assertEqual(doc["network"]["wifis"]["wlan"]["access-points"], {"Cafe": {}})
+
+    def test_dhcp(self):
+        self.assertTrue(self.parse("Cafe", "longenough")["network"]["wifis"]["wlan"]["dhcp4"])
+
+    def test_join_script_can_read_the_name_back(self):
+        # wifi-hotspot join takes the name from the access-point line for its
+        # error message; keep the two formats in step.
+        text = page.netplan_yaml("wlan", 'Cafe "5G"', "longenough")
+        self.assertIn('        "Cafe \\"5G\\"":\n', text)
+        text = page.netplan_yaml("wlan", "Open", "")
+        self.assertIn('        "Open": {}\n', text)
+
+
+class Files(unittest.TestCase):
+    def test_same_name_same_file(self):
+        self.assertEqual(page.joined_path("A"), page.joined_path("A"))
+        self.assertNotEqual(page.joined_path("A"), page.joined_path("B"))
+        self.assertRegex(os.path.basename(page.joined_path("A")), r"^70-joined-[0-9a-f]{12}\.yaml$")
+
+    def test_write_private_mode_600_no_temp_left(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "70-joined-x.yaml")
+            page.write_private(p, "a")
+            page.write_private(p, "b")
+            self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")
+            with open(p) as f:
+                self.assertEqual(f.read(), "b")
+            self.assertEqual(os.listdir(d), ["70-joined-x.yaml"])
+
+
+class Render(unittest.TestCase):
+    def test_scanned_names_are_escaped(self):
+        out = page.render_page([], set(), "home.example", ['<script>alert(1)</script>"'], "")
+        self.assertNotIn("<script>alert", out)
+        self.assertIn("&lt;script&gt;", out)
+
+    def test_error_is_escaped(self):
+        out = page.render_page([], set(), "d", [], "Could not join <b>x</b>")
+        self.assertIn("Could not join &lt;b&gt;x&lt;/b&gt;", out)
+
+    def test_links_by_name_and_address(self):
+        out = page.render_page([("glance", 80), ("jellyfin", 8096), ("qbittorrent", 8200)],
+                               {80, 8096}, "home.example", [], "")
+        self.assertIn('href="https://home.example/"', out)
+        self.assertIn('href="https://jellyfin.home.example/"', out)
+        self.assertIn('href="http://10.42.0.1:8096/"', out)
+        self.assertIn('href="http://10.42.0.1/"', out)
+        self.assertNotIn("10.42.0.1:8200", out)
+        self.assertIn("by name only", out)
+
+    def test_read_scan_unique_sorted(self):
+        self.assertEqual(page.read_scan("B\n\nA\nB\n  \n"), ["A", "B"])
+
+
+class Join(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        patcher = mock.patch.object(page, "NETPLAN_DIR", self.dir.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.dir.cleanup)
+
+    def files(self):
+        return os.listdir(self.dir.name)
+
+    def test_invalid_writes_nothing(self):
+        with mock.patch.object(page, "start_join") as start:
+            status, _ = page.handle_join("Cafe", "short")
+        self.assertEqual(status, 400)
+        self.assertEqual(self.files(), [])
+        start.assert_not_called()
+
+    def test_second_join_while_one_runs_writes_nothing(self):
+        with mock.patch.object(page, "join_running", return_value=True), \
+             mock.patch.object(page, "start_join") as start:
+            status, _ = page.handle_join("Other", "longenough")
+        self.assertEqual(status, 409)
+        self.assertEqual(self.files(), [])
+        start.assert_not_called()
+
+    def test_join_writes_file_and_starts(self):
+        with mock.patch.object(page, "join_running", return_value=False), \
+             mock.patch.object(page, "start_join", return_value=True) as start:
+            status, _ = page.handle_join("Cafe", "longenough")
+        self.assertEqual(status, 202)
+        path = page.joined_path("Cafe")
+        start.assert_called_once_with(path)
+        self.assertEqual(self.files(), [os.path.basename(path)])
+
+    def test_join_that_cannot_start_leaves_nothing(self):
+        with mock.patch.object(page, "join_running", return_value=False), \
+             mock.patch.object(page, "start_join", return_value=False):
+            status, _ = page.handle_join("Cafe", "longenough")
+        self.assertEqual(status, 500)
+        self.assertEqual(self.files(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

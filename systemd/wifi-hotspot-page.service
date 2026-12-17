@@ -1,0 +1,14 @@
+# The hotspot's page at http://10.42.0.1:8099: links to every service, and a
+# form to join a new Wi-Fi. Never enabled: scripts/wifi-hotspot starts it with
+# the hotspot and stops it with it. Root, because joining writes to
+# /etc/netplan; it only listens on the hotspot's address.
+[Unit]
+Description=The mini's hotspot page (links and Wi-Fi setup)
+After=wifi-hotspot-ap.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/wifi-hotspot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/wifi-hotspot/page.py
+Restart=on-failure
+RestartSec=2

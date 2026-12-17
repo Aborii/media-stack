@@ -1,0 +1,14 @@
+# The mini's own Wi-Fi access point. Never enabled: scripts/wifi-hotspot
+# writes /run/wifi-hotspot/ap.conf and starts this, and stops it again.
+#
+# Started counts only once the access point is really up, so a radio that
+# refuses (wrong band, driver trouble) fails the start and the script goes
+# straight back to the saved networks.
+[Unit]
+Description=The mini's own Wi-Fi hotspot (access point)
+Conflicts=netplan-wpa-wlp132s0f0.service
+
+[Service]
+Type=simple
+ExecStart=/sbin/wpa_supplicant -c /run/wifi-hotspot/ap.conf -i wlp132s0f0 -D nl80211
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 20); do wpa_cli -p /run/wifi-hotspot/wpa -i wlp132s0f0 status 2>/dev/null | grep -qx "wpa_state=COMPLETED" && exit 0; sleep 1; done; exit 1'

@@ -211,6 +211,66 @@ Two findings worth keeping if an AP is ever needed anyway:
   a bad password.** `AP-STA-CONNECTED` followed by `EAPOL-4WAY-HS-COMPLETED`
   means the PSK was accepted. Look at dnsmasq and the firewall instead.
 
+### Wi-Fi — the mini's fallback hotspot
+
+The section above is about the Pi running an access point *beside* its uplink.
+The mini does something else: with one radio, it becomes an access point only
+**instead of** a client, when no saved network is in range at all — carried to
+a garden, or to a new flat before the password is known. Nothing shares the air
+with an uplink, so the Pi's finding does not apply.
+
+- **How it starts.** `wifi-watchdog` (every minute) counts failed router
+  checks. From the third, it asks `wifi-hotspot known-visible`: if no saved
+  network is in the scan, it runs `wifi-hotspot start` instead of the usual
+  restart, driver reload and reboot. A saved network that is in range but
+  failing still gets the usual healing.
+- **What runs.** wpa_supplicant in access-point mode (`aboriis-mini`, WPA2,
+  2.4 GHz channel 6; the card will not start an AP on 5 GHz under its
+  regulatory rules) and a systemd-networkd file in `/run` that gives the radio
+  `10.42.0.1/24` and a DHCP server. No hostapd or dnsmasq.
+- **What phones get.** `http://10.42.0.1:8099` lists every service by address
+  and by name, and has a form to join a Wi-Fi. The names work too once the
+  AdGuard rule below is in: Caddy's wildcard certificate is real, so browsers
+  trust it with no internet. Android sends traffic over mobile data when a
+  Wi-Fi has no internet: tap "stay connected" or turn mobile data off.
+- **Joining.** The form writes `/etc/netplan/70-joined-<id>.yaml` and runs
+  `wifi-hotspot join`, which stops the hotspot and tries the network for 90
+  seconds. If it cannot get online, the file is deleted and the hotspot comes
+  back with the reason on the page.
+- **Getting back.** Every 5 minutes with nobody on the hotspot, the watchdog
+  stops it for about 40 seconds and looks for a saved network. A phone on it
+  is never cut off. A reboot always comes back as a normal client: everything
+  that marks the hotspot lives in `/run`.
+- **Firewall.** Nothing to change: `host-firewall.sh` takes the home network
+  from the radio's own route, which on the hotspot is `10.42.0.0/24`. The
+  hotspot re-runs it when it starts, and the watchdog re-runs it once a router
+  answers again.
+
+Install, or reinstall after a change:
+
+```bash
+sudo /home/aborii/media-stack/scripts/install-wifi-hotspot.sh
+```
+
+It asks for the hotspot's password the first time. Then once, by hand, in
+AdGuard (Filters → Custom filtering rules), so the home names lead to the mini
+for phones on the hotspot and for nobody else:
+
+```text
+||home.almofleh.dev^$dnsrewrite=NOERROR;A;10.42.0.1,client=10.42.0.0/24
+```
+
+Tests, with every system command stubbed (safe anywhere):
+
+```bash
+scripts/test-wifi-hotspot.sh
+python3 -I scripts/test_wifi_hotspot_page.py
+```
+
+To try it without leaving: `sudo wifi-hotspot start`, then `sudo wifi-hotspot
+stop` from the hotspot or a screen (the mini has no other way in while it
+runs, unless the cable to the PC is plugged in).
+
 ## Phase 2 — the stack
 
 ```bash
