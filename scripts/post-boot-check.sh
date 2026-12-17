@@ -19,7 +19,14 @@ echo "running: $(docker ps -q | wc -l) / total: $(docker ps -aq | wc -l)"
 docker ps --format '{{.Names}}' | sort | tr '\n' ' '; echo
 echo
 echo "=== not running (should be empty) ==="
-docker ps -a --filter status=exited --filter status=created --format '{{.Names}} {{.Status}}' || true
+# Apps Sablier puts to sleep (stacks/idler) are stopped on purpose; they are
+# listed apart, and only an exit code other than 0 or 143 (stopped) is a fault.
+docker ps -a --filter status=exited --filter status=created \
+  --format '{{.Names}} {{.Status}}|{{.Label "sablier.enable"}}' \
+  | awk -F'|' '$2 != "true" { print $1 }' || true
+echo "=== asleep (stacks/idler) ==="
+docker ps -a --filter status=exited --filter label=sablier.enable=true --format '{{.Names}} {{.Status}}' \
+  | awk '{ code = $3; gsub(/[()]/, "", code); print (code == "0" || code == "143" ? "  " : "  *** ") $0 }' || true
 echo
 echo "=== tailscale ==="
 tailscale status --json 2>/dev/null | grep -E '"BackendState"' | head -1
