@@ -225,9 +225,11 @@ with an uplink, so the Pi's finding does not apply.
   restart, driver reload and reboot. A saved network that is in range but
   failing gets the usual healing first, and the hotspot from the 10th failed
   check anyway (a home network still visible from the garden but too weak to
-  use). A scan that fails, or a hotspot that will not start, falls back to the
-  usual healing. netplan 1.2 writes saved names as `ssid=P"..."`; both that and
-  the older `ssid="..."` are read.
+  use), unless the internet still answers over the radio (a router that ignores
+  ping). A scan that fails, or a hotspot that will not start, falls back to the
+  usual healing. netplan 1.2 writes saved names as `ssid=P"..."` with octal
+  escapes, `wpa_cli` with hex ones; both are decoded to bytes before comparing,
+  so a name like `café` still matches.
 - **What runs.** wpa_supplicant in access-point mode (`aboriis-mini`, WPA2,
   2.4 GHz channel 6; the card will not start an AP on 5 GHz under its
   regulatory rules) and a systemd-networkd file in `/run` that gives the radio
@@ -245,8 +247,9 @@ with an uplink, so the Pi's finding does not apply.
   post the form: containers, LXD guests and the cable to the PC can route to
   10.42.0.1 too.
 - **Getting back.** Every 5 minutes with nobody on the hotspot, the watchdog
-  stops it for about 40 seconds and looks for a saved network. A phone on it
-  is never cut off. A reboot always comes back as a normal client: everything
+  stops it for about a minute and looks for a saved network. If one is in
+  range but neither its router nor the internet answers once the radio has had
+  a minute to join, the hotspot is back at the next check. A phone on it is never cut off. A reboot always comes back as a normal client: everything
   that marks the hotspot lives in `/run`.
 - **Firewall.** `host-firewall.sh` takes the home network from the radio's own
   route, which on the hotspot is `10.42.0.0/24`. The hotspot re-runs it when it

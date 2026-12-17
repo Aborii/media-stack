@@ -16,7 +16,7 @@ setup() {
   : > "$T/log"
   export LOG=$T/log
   stub() { printf '#!/bin/sh\n%s\n' "$2" > "$T/bin/$1"; chmod +x "$T/bin/$1"; }
-  stub ping       'echo "ping $*" >> "$LOG"; exit ${PING_RC:-1}'
+  stub ping       'echo "ping $*" >> "$LOG"; case "$*" in *1.1.1.1*) exit ${PING_INTERNET_RC:-${PING_RC:-1}} ;; esac; exit ${PING_RC:-1}'
   stub sleep      'exit 0'
   stub modprobe   'echo "modprobe $*" >> "$LOG"'
   stub networkctl 'echo "networkctl $*" >> "$LOG"'
@@ -40,7 +40,7 @@ esac'
   export PATH="$T/bin:$PATH"
   export RUN_DIR=$T/run STATE_DIR=$T/state HOTSPOT_DIR=$T/hs HOTSPOT=$T/bin/hotspot
   export IF=wlan GW=192.168.70.1 SETTLE=0 SCAN_WAIT=0 JOIN_DELAY=0
-  unset PING_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
+  unset PING_RC PING_INTERNET_RC LOCK_WAIT KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
 }
 
 teardown() { rm -rf "$T"; }
@@ -229,6 +229,24 @@ printf 'aa\tbb\tcc\tdd\tCafe\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot kno
 check "known-visible: networks saved in a form it cannot read → 2, not 'nothing saved'" test "$rc" = 2
 teardown
 
+setup; hs_env
+printf 'network={\n  ssid=P"caf\\303\\251"\n}\n' > "$WPA_CONF"
+printf 'aa\tbb\tcc\tdd\tcaf\\xc3\\xa9\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: non-ASCII name (octal in netplan, hex in the scan) matches" test "$rc" = 0
+teardown
+
+setup; hs_env
+printf 'network={\n  ssid=P"broken\\\\"\n}\nnetwork={\n  ssid=P"bad\\x"\n}\n' > "$WPA_CONF"
+printf 'aa\tbb\tcc\tdd\tCafe\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: a saved name that will not decode → 2, never 'nothing saved'" test "$rc" = 2
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; hotspot start
+recent() { [ -s "$1" ] && [ $(( $(date +%s) - $(cat "$1") )) -lt 5 ]; }
+check "start: the 5-minute recheck counts from the start" recent "$T/hs/last-recheck"
+teardown
+
 setup
 echo 3 > "$T/run/fails"; KNOWN_RC=1 HOTSPOT_RC=1 watchdog
 check "hotspot fails to start: driver reload still runs at the 4th failure" logged "modprobe -r"
@@ -242,6 +260,26 @@ teardown
 setup
 echo 7 > "$T/run/fails"; KNOWN_RC=0 watchdog
 check "8th failure, saved network in range: no hotspot yet" not_logged "hotspot start"
+teardown
+
+setup
+: > "$T/hs/active"; STATIONS=0 KNOWN_RC=0 PING_RC=1 DEFAULT_GW=192.168.1.1 watchdog
+check "recheck: saved network seen but its router never answers → next failure brings the hotspot back" test "$(cat "$T/run/fails")" = 9
+teardown
+
+setup
+: > "$T/hs/active"; STATIONS=0 KNOWN_RC=0 PING_RC=0 DEFAULT_GW=192.168.1.1 watchdog
+check "recheck: saved network back and its router answers → stays a client, count clean" test "$(cat "$T/run/fails")" = 0
+teardown
+
+setup
+echo 9 > "$T/run/fails"; KNOWN_RC=0 PING_RC=1 PING_INTERNET_RC=0 watchdog
+check "10th failure, router ignores ping but the internet answers: no hotspot" not_logged "hotspot start"
+teardown
+
+setup
+: > "$T/hs/active"; STATIONS=0 KNOWN_RC=0 PING_RC=1 PING_INTERNET_RC=0 DEFAULT_GW=192.168.1.1 watchdog
+check "recheck: router ignores ping but the internet answers → stays a client, count clean" test "$(cat "$T/run/fails")" = 0
 teardown
 
 setup
@@ -306,6 +344,19 @@ printf 'old settings\n' > "$J.bak"
 DEFAULT_GW=192.168.1.1 PING_RC=0 hotspot join "$J"
 check "re-join works: new settings kept, backup dropped" test ! -e "$J.bak" -a -f "$J"
 check "... and they are the new ones" grep -qF 'Cafe' "$J"
+teardown
+
+setup; hs_env; joined
+: > "$T/hs/active"; DEFAULT_GW=192.168.1.1 PING_RC=1 PING_INTERNET_RC=0 hotspot join "$J"; rc=$?
+check "join, router ignores ping but the internet answers: success" test "$rc" = 0
+teardown
+
+setup; hs_env; joined
+printf 'old settings\n' > "$J.bak"
+( exec 9>"$T/hs/lock"; flock 9; LOCK_WAIT=1 hotspot join "$J" )
+check "join, lock never free: the settings from before come back" grep -qx 'old settings' "$J"
+check "join, lock never free: the page says so" test -s "$T/hs/join-error"
+check "join, lock never free: radio untouched" not_logged "systemctl"
 teardown
 
 setup; hs_env; joined

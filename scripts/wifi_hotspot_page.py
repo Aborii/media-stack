@@ -6,7 +6,7 @@ Two things on one page:
     phone that does not use the hotspot's DNS;
   - a form to join a Wi-Fi: it writes /etc/netplan/70-joined-<id>.yaml and hands
     over to `wifi-hotspot join`, which turns the hotspot off, tries the network,
-    and brings the hotspot back (deleting the file) if it cannot join.
+    and brings the hotspot back (and the settings from before) if it cannot join.
 
 Standard library only, so it runs on the host's own Python with nothing to
 install. Installed to /usr/local/lib/wifi-hotspot/page.py and run by
@@ -309,8 +309,11 @@ def handle_join(ssid, password):
     # A network joined before is kept aside, so a failed retry (a typo, out of
     # range) puts it back instead of losing it. `wifi-hotspot join` restores
     # or drops this; netplan ignores the name, as it does not end in .yaml.
+    # A .bak already there is older and was last known good (a join cut off by
+    # a power cut leaves the untried file beside it): keep it, never replace it
+    # with the untried one.
     backup = path + ".bak"
-    if os.path.exists(path):
+    if os.path.exists(path) and not os.path.exists(backup):
         os.replace(path, backup)
     write_private(path, netplan_yaml(IFACE, ssid, password))
     if not start_join(path):

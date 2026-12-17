@@ -215,6 +215,19 @@ class Join(unittest.TestCase):
         with open(path) as f:
             self.assertIn("longenough", f.read())
 
+    def test_rejoin_after_a_cut_off_join_keeps_the_older_backup(self):
+        # A power cut mid-join leaves the untried file beside the last good one.
+        path = page.joined_path("Cafe")
+        with open(path, "w") as f:
+            f.write("untried")
+        with open(path + ".bak", "w") as f:
+            f.write("last good")
+        with mock.patch.object(page, "join_running", return_value=False), \
+             mock.patch.object(page, "start_join", return_value=True):
+            page.handle_join("Cafe", "longenough")
+        with open(path + ".bak") as f:
+            self.assertEqual(f.read(), "last good")
+
     def test_rejoin_that_cannot_start_puts_the_old_file_back(self):
         path = page.joined_path("Cafe")
         with open(path, "w") as f:

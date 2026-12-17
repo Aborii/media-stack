@@ -54,6 +54,8 @@ reboot_box() {
   systemctl reboot
 }
 
+internet_ok() { ping -c 2 -W 2 -I "$IF" 1.1.1.1 >/dev/null 2>&1; }
+
 start_hotspot() { "$HOTSPOT" start; }
 stop_hotspot() { "$HOTSPOT" stop; }
 
@@ -89,7 +91,19 @@ if [ -e "$HOTSPOT_DIR/active" ]; then
   "$HOTSPOT" known-visible
   case $? in
     1) echo "no saved network in range"; act start_hotspot ;;
-    0) echo "a saved network is in range; staying off the hotspot" ;;
+    0)
+      echo "a saved network is in range; staying off the hotspot"
+      # In range is not usable (the home network seen weakly from the
+      # garden): if no router answers once the radio has had time to join,
+      # the next failed check brings the hotspot straight back instead of
+      # after ten more.
+      [ "$DRY_RUN" = 1 ] || sleep "$SETTLE"
+      gw=$(ip -4 route show default dev "$IF" 2>/dev/null | awk '{print $3; exit}')
+      if [ -z "$gw" ] || { ! ping -c 3 -i 1 -W 2 -I "$IF" "$gw" >/dev/null 2>&1 && ! internet_ok; }; then
+        echo "but no router answers on it"
+        echo $((HOTSPOT_ANYWAY - 1)) > "$RUN_DIR/fails"
+      fi
+      ;;
     *) echo "could not scan; staying off the hotspot" ;;
   esac
   exit 0
@@ -115,12 +129,20 @@ echo "router ${GW:-(none)} unreachable on $IF ($fails checks in a row)"
 # Nothing saved in range: restarting the radio or the box will not find one.
 # After HOTSPOT_ANYWAY failures the hotspot starts whatever the scan says: a
 # saved network can be in range and still unusable (too weak from the garden,
-# its password changed), and the 5-minute recheck goes back to it if it heals.
+# its password changed). The 5-minute recheck tries it again, and comes
+# straight back to the hotspot if its router still does not answer.
 # A hotspot that fails to start falls through to the usual healing.
 if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
   if [ "$fails" -ge "$HOTSPOT_ANYWAY" ]; then
-    reason="still no router after $fails checks"
-    want_hotspot=1
+    # A router that ignores ping on a network that works: not a reason to
+    # leave it.
+    if internet_ok; then
+      echo "the router does not answer ping, but the internet does over $IF"
+      want_hotspot=0
+    else
+      reason="still no router after $fails checks"
+      want_hotspot=1
+    fi
   else
     "$HOTSPOT" known-visible
     case $? in
