@@ -146,6 +146,7 @@ EXCLUDES=(
   'jellyfin/data/data/introskipper/introskipper-cache.db'
   'convertx/uploads/'             # files mid-conversion, deleted after a day anyway
   'convertx/output/'
+  'firefox/.cache/'               # page cache and shader cache; the profile with the sign-ins is in .config/mozilla
 )
 
 mkdir -p "$DEST/dumps" "$DEST/appdata"
