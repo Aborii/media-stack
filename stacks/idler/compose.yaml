@@ -60,6 +60,10 @@
 #   1. stacks/home-domain up: the proxy stops serving the old port itself;
 #   2. stacks/tools up: Stirling-PDF takes 8090 back, without the labels;
 #   3. on the page, let it sleep again: that moves it the page's way.
+# A container last created from a folder that is gone (a deleted worktree)
+# shows as locked: its compose file is not there. Recreate it from the main
+# checkout first; compose skips a plain `up` when only that label differs, so
+#   docker compose up -d --force-recreate --no-deps <service>
 # ─────────────────────────────────────────────────────────────────────────────
 name: idler
 
