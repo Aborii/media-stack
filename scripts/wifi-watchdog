@@ -206,7 +206,8 @@ echo "router ${GW:-(none)} unreachable on $IF ($fails checks in a row)"
 # saved network can be in range and still unusable (too weak from the garden,
 # its password changed). The 5-minute recheck tries it again, and comes
 # straight back to the hotspot if nothing answers on it. One exception: with
-# a saved network in range and a reboot allowed, one reboot comes first, so a
+# a saved network in range (or a scan that fails) and a reboot allowed, one
+# reboot comes first, so a
 # radio only a reboot fixes is not left bouncing between hotspot and client.
 # Only one until a network works again (a marker in STATE_DIR), so the garden
 # is not rebooted every 6 hours; a reboot that cannot happen means the hotspot.
@@ -230,6 +231,8 @@ if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
          act reboot_box; then
         exit 0
       fi
+      # No reboot happened, so the one reboot is not used up.
+      [ "$DRY_RUN" = 1 ] || rm -f "$STATE_DIR/rebooted-before-hotspot"
       reason="the reboot could not happen"
     fi
   else

@@ -229,9 +229,10 @@ with an uplink, so the Pi's finding does not apply.
   home network still visible from the garden but too weak to use), except that
   a reboot the reboot rule allows (30 minutes up, 6 hours since the last
   watchdog reboot) comes before it, once until a network works again, so a
-  radio only a reboot
-  fixes is not left bouncing between hotspot and client. A scan that fails, or
-  a hotspot that will not start, falls back to the usual healing. netplan 1.2
+  radio only a reboot fixes is not left bouncing between hotspot and client
+  (a scan that fails by then gets that reboot too: a wedged radio cannot
+  scan). Before the 10th check, a scan that fails, or a hotspot that will not
+  start, falls back to the usual healing. netplan 1.2
   writes saved names as `ssid=P"..."` with octal escapes, `wpa_cli` with hex
   ones; both are decoded to bytes before comparing, so a name like `café`
   still matches.

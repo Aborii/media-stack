@@ -201,6 +201,21 @@ check "10th failure, the scan itself fails (wedged radio), reboot allowed: reboo
 teardown
 
 setup
+# The marker can be made but the reboot time cannot (a full disk: an empty
+# file needs no data block), stood in for by a folder where the temp file goes.
+mkdir "$T/state/last-reboot.tmp"
+echo 9 > "$T/run/fails"; echo "3000.00 1.00" > "$T/uptime"; KNOWN_RC=0 watchdog
+check "reboot time cannot be saved, marker can: no reboot" not_logged "systemctl reboot"
+check "... and the one reboot is not used up" test ! -e "$T/state/rebooted-before-hotspot"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; : > "$T/state/rebooted-before-hotspot"; KNOWN_RC=2 watchdog
+check "failed scan, already rebooted once: no second reboot" not_logged "systemctl reboot"
+check "... the hotspot" logged "hotspot start"
+teardown
+
+setup
 # The lock file already exists, as it does after the first run: no new files
 # can be made in the folder, as when /run is out of inodes.
 : > "$T/hs/lock"; : > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; echo 2 > "$T/hs/ap-drops"; chmod 555 "$T/hs"; AP_ACTIVE_RC=3 watchdog
