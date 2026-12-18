@@ -190,6 +190,17 @@ check "... the hotspot instead" logged "hotspot start"
 teardown
 
 setup
+echo 9 > "$T/run/fails"; echo "90000.00 1.00" > "$T/uptime"; chmod 555 "$T/state"; KNOWN_RC=0 watchdog
+chmod 755 "$T/state"
+check "read-only state, saved network in range, over 24 h up: the reboot still comes" logged "systemctl reboot"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; KNOWN_RC=2 watchdog
+check "10th failure, the scan itself fails (wedged radio), reboot allowed: reboot first" logged "systemctl reboot"
+teardown
+
+setup
 # The lock file already exists, as it does after the first run: no new files
 # can be made in the folder, as when /run is out of inodes.
 : > "$T/hs/lock"; : > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; echo 2 > "$T/hs/ap-drops"; chmod 555 "$T/hs"; AP_ACTIVE_RC=3 watchdog

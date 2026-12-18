@@ -264,7 +264,8 @@ with an uplink, so the Pi's finding does not apply.
   A driver reload gives the hotspot another try. The watchdog reboots once it
   has saved the reboot time; on a full or read-only disk, where it cannot, it
   reboots only when the uptime itself is past 6 hours, so it neither loops
-  nor stops healing. A reboot always comes back as a normal client: everything that marks
+  nor stops healing. The one reboot before the hotspot needs its marker saved
+  too; without it (read-only disk) it waits for 24 hours of uptime. A reboot always comes back as a normal client: everything that marks
   the hotspot lives in `/run`, and the page's network list and last error go
   with each stop.
 - **Firewall.** `host-firewall.sh` takes the home network from the radio's own

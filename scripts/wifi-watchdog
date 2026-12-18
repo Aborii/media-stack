@@ -30,6 +30,7 @@ HOTSPOT_ANYWAY=10          # failed checks before the hotspot, saved network or 
 HOTSPOT_RECHECK=$((5 * 60))
 HOTSPOT_FORCE=$((3 * 3600)) # recheck even with a phone on the hotspot after this
 AP_DROPS_MAX=3             # access point drops in a row before giving it up
+REBOOT_NO_MARK=$((24 * 3600)) # uptime before a reboot-before-hotspot on a read-only disk
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
 UPTIME_FILE=${UPTIME_FILE:-/proc/uptime}
 # Long enough for the radio, once a client again, to find and join a network.
@@ -130,7 +131,7 @@ if [ -e "$HOTSPOT_DIR/active" ]; then
     drops=$(( $(cat "$HOTSPOT_DIR/ap-drops" 2>/dev/null || echo 0) + 1 ))
     [ "$DRY_RUN" = 1 ] || echo "$drops" > "$HOTSPOT_DIR/ap-drops"
     if [ "$drops" -ge "$AP_DROPS_MAX" ]; then
-      echo "the access point dropped $drops times in a row; giving the hotspot up until a driver reload or reboot"
+      echo "the access point dropped $drops times in a row; giving the hotspot up until a driver reload, a reboot or a working network"
       act stop_hotspot
       # touch, not `: >`: a failed redirect on a special builtin ends sh.
       if [ "$DRY_RUN" != 1 ]; then
@@ -217,11 +218,15 @@ if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
   if [ "$fails" -ge "$HOTSPOT_ANYWAY" ]; then
     reason="still nothing after $fails checks"
     want_hotspot=1
-    if [ "$seen" = 0 ] && reboot_allowed && [ ! -e "$STATE_DIR/rebooted-before-hotspot" ]; then
-      echo "a saved network is in range; one reboot before the hotspot"
-      # No marker, no reboot: on a read-only disk it would otherwise reboot
-      # every 6 hours, not once.
-      if { [ "$DRY_RUN" = 1 ] || touch "$STATE_DIR/rebooted-before-hotspot" 2>/dev/null; } &&
+    # A scan that fails (2) counts like a saved network in range: a radio
+    # that cannot scan is the wedged kind a reboot fixes.
+    if [ "$seen" != 1 ] && reboot_allowed && [ ! -e "$STATE_DIR/rebooted-before-hotspot" ]; then
+      echo "a saved network may be in range; one reboot before the hotspot"
+      # The once-marker must stick, or a read-only disk would reboot the
+      # garden every 6 hours. Without it, only after REBOOT_NO_MARK of uptime:
+      # never rebooting would leave a radio only a reboot fixes wedged.
+      if { [ "$DRY_RUN" = 1 ] || touch "$STATE_DIR/rebooted-before-hotspot" 2>/dev/null ||
+           [ "$(cut -d. -f1 "$UPTIME_FILE")" -ge "$REBOOT_NO_MARK" ]; } &&
          act reboot_box; then
         exit 0
       fi
