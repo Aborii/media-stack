@@ -1,7 +1,7 @@
 // A fake docker CLI: containers in memory, compose that applies an override's
 // labels and ports to the services it recreates, and a log of every call in
 // order, so the tests can check what happened and in which order.
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Run, RunResult } from '../src/run.ts';
@@ -20,6 +20,7 @@ export type FakeContainer = {
   labels?: Record<string, string>;
   ports?: { hostIp: string; hostPort: number; target: number; proto?: string }[];
   memory?: number;
+  restartCount?: number;
 };
 
 export type FakeDocker = {
@@ -29,6 +30,7 @@ export type FakeDocker = {
   failCompose: boolean;
   failReload: boolean;
   exitAfterRecreate: string | null;
+  restartAfterRecreate: string | null;
   listening: number[];
 };
 
@@ -48,6 +50,7 @@ function inspectOf(c: FakeContainer): unknown {
   for (const p of c.ports ?? []) (bindings[`${p.target}/${p.proto ?? 'tcp'}`] ??= []).push({ HostIp: p.hostIp, HostPort: String(p.hostPort) });
   return {
     Name: `/${c.name}`,
+    RestartCount: c.restartCount ?? 0,
     Config: { Image: 'img', Labels: labels },
     State: { Status: c.state ?? 'running', ExitCode: c.exitCode ?? 0, ...(c.health ? { Health: { Status: c.health } } : {}), StartedAt: '2026-12-18T10:00:00Z', FinishedAt: '2026-12-18T09:00:00Z' },
     HostConfig: { NetworkMode: c.networkMode ?? 'mediastack', RestartPolicy: { Name: c.restart ?? 'unless-stopped' }, PortBindings: bindings },
@@ -96,6 +99,7 @@ export function fakeDocker(list: FakeContainer[]): FakeDocker {
     failCompose: false,
     failReload: false,
     exitAfterRecreate: null,
+    restartAfterRecreate: null,
     listening: [],
     run: async (args) => {
       fake.calls.push(args.join(' '));
@@ -122,15 +126,24 @@ export function fakeDocker(list: FakeContainer[]): FakeDocker {
         if (fake.failCompose) return { code: 1, stdout: '', stderr: 'Error response from daemon: port is already allocated' };
         const files: string[] = [];
         for (let i = 0; i < args.length; i++) if (args[i] === '-f') files.push(args[i + 1]);
+        // Like the real one: a missing -f file is an error.
+        const missing = files.find((f) => !existsSync(f));
+        if (missing) return { code: 1, stdout: '', stderr: `open ${missing}: no such file or directory` };
+        const dir = args[args.indexOf('--project-directory') + 1];
         const override = files.find((f) => /override/.test(f));
         const services = args.slice(args.indexOf('--no-build') + 1);
         for (const c of containers.values()) {
-          if (!services.includes(c.service ?? '')) continue;
+          if (!services.includes(c.service ?? '') || c.workingDir !== dir) continue;
           const base = originals.get(c.name)!;
           if (override) applyOverride(readFileSync(override, 'utf8'), c, base);
           else {
             c.labels = { ...(base.labels ?? {}) };
             c.ports = base.ports;
+          }
+          if (fake.restartAfterRecreate === c.name) {
+            c.state = 'restarting';
+            c.restartCount = (c.restartCount ?? 0) + 3;
+            continue;
           }
           c.state = fake.exitAfterRecreate === c.name ? 'exited' : 'running';
           c.exitCode = fake.exitAfterRecreate === c.name ? 1 : 0;
@@ -150,7 +163,7 @@ export function tempStack(): { root: string; dataDir: string; workingDir: string
   const composeFile = path.join(workingDir, 'compose.yaml');
   writeFileSync(composeFile, 'services: {}\n');
   const caddyfile = path.join(root, 'Caddyfile');
-  writeFileSync(caddyfile, ['*.{$HOME_DOMAIN} {', '\timport app stirling 8090', '\timport app firefox 3012', '\timport app_upstream_host qbittorrent 8200', '}'].join('\n'));
+  writeFileSync(caddyfile, ['*.{$HOME_DOMAIN} {', '\timport app stirling 8090', '\timport app convertx 3006', '\timport app firefox 3012', '\timport app_upstream_host qbittorrent 8200', '}'].join('\n'));
   const dataDir = path.join(root, 'data');
   return { root, dataDir, workingDir, composeFile, caddyfile };
 }

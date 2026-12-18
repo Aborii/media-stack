@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseHomeNames } from '../src/caddyfile.ts';
 import { parseInspect, parseSize, type Container } from '../src/docker.ts';
-import { addressesOf, caddyFiles, driftOf, lockReason, OVERRIDE_MARK, overrideNameFor, overrideYaml, pickBackend, portString, type App } from '../src/plan.ts';
+import { addressesOf, caddyFiles, driftOf, lockReason, withoutOverride, OVERRIDE_MARK, overrideNameFor, overrideYaml, pickBackend, portString, type App } from '../src/plan.ts';
 
 function container(over: Partial<Container> = {}): Container {
   return {
@@ -21,6 +21,7 @@ function container(over: Partial<Container> = {}): Container {
     bindings: [{ hostIp: '', hostPort: 8090, target: 8080, proto: 'tcp' }],
     startedAt: null,
     finishedAt: null,
+    restartCount: 0,
     ...over,
   };
 }
@@ -134,4 +135,13 @@ test('inspect output is read into a container', () => {
   assert.deepEqual(c.bindings, []);
   assert.equal(c.startedAt, null);
   assert.ok(c.finishedAt);
+});
+
+test('review 3: containers the nightly backups stop and start are locked', () => {
+  for (const name of ['immich_server', 'immich_postgres', 'opencloud']) assert.match(lockReason(container({ name }), false)!, /backup/);
+});
+
+test('review 2: the stack\'s own override is not one of its compose files', () => {
+  assert.deepEqual(withoutOverride(['/s/compose.yaml', '/s/compose.override.yaml']), ['/s/compose.yaml']);
+  assert.deepEqual(withoutOverride(['/s/docker-compose.yml', '/s/docker-compose.override.yml']), ['/s/docker-compose.yml']);
 });

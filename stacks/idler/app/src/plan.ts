@@ -32,6 +32,7 @@ export type State = {
   apps: Record<string, App>;
   // A service's ports as its own compose file publishes them, kept from the
   // first time one of them was moved, so the override can list them all.
+  // Keyed by the stack's folder, then the service.
   originalPorts: Record<string, Record<string, string[]>>;
   // What each container used when last seen awake, for "saving" figures.
   lastMemory: Record<string, number>;
@@ -58,10 +59,23 @@ const LOCKED: Record<string, string> = {
   adguard: 'answers DNS',
   glance: 'is the dashboard',
   'uptime-kuma': 'watches the others',
+  // The nightly backups stop these for a consistent copy and start them
+  // again; a wake in between would write during the copy.
+  immich_server: 'is stopped and started by the nightly Immich backup',
+  immich_postgres: 'is dumped by the nightly Immich backup',
+  opencloud: 'is stopped and started by the nightly OpenCloud backup',
 };
 
 export function isLoopback(ip: string): boolean {
   return ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.');
+}
+
+const OVERRIDE_NAMES = /(^|\/)(docker-)?compose\.override\.ya?ml$/;
+
+// Compose records every file it loaded on the container, the override
+// included; the stack's own files are the rest.
+export function withoutOverride(files: string[]): string[] {
+  return files.filter((f) => !OVERRIDE_NAMES.test(f));
 }
 
 export function overrideNameFor(configFile: string): string {

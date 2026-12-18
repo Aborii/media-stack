@@ -218,6 +218,9 @@ function render() {
         '<div class="mem">' + (m != null ? mb(m) : was != null ? '<span class="was">was ' + mb(was) + '</span>' : '<span class="was">–</span>') + '<div class="mbar"><i style="width:' + pct + '%"></i></div></div>' +
         '<div class="idle">' + idle + '</div>' +
         '<button class="more" aria-label="Actions for ' + esc(c.name) + '" data-more="' + esc(c.name) + '">⋯</button>';
+      if (!app && S.orphans.includes(c.name)) {
+        html += '<div class="problem"><span>It still has sleep settings from this page but no app owns them, so Sablier puts it to sleep and nothing wakes it.</span><button class="btn small" data-repair-stack="' + esc(c.name) + '">Repair</button></div>';
+      }
       if (app && app.id === c.name && app.problems.length) {
         html += '<div class="problem"><span>' + app.problems.map(esc).join(' ') + '</span><button class="btn small" data-repair="' + esc(app.id) + '">Repair</button></div>';
       }
@@ -373,6 +376,7 @@ document.addEventListener('click', (e) => {
   if (more) { e.stopPropagation(); const r = more.getBoundingClientRect(); return menuFor === more.dataset.more ? closeMenu() : openMenu(more.dataset.more, r.right - 220, r.bottom + 4); }
   if (t.closest('[data-f]')) { filter = t.closest('[data-f]').dataset.f; return render(); }
   if (t.closest('[data-repair]')) return act('/api/repair', { app: t.closest('[data-repair]').dataset.repair });
+  if (t.closest('[data-repair-stack]')) return act('/api/repair-stack', { container: t.closest('[data-repair-stack]').dataset.repairStack });
   if (t.closest('[data-dismiss]')) { dismissed.add(isNaN(+t.closest('[data-dismiss]').dataset.dismiss) ? t.closest('[data-dismiss]').dataset.dismiss : +t.closest('[data-dismiss]').dataset.dismiss); return renderJobs(); }
   if (!t.closest('#menu')) closeMenu();
 });

@@ -84,6 +84,8 @@ export function stateJson(deps: WebDeps): Record<string, unknown> {
       addresses: a.addresses.map((x) => (x.kind === 'name' ? { kind: 'name', label: `${x.name}.${deps.homeDomain}`, href: `https://${x.name}.${deps.homeDomain}/` } : { kind: 'port', label: `port ${x.port}`, href: null })),
       problems: driftOf(a, byName).problems,
     })),
+    // Left with sleep labels and no app: nothing wakes them until repaired.
+    orphans: m.orphans().map((o) => o.container),
     jobs: m.jobs,
   };
 }
@@ -171,6 +173,7 @@ export function makePageHandler(deps: WebDeps): (req: IncomingMessage, res: Serv
       }
       if (p === '/api/sleep') return answer(res, m.sleepNow(id));
       if (p === '/api/repair') return answer(res, m.repair(id));
+      if (p === '/api/repair-stack') return answer(res, m.repairStack(String(body.container ?? '')));
       return sendJson(res, 404, { error: 'no such action' });
     } catch (err) {
       return send(res, 500, `Something went wrong: ${(err as Error).message}\n`);

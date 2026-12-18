@@ -20,10 +20,12 @@ export type Container = {
   bindings: Binding[];
   startedAt: number | null;
   finishedAt: number | null;
+  restartCount: number;
 };
 
 type Inspect = {
   Name: string;
+  RestartCount?: number;
   Config: { Image: string; Labels: Record<string, string> | null };
   State: { Status: string; ExitCode: number; Health?: { Status: string }; StartedAt: string; FinishedAt: string };
   HostConfig: {
@@ -65,6 +67,7 @@ export function parseInspect(raw: Inspect): Container {
     bindings,
     startedAt: time(raw.State.StartedAt),
     finishedAt: time(raw.State.FinishedAt),
+    restartCount: raw.RestartCount ?? 0,
   };
 }
 

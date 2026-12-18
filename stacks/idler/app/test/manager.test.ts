@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Manager } from '../src/manager.ts';
+import { OVERRIDE_MARK } from '../src/plan.ts';
 import { fakeDocker, json, tempStack, type FakeContainer } from './helpers.ts';
 
 function setup(extra: FakeContainer[] = [], fetcher?: typeof fetch) {
@@ -49,7 +50,7 @@ test('turning sleep on: proxy lets go first, then the stack, then the proxy take
   assert.match(sites, /http:\/\/:8090/);
   const saved = JSON.parse(readFileSync(path.join(t.dataDir, 'apps.json'), 'utf8'));
   assert.deepEqual(Object.keys(saved.apps), ['stirling-pdf']);
-  assert.deepEqual(saved.originalPorts.tools['stirling-pdf'], ['8090:8080']);
+  assert.deepEqual(saved.originalPorts[t.workingDir]['stirling-pdf'], ['8090:8080']);
   assert.equal(docker.containers.get('stirling-pdf')!.labels!['sablier.group'], 'stirling-pdf');
 });
 
@@ -88,7 +89,7 @@ test('a container that dies after the change fails the job and is put back', asy
   await m.idle();
   assert.ok('job' in r);
   assert.equal(r.job.status, 'failed');
-  assert.match(r.job.log.join('\n'), /stopped with an error/);
+  assert.match(r.job.log.join('\n'), /stopped or kept restarting/);
   assert.equal(existsSync(path.join(t.workingDir, 'compose.override.yaml')), false);
 });
 
@@ -252,4 +253,117 @@ test('a docker failure while reading is shown, not thrown', async () => {
   (m as unknown as { deps: { run: unknown } }).deps.run = docker.run;
   await m.refresh();
   assert.match(m.refreshError ?? '', /Cannot connect/);
+});
+
+// ── found by the second review ──────────────────────────────────────────────
+
+test('review 1: two folders with the same project name stay apart', async () => {
+  const t = tempStack();
+  const wt = path.join(t.root, 'worktree', 'tools');
+  mkdirSync(wt, { recursive: true });
+  writeFileSync(path.join(wt, 'compose.yaml'), 'services: {}\n');
+  const docker = fakeDocker([
+    { name: 'stirling-pdf', project: 'tools', service: 'stirling-pdf', workingDir: t.workingDir, configFiles: [t.composeFile], ports: [{ hostIp: '', hostPort: 8090, target: 8080 }] },
+    { name: 'scratch', project: 'tools', service: 'scratch', workingDir: wt, configFiles: [path.join(wt, 'compose.yaml')] },
+    { name: 'home-proxy', networkMode: 'host' },
+  ]);
+  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', fetcher: async () => new Response('OK'), settleMs: 0, sleep: async () => {} });
+  await m.refresh();
+  m.enable(ENABLE);
+  m.enable({ container: 'scratch', members: [], addresses: [], idle: '1h' });
+  await m.idle();
+  assert.equal(m.apps().length, 2);
+  docker.calls.length = 0;
+  const r = m.disable('stirling-pdf');
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  const up = docker.calls.find((c) => c.startsWith('compose'))!;
+  assert.match(up, new RegExp(`--project-directory ${t.workingDir} `));
+  assert.doesNotMatch(up, /scratch/);
+  assert.equal(existsSync(path.join(t.workingDir, 'compose.override.yaml')), false, 'the main folder is clean again');
+  assert.ok(existsSync(path.join(wt, 'compose.override.yaml')), 'the worktree keeps its own');
+  assert.equal(docker.containers.get('stirling-pdf')!.labels!['sablier.group'], undefined);
+});
+
+test('review 2: a container recreated with the override can still be turned off', async () => {
+  const { t, docker, m } = setup();
+  const override = path.join(t.workingDir, 'compose.override.yaml');
+  docker.containers.get('stirling-pdf')!.configFiles = [t.composeFile, override];
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  const r = m.disable('stirling-pdf');
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  assert.equal(existsSync(override), false);
+});
+
+test('review 4: an enable queued behind an "always on" in the same stack keeps the other ports', async () => {
+  const { t, docker, m } = setup();
+  docker.containers.get('convertx')!.ports = [{ hostIp: '', hostPort: 3006, target: 3000 }, { hostIp: '', hostPort: 2022, target: 22 }];
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  m.disable('stirling-pdf');
+  const r = m.enable({ container: 'convertx', members: [], addresses: ['name:convertx', 'port:3006'], idle: '1h' });
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  const y = readFileSync(path.join(t.workingDir, 'compose.override.yaml'), 'utf8');
+  assert.match(y, /"2022:22"/);
+  assert.match(y, /"127\.0\.0\.1:23006:3000"/);
+});
+
+test('review 5: two quick enables cannot claim the same address', async () => {
+  const { m } = setup([{ name: 'stirling-helper', service: 'stirling-helper' }]);
+  await m.refresh();
+  const a = m.enable(ENABLE);
+  const b = m.enable({ container: 'stirling-helper', members: [], addresses: ['name:stirling'], idle: '1h' });
+  assert.ok('job' in a);
+  assert.ok('problem' in b, 'the second claim is refused');
+  await m.idle();
+});
+
+test('review 6: a container left with sleep labels and no saved app shows as a problem, and Repair clears it', async () => {
+  const { t, docker, m } = setup();
+  writeFileSync(path.join(t.workingDir, 'compose.override.yaml'), `${OVERRIDE_MARK}\nservices:\n  "stirling-pdf":\n    labels:\n      "sablier.group": "stirling-pdf"\n`);
+  docker.containers.get('stirling-pdf')!.labels = { 'sablier.enable': 'true', 'sablier.group': 'stirling-pdf' };
+  await m.refresh();
+  assert.deepEqual(m.orphans().map((o) => o.container), ['stirling-pdf']);
+  const r = m.repairStack('stirling-pdf');
+  assert.ok('job' in r);
+  await m.idle();
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  assert.equal(existsSync(path.join(t.workingDir, 'compose.override.yaml')), false);
+  assert.equal(docker.containers.get('stirling-pdf')!.labels!['sablier.group'], undefined);
+  assert.deepEqual(m.orphans(), []);
+});
+
+test('review 7: "always on" for an app whose containers are gone does not bring them back', async () => {
+  const { docker, m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  docker.containers.delete('stirling-pdf');
+  await m.refresh();
+  docker.calls.length = 0;
+  const r = m.disable('stirling-pdf');
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  assert.equal(docker.calls.filter((c) => c.startsWith('compose')).length, 0);
+  assert.deepEqual(m.apps(), []);
+});
+
+test('review 8: a container that crash-loops after the change fails the job and is put back', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  docker.restartAfterRecreate = 'stirling-pdf';
+  const r = m.enable(ENABLE);
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'failed');
+  assert.equal(existsSync(path.join(t.workingDir, 'compose.override.yaml')), false);
 });

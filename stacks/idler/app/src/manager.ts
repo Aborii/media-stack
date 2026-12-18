@@ -26,6 +26,7 @@ import {
   overrideYaml,
   portString,
   validIdle,
+  withoutOverride,
   type Address,
   type App,
   type State,
@@ -56,6 +57,9 @@ export type Preview = {
   members: string[];
   idle: string;
 };
+
+// A stack is its folder, with the compose project and files it was started from.
+type Stack = { project: string; workingDir: string; configFiles: string[] };
 
 export type EnableRequest = { container: string; members: string[]; addresses: string[]; idle: string };
 
@@ -187,13 +191,13 @@ export class Manager {
   }
 
   overridePathFor(configFiles: string[]): string {
-    const first = configFiles[0];
+    const first = withoutOverride(configFiles)[0];
     return path.join(path.dirname(first), overrideNameFor(first));
   }
 
   // A stack whose override was written by someone else cannot be changed here.
   foreignOverride(c: Container): boolean {
-    if (c.configFiles.length === 0) return false;
+    if (withoutOverride(c.configFiles).length === 0) return false;
     const file = this.overridePathFor(c.configFiles);
     if (!existsSync(file)) return false;
     return !readFileSync(file, 'utf8').startsWith(OVERRIDE_MARK);
@@ -202,7 +206,8 @@ export class Manager {
   lockOf(c: Container): string | null {
     const reason = lockReason(c, this.foreignOverride(c));
     if (reason) return reason;
-    if (!existsSync(c.configFiles[0])) return `Its compose file (${c.configFiles[0]}) is not visible to this page.`;
+    const file = withoutOverride(c.configFiles)[0];
+    if (!existsSync(file)) return `Its compose file (${file}) is not visible to this page.`;
     return null;
   }
 
@@ -219,6 +224,7 @@ export class Manager {
     const siblings = this.containers.filter((s) => s.project && s.project === c.project && s.workingDir === c.workingDir);
     const taken = this.takenPorts();
     const claimed = new Set(this.apps().flatMap((a) => a.addresses.map((x) => x.key)));
+    for (const k of this.busy) if (k.startsWith('addr:')) claimed.add(k.slice(5));
     const own = addressesOf(c, this.homeNames, taken);
     const others = siblings.filter((s) => s.name !== c.name).flatMap((s) => (this.lockOf(s) ? [] : addressesOf(s, this.homeNames, taken)));
     const addresses = [...own, ...others]
@@ -295,7 +301,7 @@ export class Manager {
         id: req.container,
         project: c.project!,
         workingDir: c.workingDir!,
-        configFiles: c.configFiles,
+        configFiles: withoutOverride(c.configFiles),
         members: members.map((m) => {
           const mc = byName.get(m)!;
           return { container: m, service: mc.service!, restartAlways: mc.restart === 'always' };
@@ -311,15 +317,10 @@ export class Manager {
     const planned = this.planEnable(req);
     if ('problem' in planned) return planned;
     const app = planned.app;
-    // The ports as the stack's own file publishes them, before anything moves.
-    const byName = this.byName();
-    const orig = (this.state.originalPorts[app.project] ??= {});
-    for (const a of app.addresses) {
-      if (a.kind !== 'port' || orig[a.ownerService]) continue;
-      orig[a.ownerService] = byName.get(a.owner)!.bindings.map(portString);
-    }
-    const keys = app.members.map((m) => m.container);
-    return { job: this.guarded(keys, `Let ${app.id} sleep after ${app.idle} idle`, (log) => this.change(app.project, { ...this.state.apps, [app.id]: app }, log)) };
+    // Its addresses are held too, so a second app queued meanwhile cannot
+    // claim the same name or port.
+    const keys = [...app.members.map((m) => m.container), ...app.addresses.map((a) => `addr:${a.key}`)];
+    return { job: this.guarded(keys, `Let ${app.id} sleep after ${app.idle} idle`, (log) => this.change(app, { ...this.state.apps, [app.id]: app }, log)) };
   }
 
   // A job that holds its containers until it ends, so no second change to
@@ -351,7 +352,7 @@ export class Manager {
       job: this.guarded(app.members.map((m) => m.container), `Keep ${id} always on`, (log) => {
         const after = { ...this.state.apps };
         delete after[id];
-        return this.change(app.project, after, log);
+        return this.change(app, after, log);
       }),
     };
   }
@@ -363,7 +364,7 @@ export class Manager {
     const app = this.state.apps[id];
     return {
       job: this.guarded(app.members.map((m) => m.container), `${id}: sleep after ${idle} idle`, (log) =>
-        this.change(app.project, { ...this.state.apps, [id]: { ...this.state.apps[id], idle } }, log),
+        this.change(app, { ...this.state.apps, [id]: { ...this.state.apps[id], idle } }, log),
       ),
     };
   }
@@ -372,7 +373,35 @@ export class Manager {
     const busy = this.busyApp(id);
     if (busy) return busy;
     const app = this.state.apps[id];
-    return { job: this.guarded(app.members.map((m) => m.container), `Repair ${id}`, (log) => this.change(app.project, { ...this.state.apps }, log, true)) };
+    return { job: this.guarded(app.members.map((m) => m.container), `Repair ${id}`, (log) => this.change(app, { ...this.state.apps }, log, [])) };
+  }
+
+  // Containers with Sablier's labels from this page's override that no saved
+  // app owns: the page stopped between writing the override and saving (a
+  // restart mid-change), or the state file was lost. Sablier still puts them
+  // to sleep, but nothing wakes them.
+  orphans(): { container: string; service: string; workingDir: string; project: string; configFiles: string[] }[] {
+    const out: { container: string; service: string; workingDir: string; project: string; configFiles: string[] }[] = [];
+    for (const c of this.containers) {
+      if (!c.labels['sablier.group'] || this.appOf(c.name) || !c.service || !c.workingDir || !c.project) continue;
+      const base = withoutOverride(c.configFiles);
+      if (base.length === 0) continue;
+      const file = this.overridePathFor(base);
+      if (existsSync(file) && readFileSync(file, 'utf8').startsWith(OVERRIDE_MARK)) {
+        out.push({ container: c.name, service: c.service, workingDir: c.workingDir, project: c.project, configFiles: base });
+      }
+    }
+    return out;
+  }
+
+  // Rewrites an orphan's stack from the saved apps, which drops its labels.
+  repairStack(container: string): { problem: string } | { job: Job } {
+    const o = this.orphans().find((x) => x.container === container);
+    if (!o) return { problem: `${container} needs no repair.` };
+    if (this.busy.has(container)) return { problem: `${container} already has a change waiting.` };
+    const stack = { project: o.project, workingDir: o.workingDir, configFiles: o.configFiles };
+    const services = this.orphans().filter((x) => x.workingDir === o.workingDir).map((x) => x.service);
+    return { job: this.guarded([container], `Repair ${container}`, (log) => this.change(stack, { ...this.state.apps }, log, services)) };
   }
 
   wake(id: string, duration?: string): { problem: string } | { job: Job } {
@@ -402,25 +431,41 @@ export class Manager {
 
   // ── the change itself ────────────────────────────────────────────────────
 
-  private async change(project: string, after: Record<string, App>, log: (l: string) => void, force = false): Promise<void> {
+  // One stack is one folder: two checkouts of a stack share its compose
+  // project name, and must never share an override or a recreate.
+  // `force` lists services to recreate even when the override text is
+  // unchanged (a repair); an empty list means every service of the stack's apps.
+  private async change(stack: Stack, after: Record<string, App>, log: (l: string) => void, force?: string[]): Promise<void> {
     const beforeApps = this.apps();
     const afterApps = Object.values(after);
-    const inProject = (apps: App[]) => apps.filter((a) => a.project === project);
-    const projBefore = inProject(beforeApps);
-    const projAfter = inProject(afterApps);
-    const anyApp = projAfter[0] ?? projBefore[0];
-    const overridePath = this.overridePathFor(anyApp.configFiles);
+    const inStack = (apps: App[]) => apps.filter((a) => a.workingDir === stack.workingDir && a.project === stack.project);
+    const stackBefore = inStack(beforeApps);
+    const stackAfter = inStack(afterApps);
+    const overridePath = this.overridePathFor(stack.configFiles);
     const oldOverride = existsSync(overridePath) ? readFileSync(overridePath, 'utf8') : null;
-    const newOverride = overrideYaml(projAfter, this.state.originalPorts[project] ?? {});
+
+    // The ports as the stack's own file publishes them, read now (not at the
+    // click) from containers the jobs before this one already settled.
+    const byName = this.byName();
+    const orig = { ...(this.state.originalPorts[stack.workingDir] ?? {}) };
+    for (const a of stackAfter.flatMap((x) => x.addresses)) {
+      if (a.kind !== 'port' || orig[a.ownerService]) continue;
+      const owner = byName.get(a.owner);
+      if (owner) orig[a.ownerService] = owner.bindings.map(portString);
+    }
+    const newOverride = overrideYaml(stackAfter, orig);
 
     const portsOf = (apps: App[]) => new Set(apps.flatMap((a) => a.addresses.flatMap((x) => (x.kind === 'port' ? [x.port] : []))));
     const claimed = [...portsOf(afterApps)].filter((p) => !portsOf(beforeApps).has(p));
-    const services = new Set<string>();
-    for (const a of [...projBefore, ...projAfter]) {
-      for (const m of a.members) services.add(m.service);
-      for (const x of a.addresses) if (x.kind === 'port') services.add(x.ownerService);
+    const wanted = new Set<string>(force ?? []);
+    for (const a of [...stackBefore, ...stackAfter]) {
+      for (const m of a.members) wanted.add(m.service);
+      for (const x of a.addresses) if (x.kind === 'port') wanted.add(x.ownerService);
     }
-    if (!force && oldOverride === newOverride) services.clear();
+    if (force === undefined && oldOverride === newOverride) wanted.clear();
+    // Only containers that exist: a stack taken down stays down.
+    const present = new Set(this.containers.filter((c) => c.workingDir === stack.workingDir && c.project === stack.project).map((c) => c.service));
+    const services = [...wanted].filter((s) => present.has(s));
 
     const oldNames = readOr(path.join(this.deps.dataDir, 'caddy', 'names.caddy'));
     const oldSites = readOr(path.join(this.deps.dataDir, 'caddy', 'sites.caddy'));
@@ -429,25 +474,27 @@ export class Manager {
     await this.writeCaddy(afterApps, new Set([...this.skipPorts, ...claimed]), log);
     try {
       // 2. The stack.
-      if (services.size) {
+      if (wanted.size) {
         if (newOverride) writeAtomic(overridePath, newOverride);
         else if (existsSync(overridePath)) rmSync(overridePath);
         log(newOverride ? `Wrote ${overridePath}.` : `Removed ${overridePath}.`);
-        await this.recreate(anyApp, [...services], newOverride ? overridePath : null, log);
+        if (services.length) await this.recreate(stack, services, newOverride ? overridePath : null, log);
+        else log('None of its containers exist, so none were started.');
       }
     } catch (err) {
       log('Putting the stack back as it was.');
       if (oldOverride === null) {
         if (existsSync(overridePath)) rmSync(overridePath);
       } else writeAtomic(overridePath, oldOverride);
-      await this.recreate(anyApp, [...services], oldOverride ? overridePath : null, log).catch((e) => log(`Could not put it back: ${(e as Error).message}`));
+      await this.recreate(stack, services, oldOverride ? overridePath : null, log, false).catch((e) => log(`Could not put it back: ${(e as Error).message}`));
       writeAtomic(path.join(this.deps.dataDir, 'caddy', 'names.caddy'), oldNames);
       writeAtomic(path.join(this.deps.dataDir, 'caddy', 'sites.caddy'), oldSites);
       await this.reload(log).catch((e) => log(`Proxy reload failed: ${(e as Error).message}`));
       throw err;
     }
     this.state.apps = after;
-    if (!projAfter.length) delete this.state.originalPorts[project];
+    if (stackAfter.length) this.state.originalPorts[stack.workingDir] = orig;
+    else delete this.state.originalPorts[stack.workingDir];
     this.save();
     // 3. The proxy takes the ports it now serves.
     await this.refresh();
@@ -455,21 +502,25 @@ export class Manager {
     log('Done.');
   }
 
-  private async recreate(app: App, services: string[], override: string | null, log: (l: string) => void): Promise<void> {
-    const args = ['compose', '-p', app.project, '--project-directory', app.workingDir];
-    for (const f of app.configFiles) args.push('-f', f);
+  private async recreate(stack: Stack, services: string[], override: string | null, log: (l: string) => void, settle = true): Promise<void> {
+    if (services.length === 0) return;
+    const args = ['compose', '-p', stack.project, '--project-directory', stack.workingDir];
+    for (const f of withoutOverride(stack.configFiles)) args.push('-f', f);
     if (override) args.push('-f', override);
-    args.push('up', '-d', '--no-deps', '--no-build', ...services.sort());
+    args.push('up', '-d', '--no-deps', '--no-build', ...[...services].sort());
     log(`Recreating ${services.join(', ')}…`);
-    await must(this.deps.run, args, { cwd: app.workingDir, timeoutMs: 10 * 60_000 });
-    // A container that exits straight away is a failed change, not a sleep.
+    const before = new Map(this.containers.map((c) => [c.name, c.restartCount]));
+    await must(this.deps.run, args, { cwd: stack.workingDir, timeoutMs: 10 * 60_000 });
+    if (!settle) return;
+    // A container that exits or keeps restarting right after is a failed
+    // change, not a sleep.
     const deadline = this.now() + (this.deps.settleMs ?? 20_000);
     for (;;) {
       await this.sleepFor(2_000);
       const list = await listContainers(this.deps.run);
-      const mine = list.filter((c) => c.project === app.project && services.includes(c.service ?? ''));
-      const dead = mine.filter((c) => c.state === 'exited' && c.exitCode !== 0);
-      if (dead.length) throw new Error(`${dead.map((c) => c.name).join(', ')} stopped with an error after the change.`);
+      const mine = list.filter((c) => c.workingDir === stack.workingDir && c.project === stack.project && services.includes(c.service ?? ''));
+      const bad = mine.filter((c) => (c.state === 'exited' && c.exitCode !== 0) || c.state === 'restarting' || c.restartCount > (before.get(c.name) ?? 0));
+      if (bad.length) throw new Error(`${bad.map((c) => c.name).join(', ')} stopped or kept restarting after the change.`);
       if (this.now() >= deadline) break;
     }
     log('Recreated.');
