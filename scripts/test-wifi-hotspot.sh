@@ -164,10 +164,37 @@ check "10th failure, saved network in range, reboot not allowed: hotspot (the ga
 teardown
 
 setup
-echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; chmod 555 "$T/state"; KNOWN_RC=0 watchdog
+echo 9 > "$T/run/fails"; echo "3000.00 1.00" > "$T/uptime"; chmod 555 "$T/state"; KNOWN_RC=0 watchdog
 chmod 755 "$T/state"
-check "reboot time cannot be saved (disk full or read-only): no reboot" not_logged "systemctl reboot"
+check "reboot time cannot be saved (disk full or read-only), under 6 h up: no reboot" not_logged "systemctl reboot"
 check "reboot time cannot be saved: the hotspot instead" logged "hotspot start"
+teardown
+
+setup
+echo 8 > "$T/run/fails"; echo "3000.00 1.00" > "$T/uptime"; chmod 555 "$T/state"; KNOWN_RC=0 HOTSPOT_RC=1 watchdog
+chmod 755 "$T/state"
+check "reboot time cannot be saved, under 6 h up: the driver reload still runs" logged "modprobe -r"
+teardown
+
+setup
+echo 8 > "$T/run/fails"; echo "30000.00 1.00" > "$T/uptime"; chmod 555 "$T/state"; KNOWN_RC=0 HOTSPOT_RC=1 watchdog
+chmod 755 "$T/state"
+check "reboot time cannot be saved, over 6 h up: reboots on uptime alone" logged "systemctl reboot"
+teardown
+
+setup
+: > "$T/hs/broken"; echo 3 > "$T/run/fails"; KNOWN_RC=0 watchdog
+check "driver reload: the hotspot gets another try" test ! -e "$T/hs/broken"
+teardown
+
+setup
+echo 1 > "$T/hs/ap-drops"; PING_RC=0 watchdog
+check "connected: earlier access point drops forgotten" test ! -e "$T/hs/ap-drops"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; echo 2 > "$T/hs/ap-drops"; AP_ACTIVE_RC=3 DRY_RUN=1 watchdog
+check "dry run: writes no state" test ! -e "$T/hs/broken"
 teardown
 
 setup
@@ -308,6 +335,12 @@ setup; hs_env
 printf 'Old Cafe\n' > "$T/hs/scan"; printf 'Could not join X.\n' > "$T/hs/join-error"; hotspot stop
 check "stop: the page's old network list goes" test ! -e "$T/hs/scan"
 check "stop: the page's old error goes" test ! -e "$T/hs/join-error"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; touch "$T/hs/scan"; chmod 555 "$T/hs"; hotspot start; rc=$?; chmod 755 "$T/hs"
+check "start, state folder not writable: refuses" test "$rc" -ne 0
+check "start, state folder not writable: radio untouched" not_logged "systemctl stop netplan-wpa"
 teardown
 
 setup; hs_env

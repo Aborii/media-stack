@@ -54,23 +54,31 @@ reload_driver() {
   for i in $(seq 1 30); do [ -e "/sys/class/net/$IF" ] && break; sleep 1; done
   systemctl restart "netplan-wpa-$IF.service"
   networkctl reconfigure "$IF"
+  # A fresh driver may hold an access point again: the hotspot gets another try.
+  rm -f "$HOTSPOT_DIR/broken"
 }
 
 # Reboots only once the time is really on disk. A full or read-only disk
 # would otherwise leave the old time (or an empty file, read as 0), every
 # boot would look allowed, and the box would reboot on a loop.
+# When the time cannot be saved, the uptime alone still proves the last boot
+# was REBOOT_GAP ago, so a reboot then cannot loop either; never healing at
+# all would leave a wedged radio wedged for good.
 reboot_box() {
   now=$(date +%s)
-  { printf '%s\n' "$now" > "$STATE_DIR/last-reboot.tmp" &&
-    mv -f "$STATE_DIR/last-reboot.tmp" "$STATE_DIR/last-reboot"; } 2>/dev/null || {
-    echo "cannot save the reboot time in $STATE_DIR; not rebooting"
-    return 1
-  }
-  [ "$(cat "$STATE_DIR/last-reboot" 2>/dev/null)" = "$now" ] || {
-    echo "the reboot time did not stick in $STATE_DIR; not rebooting"
-    return 1
-  }
-  systemctl reboot
+  if { printf '%s\n' "$now" > "$STATE_DIR/last-reboot.tmp" &&
+       mv -f "$STATE_DIR/last-reboot.tmp" "$STATE_DIR/last-reboot"; } 2>/dev/null &&
+     [ "$(cat "$STATE_DIR/last-reboot" 2>/dev/null)" = "$now" ]; then
+    systemctl reboot
+    return
+  fi
+  if [ "$(cut -d. -f1 "$UPTIME_FILE")" -ge "$REBOOT_GAP" ]; then
+    echo "cannot save the reboot time in $STATE_DIR; rebooting on uptime alone"
+    systemctl reboot
+    return
+  fi
+  echo "cannot save the reboot time in $STATE_DIR; not rebooting yet"
+  return 1
 }
 
 internet_ok() { ping -c 2 -W 2 -I "$IF" 1.1.1.1 >/dev/null 2>&1; }
@@ -120,11 +128,14 @@ if [ -e "$HOTSPOT_DIR/active" ]; then
     drops=$(( $(cat "$HOTSPOT_DIR/ap-drops" 2>/dev/null || echo 0) + 1 ))
     echo "$drops" > "$HOTSPOT_DIR/ap-drops"
     if [ "$drops" -ge "$AP_DROPS_MAX" ]; then
-      echo "the access point dropped $drops times in a row; giving the hotspot up until a reboot"
-      : > "$HOTSPOT_DIR/broken"
-      rm -f "$HOTSPOT_DIR/ap-drops"
+      echo "the access point dropped $drops times in a row; giving the hotspot up until a driver reload or reboot"
       act stop_hotspot
-      echo 6 > "$RUN_DIR/fails"
+      # touch, not `: >`: a failed redirect on a special builtin ends sh.
+      if [ "$DRY_RUN" != 1 ]; then
+        touch "$HOTSPOT_DIR/broken" 2>/dev/null
+        rm -f "$HOTSPOT_DIR/ap-drops"
+        echo 6 > "$RUN_DIR/fails"
+      fi
       exit 0
     fi
     echo "the hotspot's access point is down; checking for a saved network now"
@@ -179,7 +190,7 @@ if connected; then
   [ "$DRY_RUN" = 1 ] || rm -f "$NETPLAN_DIR"/70-joined-*.yaml.bak
   # A network works again: the next trouble may reboot before the hotspot
   # once more, and the hotspot may be tried again.
-  rm -f "$STATE_DIR/rebooted-before-hotspot" "$HOTSPOT_DIR/broken"
+  rm -f "$STATE_DIR/rebooted-before-hotspot" "$HOTSPOT_DIR/broken" "$HOTSPOT_DIR/ap-drops"
   exit 0
 fi
 
@@ -206,8 +217,8 @@ if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
     want_hotspot=1
     if [ "$seen" = 0 ] && reboot_allowed && [ ! -e "$STATE_DIR/rebooted-before-hotspot" ]; then
       echo "a saved network is in range; one reboot before the hotspot"
-      # touch, not `: >`: a failed redirect on a special builtin ends sh.
-      if touch "$STATE_DIR/rebooted-before-hotspot" 2>/dev/null && act reboot_box; then
+      [ "$DRY_RUN" = 1 ] || touch "$STATE_DIR/rebooted-before-hotspot" 2>/dev/null
+      if act reboot_box; then
         exit 0
       fi
       reason="the reboot could not happen"
@@ -241,8 +252,8 @@ elif [ "$fails" -ge 7 ]; then
   now=$(date +%s)
   up=$(cut -d. -f1 "$UPTIME_FILE")
   last=$(cat "$STATE_DIR/last-reboot" 2>/dev/null || echo 0)
-  if reboot_allowed; then
-    act reboot_box
+  if reboot_allowed && act reboot_box; then
+    :
   elif [ $(((fails - 4) % 5)) -eq 0 ]; then
     echo "reboot held back (uptime ${up}s, last watchdog reboot $((now - last))s ago)"
     act reload_driver

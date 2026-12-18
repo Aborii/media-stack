@@ -260,9 +260,11 @@ with an uplink, so the Pi's finding does not apply.
   connected cannot keep the mini off its home network. If the access point
   goes down on its own (a networkd restart stops it), the next check looks for
   a saved network at once and starts it again if there is none. Three drops in
-  a row give the hotspot up until a reboot, so the usual healing gets its turn.
-  The watchdog only reboots once it has saved the reboot time; on a full or
-  read-only disk it starts the hotspot instead of rebooting on a loop. A reboot always comes back as a normal client: everything that marks
+  a row give the hotspot up for a while, so the usual healing gets its turn.
+  A driver reload gives the hotspot another try. The watchdog reboots once it
+  has saved the reboot time; on a full or read-only disk, where it cannot, it
+  reboots only when the uptime itself is past 6 hours, so it neither loops
+  nor stops healing. A reboot always comes back as a normal client: everything that marks
   the hotspot lives in `/run`, and the page's network list and last error go
   with each stop.
 - **Firewall.** `host-firewall.sh` takes the home network from the radio's own

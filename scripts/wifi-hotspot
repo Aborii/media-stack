@@ -41,7 +41,9 @@ say() { echo "wifi-hotspot: $*"; }
 # A file the firewall needs re-reading for: on the hotspot it lets in
 # 10.42.0.0/24, and once the mini is a client again the watchdog re-runs it
 # against the new home network as soon as the router answers.
-mark_firewall_stale() { : > "$RUN_DIR/firewall-stale"; }
+# touch, not `: >`, here and below: a failed redirect on a special builtin
+# ends sh half-way.
+mark_firewall_stale() { touch "$RUN_DIR/firewall-stale"; }
 
 reload_firewall() {
   systemctl -q is-enabled media-stack-firewall.service 2>/dev/null || return 0
@@ -163,7 +165,7 @@ start() {
   [ -s "$RUN_DIR/scan" ] || visible_ssids > "$RUN_DIR/scan" 2>/dev/null || true
   # Marked before the radio changes, so a crash half-way still leaves a mark
   # that stop (and the watchdog) will act on.
-  : > "$RUN_DIR/active"
+  touch "$RUN_DIR/active" || { say "cannot write $RUN_DIR"; return 1; }
   mark_firewall_stale
   systemctl stop "netplan-wpa-$IF.service"
   networkctl reload
