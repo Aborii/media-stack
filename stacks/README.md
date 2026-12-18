@@ -22,7 +22,7 @@ Dockge at `:5001` or by `docker compose` from inside the directory.
 | `karakeep` | karakeep, its Meilisearch and its Chrome |
 | `syncthing` | syncthing, on the host network so peers can connect directly |
 | `vaultwarden` | vaultwarden, with HTTPS from `tailscale serve` so the Bitwarden apps trust it |
-| `idler` | sablier, which puts chosen apps to sleep when idle and wakes them on the next visit, with its Docker socket proxy - see its compose header |
+| `idler` | the idler page, which picks the containers that sleep when idle, and sablier, which stops them and wakes them on the next visit - see its compose header |
 | `home-domain` | every web UI at `<name>.home.almofleh.dev` with a real certificate, and the updater that keeps those names on the mini's LAN address - see its compose header |
 | `opencloud` | OpenCloud and Euro-Office, HTTPS only through tls-proxy - see its compose header |
 | `adguard` | AdGuard Home, DNS on port 53 - systemd-resolved must free the port first, see its compose header |

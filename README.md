@@ -64,6 +64,7 @@ docker compose down
 | | metube | 8082 | one-off downloads of any link into `youtube/` |
 | **Management** | glance | 80 | the dashboard, sign-in required |
 | | portainer | 9000 | container management |
+| | idler | 3013 | picks the containers that sleep when idle and wake on the next visit; sign-in required |
 | | tdarr | 8265 | transcode queue; the encoding runs on the node on the Windows desktop. How to use it: [TDARR.md](TDARR.md) |
 | **Monitoring** | uptime-kuma | 3001 | service checks, defined by [`scripts/uptime-kuma-monitors.py`](scripts/uptime-kuma-monitors.py) |
 | | scrutiny | 8081 | drive SMART health |
@@ -87,7 +88,7 @@ docker compose down
 | | paperless-gpt | 8001 (this host only) | reads each new document with a vision model on the PC's GPU, then names and tags it; runs only while the PC is on and not paused; see `pc/ollama/README.md` |
 | | opencloud | 19200 | files in the browser, with its own sign-in; HTTPS only, at `https://cloud.home.almofleh.dev`; files in `data/opencloud` |
 | | euro-office | 18095 | edits Word, Excel and PowerPoint files inside OpenCloud; opened from there |
-| **Tools** | stirling-pdf | 8090 | PDF tools: merge, split, compress, OCR, sign; sleeps after an hour idle and wakes on the next visit (up to 2 minutes) |
+| **Tools** | stirling-pdf | 8090 | PDF tools: merge, split, compress, OCR, sign |
 | | convertx | 3006 | file format converter; files deleted after a day |
 | | searxng | 8092 | private web search |
 | | changedetection | 5010 | watches pages for changes, with a Chrome for JavaScript sites |

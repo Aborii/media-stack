@@ -1,0 +1,255 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { Manager } from '../src/manager.ts';
+import { fakeDocker, json, tempStack, type FakeContainer } from './helpers.ts';
+
+function setup(extra: FakeContainer[] = [], fetcher?: typeof fetch) {
+  const t = tempStack();
+  const base = { project: 'tools', workingDir: t.workingDir, configFiles: [t.composeFile] };
+  const docker = fakeDocker([
+    { name: 'stirling-pdf', service: 'stirling-pdf', ...base, ports: [{ hostIp: '', hostPort: 8090, target: 8080 }], memory: 470 * 1024 ** 2 },
+    { name: 'convertx', service: 'convertx', ...base, ports: [{ hostIp: '', hostPort: 3006, target: 3000 }] },
+    { name: 'home-proxy', networkMode: 'host' },
+    ...extra.map((c) => ({ ...base, ...c })),
+  ]);
+  docker.listening = [443, 8090, 3006];
+  let now = 1_000_000;
+  const m = new Manager({
+    run: docker.run,
+    dataDir: t.dataDir,
+    homeCaddyfile: t.caddyfile,
+    proxyContainer: 'home-proxy',
+    sablierUrl: 'http://sablier:10000',
+    fetcher: fetcher ?? (async () => json({ ok: true })),
+    now: () => (now += 1000),
+    settleMs: 0,
+    sleep: async () => {},
+  });
+  return { t, docker, m };
+}
+
+const ENABLE = { container: 'stirling-pdf', members: [], addresses: ['name:stirling', 'port:8090'], idle: '1h' };
+
+test('turning sleep on: proxy lets go first, then the stack, then the proxy takes the port', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  const r = m.enable(ENABLE);
+  assert.ok('job' in r);
+  await m.idle();
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  const override = readFileSync(path.join(t.workingDir, 'compose.override.yaml'), 'utf8');
+  assert.match(override, /127\.0\.0\.1:28090:8080/);
+  const order = docker.calls.filter((c) => c.startsWith('compose') || c.includes('caddy reload'));
+  assert.match(order[0], /caddy reload/, 'first reload: the name, not yet the port');
+  assert.match(order[1], /^compose -p tools .* -f .*compose\.override\.yaml up -d --no-deps --no-build stirling-pdf$/);
+  assert.match(order[2], /caddy reload/, 'last reload: now with the port');
+  const sites = readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8');
+  assert.match(sites, /http:\/\/:8090/);
+  const saved = JSON.parse(readFileSync(path.join(t.dataDir, 'apps.json'), 'utf8'));
+  assert.deepEqual(Object.keys(saved.apps), ['stirling-pdf']);
+  assert.deepEqual(saved.originalPorts.tools['stirling-pdf'], ['8090:8080']);
+  assert.equal(docker.containers.get('stirling-pdf')!.labels!['sablier.group'], 'stirling-pdf');
+});
+
+test('twice: a second click while the first is queued is refused, and only one change runs', async () => {
+  const { docker, m } = setup();
+  await m.refresh();
+  const a = m.enable(ENABLE);
+  const b = m.enable(ENABLE);
+  assert.ok('job' in a);
+  assert.ok('problem' in b && /already has a change waiting/.test(b.problem));
+  await m.idle();
+  assert.equal(docker.calls.filter((c) => c.startsWith('compose')).length, 1);
+  assert.ok('problem' in m.enable(ENABLE), 'once done, it already sleeps');
+});
+
+test('halfway: when compose fails, the override and proxy files go back and the stack is recreated as it was', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  docker.failCompose = true;
+  const r = m.enable(ENABLE);
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'failed');
+  assert.match(r.job.log.join('\n'), /port is already allocated/);
+  assert.equal(existsSync(path.join(t.workingDir, 'compose.override.yaml')), false);
+  assert.doesNotMatch(readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8'), /8090/);
+  assert.deepEqual(m.apps(), []);
+  assert.equal(existsSync(path.join(t.dataDir, 'apps.json')), false, 'nothing was saved');
+});
+
+test('a container that dies after the change fails the job and is put back', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  docker.exitAfterRecreate = 'stirling-pdf';
+  const r = m.enable(ENABLE);
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'failed');
+  assert.match(r.job.log.join('\n'), /stopped with an error/);
+  assert.equal(existsSync(path.join(t.workingDir, 'compose.override.yaml')), false);
+});
+
+test('a reload the proxy refuses leaves its old files in place', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  docker.failReload = true;
+  const r = m.enable(ENABLE);
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'failed');
+  assert.doesNotMatch(readFileSync(path.join(t.dataDir, 'caddy', 'names.caddy'), 'utf8'), /stirling/);
+  assert.equal(docker.calls.filter((c) => c.startsWith('compose')).length, 0, 'the stack was not touched');
+});
+
+test('turning sleep off gives the port back before the container takes it', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  docker.calls.length = 0;
+  const r = m.disable('stirling-pdf');
+  assert.ok('job' in r);
+  await m.idle();
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  const order = docker.calls.filter((c) => c.startsWith('compose') || c.includes('caddy reload'));
+  assert.match(order[0], /caddy reload/);
+  assert.match(order[1], /^compose .* up -d --no-deps --no-build stirling-pdf$/);
+  assert.doesNotMatch(order[1], /override/);
+  assert.equal(existsSync(path.join(t.workingDir, 'compose.override.yaml')), false);
+  assert.doesNotMatch(readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8'), /8090/);
+  assert.deepEqual(docker.containers.get('stirling-pdf')!.ports, [{ hostIp: '', hostPort: 8090, target: 8080 }]);
+});
+
+test('changing the idle time rewrites the labels and the proxy', async () => {
+  const { t, m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  const r = m.setIdle('stirling-pdf', '4h');
+  assert.ok('job' in r);
+  await m.idle();
+  assert.match(readFileSync(path.join(t.workingDir, 'compose.override.yaml'), 'utf8'), /"sablier.activity.session-duration": "4h"/);
+  assert.match(readFileSync(path.join(t.dataDir, 'caddy', 'names.caddy'), 'utf8'), / 4h\n/);
+  assert.ok('problem' in m.setIdle('stirling-pdf', '3h'));
+  assert.ok('problem' in m.setIdle('nope', '1h'));
+});
+
+test('a container recreated without its override: the proxy leaves its port out at once', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  const c = docker.containers.get('stirling-pdf')!;
+  c.ports = [{ hostIp: '', hostPort: 8090, target: 8080 }];
+  c.labels = {};
+  await m.refresh();
+  await m.idle();
+  assert.doesNotMatch(readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8'), /8090/);
+  assert.match(m.jobs[0].title, /left out port 8090/);
+  const r = m.repair('stirling-pdf');
+  assert.ok('job' in r);
+  await m.idle();
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  await m.refresh();
+  await m.idle();
+  assert.match(readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8'), /8090/, 'repaired, the port is served again');
+});
+
+test('a stack with an override someone else wrote cannot be changed', async () => {
+  const { t, m } = setup();
+  writeFileSync(path.join(t.workingDir, 'compose.override.yaml'), 'services: {}\n');
+  await m.refresh();
+  const r = m.enable(ENABLE);
+  assert.ok('problem' in r && /its own compose override/.test(r.problem));
+});
+
+test('requests are checked against what the page offered', async () => {
+  const { m } = setup();
+  await m.refresh();
+  assert.match((m.enable({ ...ENABLE, container: 'nope' }) as { problem: string }).problem, /No container/);
+  assert.match((m.enable({ ...ENABLE, container: 'home-proxy' }) as { problem: string }).problem, /wakes the others/);
+  assert.match((m.enable({ ...ENABLE, idle: '3h' }) as { problem: string }).problem, /idle time/);
+  assert.match((m.enable({ ...ENABLE, addresses: ['port:9999'] }) as { problem: string }).problem, /not an address/);
+  assert.match((m.enable({ ...ENABLE, members: ['home-proxy'] }) as { problem: string }).problem, /same stack|wakes/);
+});
+
+test('the preview: with no address of its own, an app wakes through its neighbour\'s name', async () => {
+  const { m } = setup([
+    { name: 'firefox', service: 'firefox', project: 'tools', ports: [] },
+    { name: 'firefox-web', service: 'firefox-web', project: 'tools', ports: [{ hostIp: '127.0.0.1', hostPort: 3012, target: 80 }, { hostIp: '', hostPort: 3011, target: 443 }] },
+  ]);
+  await m.refresh();
+  const p = m.preview('firefox')!;
+  const sel = p.addresses.filter((a) => a.selected).map((a) => a.key);
+  assert.deepEqual(sel, ['name:firefox']);
+  assert.ok(p.addresses.some((a) => a.key === 'port:8090' && !a.selected));
+  assert.equal(m.preview('missing'), null);
+});
+
+test('status: asleep on purpose is fine, a crash is not', async () => {
+  const { docker, m } = setup([{ name: 'broken', service: 'broken', state: 'exited', exitCode: 1 }, { name: 'sick', service: 'sick', health: 'unhealthy' }]);
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  assert.deepEqual(m.statusOf('stirling-pdf'), { code: 200, text: 'awake' });
+  const s = m.sleepNow('stirling-pdf');
+  assert.ok('job' in s);
+  await m.idle();
+  await m.refresh();
+  assert.equal(docker.containers.get('stirling-pdf')!.state, 'exited');
+  assert.deepEqual(m.statusOf('stirling-pdf'), { code: 200, text: 'asleep' });
+  assert.equal(m.statusOf('broken').code, 503);
+  assert.equal(m.statusOf('sick').code, 503);
+  assert.equal(m.statusOf('nope').code, 404);
+});
+
+test('wake and keep awake ask Sablier for the group and the time', async () => {
+  const urls: string[] = [];
+  const { m } = setup([], async (u) => {
+    urls.push(String(u));
+    return String(u).endsWith('/health') ? new Response('OK') : json({});
+  });
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  m.wake('stirling-pdf');
+  m.wake('stirling-pdf', '4h');
+  await m.idle();
+  assert.ok(urls.includes('http://sablier:10000/api/strategies/poke?group=stirling-pdf&session_duration=1h'));
+  assert.ok(urls.includes('http://sablier:10000/api/strategies/poke?group=stirling-pdf&session_duration=4h'));
+  assert.equal(m.sablierOk, true);
+});
+
+test('Sablier down: the wake fails and the page knows', async () => {
+  const { m } = setup([], async () => {
+    throw new Error('connect ECONNREFUSED');
+  });
+  await m.refresh();
+  assert.equal(m.sablierOk, false);
+  m.enable(ENABLE);
+  await m.idle();
+  const r = m.wake('stirling-pdf');
+  assert.ok('job' in r);
+  await m.idle();
+  assert.equal(r.job.status, 'failed');
+});
+
+test('memory: what an app used while awake is kept for while it sleeps', async () => {
+  const { m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  await m.refresh();
+  assert.equal(m.state.lastMemory['stirling-pdf'], 470 * 1024 ** 2);
+});
+
+test('a docker failure while reading is shown, not thrown', async () => {
+  const { docker, m } = setup();
+  docker.run = async () => ({ code: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon' });
+  (m as unknown as { deps: { run: unknown } }).deps.run = docker.run;
+  await m.refresh();
+  assert.match(m.refreshError ?? '', /Cannot connect/);
+});

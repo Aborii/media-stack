@@ -1,0 +1,160 @@
+// A fake docker CLI: containers in memory, compose that applies an override's
+// labels and ports to the services it recreates, and a log of every call in
+// order, so the tests can check what happened and in which order.
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { Run, RunResult } from '../src/run.ts';
+
+export type FakeContainer = {
+  name: string;
+  project?: string;
+  service?: string;
+  workingDir?: string;
+  configFiles?: string[];
+  state?: string;
+  exitCode?: number;
+  health?: string;
+  restart?: string;
+  networkMode?: string;
+  labels?: Record<string, string>;
+  ports?: { hostIp: string; hostPort: number; target: number; proto?: string }[];
+  memory?: number;
+};
+
+export type FakeDocker = {
+  run: Run;
+  calls: string[];
+  containers: Map<string, FakeContainer>;
+  failCompose: boolean;
+  failReload: boolean;
+  exitAfterRecreate: string | null;
+  listening: number[];
+};
+
+function ok(stdout = ''): RunResult {
+  return { code: 0, stdout, stderr: '' };
+}
+
+function inspectOf(c: FakeContainer): unknown {
+  const labels: Record<string, string> = { ...(c.labels ?? {}) };
+  if (c.project) {
+    labels['com.docker.compose.project'] = c.project;
+    labels['com.docker.compose.service'] = c.service ?? c.name;
+    labels['com.docker.compose.project.working_dir'] = c.workingDir ?? '';
+    labels['com.docker.compose.project.config_files'] = (c.configFiles ?? []).join(',');
+  }
+  const bindings: Record<string, { HostIp: string; HostPort: string }[]> = {};
+  for (const p of c.ports ?? []) (bindings[`${p.target}/${p.proto ?? 'tcp'}`] ??= []).push({ HostIp: p.hostIp, HostPort: String(p.hostPort) });
+  return {
+    Name: `/${c.name}`,
+    Config: { Image: 'img', Labels: labels },
+    State: { Status: c.state ?? 'running', ExitCode: c.exitCode ?? 0, ...(c.health ? { Health: { Status: c.health } } : {}), StartedAt: '2026-12-18T10:00:00Z', FinishedAt: '2026-12-18T09:00:00Z' },
+    HostConfig: { NetworkMode: c.networkMode ?? 'mediastack', RestartPolicy: { Name: c.restart ?? 'unless-stopped' }, PortBindings: bindings },
+  };
+}
+
+// Reads back what overrideYaml wrote: labels and an !override port list.
+function applyOverride(text: string, c: FakeContainer, base: FakeContainer): void {
+  const lines = text.split('\n');
+  let inSvc = false;
+  let section = '';
+  const labels: Record<string, string> = {};
+  let ports: FakeContainer['ports'] | null = null;
+  for (const line of lines) {
+    const svc = /^ {2}"(.+)":$/.exec(line);
+    if (svc) {
+      inSvc = svc[1] === c.service;
+      continue;
+    }
+    if (!inSvc) continue;
+    if (/^ {4}labels:/.test(line)) section = 'labels';
+    else if (/^ {4}ports: !override/.test(line)) {
+      section = 'ports';
+      ports = [];
+    } else if (/^ {4}\S/.test(line)) section = '';
+    const kv = /^ {6}"(.+)": "(.*)"$/.exec(line);
+    if (section === 'labels' && kv) labels[kv[1]] = kv[2];
+    const item = /^ {6}- "(.+)"$/.exec(line);
+    if (section === 'ports' && item && ports) {
+      const parts = item[1].replace(/\/tcp$/, '').split(':');
+      const target = Number(parts.pop());
+      const hostPort = Number(parts.pop());
+      ports.push({ hostIp: parts.join(':'), hostPort, target });
+    }
+  }
+  c.labels = { ...(base.labels ?? {}), ...labels };
+  c.ports = ports ?? base.ports;
+}
+
+export function fakeDocker(list: FakeContainer[]): FakeDocker {
+  const containers = new Map(list.map((c) => [c.name, { ...c }]));
+  const originals = new Map(list.map((c) => [c.name, structuredClone(c)]));
+  const fake: FakeDocker = {
+    calls: [],
+    containers,
+    failCompose: false,
+    failReload: false,
+    exitAfterRecreate: null,
+    listening: [],
+    run: async (args) => {
+      fake.calls.push(args.join(' '));
+      if (args[0] === 'ps') return ok([...containers.keys()].join('\n'));
+      if (args[0] === 'inspect') return ok(JSON.stringify(args.slice(1).map((n) => inspectOf(containers.get(n)!))));
+      if (args[0] === 'stats') {
+        return ok(
+          [...containers.values()]
+            .filter((c) => (c.state ?? 'running') === 'running')
+            .map((c) => JSON.stringify({ Name: c.name, MemUsage: `${((c.memory ?? 50 * 1024 ** 2) / 1024 ** 2).toFixed(2)}MiB / 30GiB` }))
+            .join('\n'),
+        );
+      }
+      if (args[0] === 'exec' && args[2] === 'netstat') return ok(fake.listening.map((p) => `tcp 0 0 0.0.0.0:${p} 0.0.0.0:* LISTEN`).join('\n'));
+      if (args[0] === 'exec' && args[2] === 'caddy') return fake.failReload ? { code: 1, stdout: '', stderr: 'adapting config: bad' } : ok();
+      if (args[0] === 'stop') {
+        for (const n of args.slice(1)) {
+          const c = containers.get(n);
+          if (c) Object.assign(c, { state: 'exited', exitCode: 143 });
+        }
+        return ok();
+      }
+      if (args[0] === 'compose') {
+        if (fake.failCompose) return { code: 1, stdout: '', stderr: 'Error response from daemon: port is already allocated' };
+        const files: string[] = [];
+        for (let i = 0; i < args.length; i++) if (args[i] === '-f') files.push(args[i + 1]);
+        const override = files.find((f) => /override/.test(f));
+        const services = args.slice(args.indexOf('--no-build') + 1);
+        for (const c of containers.values()) {
+          if (!services.includes(c.service ?? '')) continue;
+          const base = originals.get(c.name)!;
+          if (override) applyOverride(readFileSync(override, 'utf8'), c, base);
+          else {
+            c.labels = { ...(base.labels ?? {}) };
+            c.ports = base.ports;
+          }
+          c.state = fake.exitAfterRecreate === c.name ? 'exited' : 'running';
+          c.exitCode = fake.exitAfterRecreate === c.name ? 1 : 0;
+        }
+        return ok();
+      }
+      return { code: 1, stdout: '', stderr: `fake docker does not know: ${args.join(' ')}` };
+    },
+  };
+  return fake;
+}
+
+export function tempStack(): { root: string; dataDir: string; workingDir: string; composeFile: string; caddyfile: string } {
+  const root = mkdtempSync(path.join(tmpdir(), 'idler-test-'));
+  const workingDir = path.join(root, 'stacks', 'tools');
+  mkdirSync(workingDir, { recursive: true });
+  const composeFile = path.join(workingDir, 'compose.yaml');
+  writeFileSync(composeFile, 'services: {}\n');
+  const caddyfile = path.join(root, 'Caddyfile');
+  writeFileSync(caddyfile, ['*.{$HOME_DOMAIN} {', '\timport app stirling 8090', '\timport app firefox 3012', '\timport app_upstream_host qbittorrent 8200', '}'].join('\n'));
+  const dataDir = path.join(root, 'data');
+  return { root, dataDir, workingDir, composeFile, caddyfile };
+}
+
+export function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}

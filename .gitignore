@@ -32,3 +32,8 @@ __pycache__/
 *.bak
 *.bak[0-9]
 *.bak-*
+
+# Written by the idler page (stacks/idler) beside a stack's compose file: which
+# of its containers sleep. Live settings of this machine, not of the repo.
+compose.override.yaml
+docker-compose.override.yml

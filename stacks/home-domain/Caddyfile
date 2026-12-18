@@ -17,40 +17,35 @@
 # The Location rewrite and the qBittorrent Host header are the same fixes as
 # in tls-proxy; its Caddyfile explains both.
 {
-	admin off
+	# Only a socket in /srv/appdata/home-proxy/admin, for the idler page's
+	# reloads (`docker exec home-proxy caddy reload --address unix//admin/...`).
+	# No TCP port: on the host network that would be every local process's.
+	admin unix//admin/caddy.sock
 	auto_https disable_redirects
 	acme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	order sablier before reverse_proxy
 }
 
 # Wakes a sleeping app (stacks/idler explains it) before the request reaches
-# it. args: the Sablier group, the name on the waiting page.
+# it. args: a key unique in its site, the Sablier group, the name on the
+# waiting page, the idle time.
 # A browser opening a page gets the waiting page; any other request (a phone
-# app, the page's own API calls) is held until the app answers. The matcher
-# names carry the group because a site may hold several of these.
+# app, the page's own API calls) is held until the app answers. The idler page
+# writes every use of it, in /idler (see the imports below).
 (wake) {
 	@{args[0]}_page header Accept *text/html*
 	@{args[0]}_other not header Accept *text/html*
 	sablier @{args[0]}_page http://127.0.0.1:10000 {
-		group {args[0]}
+		group {args[1]}
+		session_duration {args[3]}
 		dynamic {
-			display_name {args[1]}
+			display_name {args[2]}
 		}
 	}
 	sablier @{args[0]}_other http://127.0.0.1:10000 {
-		group {args[0]}
+		group {args[1]}
+		session_duration {args[3]}
 		blocking
-	}
-}
-
-# `app` for a sleeping app. args: name, port, Sablier group, waiting-page name.
-(sleepy) {
-	@{args[0]} host {args[0]}.{$HOME_DOMAIN}
-	handle @{args[0]} {
-		import wake {args[2]} {args[3]}
-		reverse_proxy 127.0.0.1:{args[1]} {
-			header_down Location "^http://(.*)$" "https://$1"
-		}
 	}
 }
 
@@ -79,6 +74,10 @@
 }
 
 *.{$HOME_DOMAIN} {
+	# Sleeping apps' names, written by the idler page. First, so they win over
+	# the same name's line below. A glob, so a missing file is not an error.
+	import /idler/names*.caddy
+
 	# Libraries
 	import app jellyfin 8096
 	import app immich 2283
@@ -124,12 +123,13 @@
 	# Documents and tools
 	import app paperless 8000
 	import app sftpgo 8080
-	import sleepy stirling 28090 stirling-pdf Stirling-PDF
+	import app stirling 8090
 	import app convertx 3006
 	import app searxng 8092
 	import app changedetection 5010
 	import app omnitools 8094
 	import app prices 3005
+	import app idler 3013
 	import app firefox 3012
 
 	# Each pins this name as its own address (VAULTWARDEN_DOMAIN, OpenCloud's
@@ -200,10 +200,7 @@
 	}
 }
 
-# Old ports of sleeping apps. The app itself moved to 127.0.0.1 on a port of
-# its own, so a visit to the old address wakes it like its name does. Plain
-# HTTP, as the port was before; tls-proxy's HTTPS mirror still points here.
-http://:8090 {
-	import wake stirling-pdf Stirling-PDF
-	reverse_proxy 127.0.0.1:28090
-}
+# Old ports of sleeping apps, written by the idler page: the app moved to
+# 127.0.0.1 on a port of its own, so a visit to the old address wakes it like
+# its name does.
+import /idler/sites*.caddy
