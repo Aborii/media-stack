@@ -164,6 +164,55 @@ check "10th failure, saved network in range, reboot not allowed: hotspot (the ga
 teardown
 
 setup
+echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; chmod 555 "$T/state"; KNOWN_RC=0 watchdog
+chmod 755 "$T/state"
+check "reboot time cannot be saved (disk full or read-only): no reboot" not_logged "systemctl reboot"
+check "reboot time cannot be saved: the hotspot instead" logged "hotspot start"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; KNOWN_RC=0 watchdog
+check "reboot before the hotspot: marked, so it happens once" test -e "$T/state/rebooted-before-hotspot"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; : > "$T/state/rebooted-before-hotspot"; KNOWN_RC=0 watchdog
+check "already rebooted once since a network last worked: hotspot, no second reboot" not_logged "systemctl reboot"
+check "... the hotspot" logged "hotspot start"
+teardown
+
+setup
+: > "$T/state/rebooted-before-hotspot"; : > "$T/hs/broken"; PING_RC=0 watchdog
+check "connected: may reboot before the hotspot again next time" test ! -e "$T/state/rebooted-before-hotspot"
+check "connected: the hotspot may be tried again" test ! -e "$T/hs/broken"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; AP_ACTIVE_RC=3 KNOWN_RC=0 watchdog
+check "access point dropped: checks for a saved network at once" logged "hotspot known-visible"
+check "access point dropped: drop counted" test "$(cat "$T/hs/ap-drops")" = 1
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; echo 2 > "$T/hs/ap-drops"; AP_ACTIVE_RC=3 watchdog
+check "access point dropped 3 times in a row: hotspot given up" test -e "$T/hs/broken"
+check "... stopped" logged "hotspot stop"
+check "... and not started again" not_logged "hotspot start"
+check "... healing next: reboot rule reached at the next failure" test "$(cat "$T/run/fails")" = 6
+teardown
+
+setup
+: > "$T/hs/broken"; echo 8 > "$T/run/fails"; KNOWN_RC=1 watchdog
+check "hotspot given up, nothing saved in range: no hotspot" not_logged "hotspot start"
+check "hotspot given up: the driver reload runs instead" logged "modprobe -r"
+teardown
+
+setup
+: > "$T/hs/active"; echo $(( $(date +%s) - 600 )) > "$T/hs/last-recheck"; echo 2 > "$T/hs/ap-drops"; STATIONS=1 watchdog
+check "access point up a full recheck period: drops forgotten" test ! -e "$T/hs/ap-drops"
+teardown
+
+setup
 printf 'old\n' > "$T/netplan/70-joined-abc.yaml.bak"; PING_RC=0 watchdog
 check "connected: a leftover backup of the setup page is dropped" test ! -e "$T/netplan/70-joined-abc.yaml.bak"
 teardown

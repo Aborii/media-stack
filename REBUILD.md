@@ -228,7 +228,8 @@ with an uplink, so the Pi's finding does not apply.
   usual healing first, and the hotspot from the 10th failed check anyway (a
   home network still visible from the garden but too weak to use), except that
   a reboot the reboot rule allows (30 minutes up, 6 hours since the last
-  watchdog reboot) comes before it, so a radio only a reboot
+  watchdog reboot) comes before it, once until a network works again, so a
+  radio only a reboot
   fixes is not left bouncing between hotspot and client. A scan that fails, or
   a hotspot that will not start, falls back to the usual healing. netplan 1.2
   writes saved names as `ssid=P"..."` with octal escapes, `wpa_cli` with hex
@@ -257,8 +258,11 @@ with an uplink, so the Pi's finding does not apply.
   to join, the hotspot is back at the next check. A phone on it is not cut off
   for 3 hours (a film); after that the check runs anyway, so a phone left
   connected cannot keep the mini off its home network. If the access point
-  goes down on its own (a networkd restart stops it), the next check starts it
-  again. A reboot always comes back as a normal client: everything that marks
+  goes down on its own (a networkd restart stops it), the next check looks for
+  a saved network at once and starts it again if there is none. Three drops in
+  a row give the hotspot up until a reboot, so the usual healing gets its turn.
+  The watchdog only reboots once it has saved the reboot time; on a full or
+  read-only disk it starts the hotspot instead of rebooting on a loop. A reboot always comes back as a normal client: everything that marks
   the hotspot lives in `/run`, and the page's network list and last error go
   with each stop.
 - **Firewall.** `host-firewall.sh` takes the home network from the radio's own

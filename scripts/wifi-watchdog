@@ -28,6 +28,7 @@ HOTSPOT_AFTER=3            # failed checks before looking for a saved network
 HOTSPOT_ANYWAY=10          # failed checks before the hotspot, saved network or not
 HOTSPOT_RECHECK=$((5 * 60))
 HOTSPOT_FORCE=$((3 * 3600)) # recheck even with a phone on the hotspot after this
+AP_DROPS_MAX=3             # access point drops in a row before giving it up
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
 UPTIME_FILE=${UPTIME_FILE:-/proc/uptime}
 # Long enough for the radio, once a client again, to find and join a network.
@@ -55,8 +56,20 @@ reload_driver() {
   networkctl reconfigure "$IF"
 }
 
+# Reboots only once the time is really on disk. A full or read-only disk
+# would otherwise leave the old time (or an empty file, read as 0), every
+# boot would look allowed, and the box would reboot on a loop.
 reboot_box() {
-  date +%s > "$STATE_DIR/last-reboot"
+  now=$(date +%s)
+  { printf '%s\n' "$now" > "$STATE_DIR/last-reboot.tmp" &&
+    mv -f "$STATE_DIR/last-reboot.tmp" "$STATE_DIR/last-reboot"; } 2>/dev/null || {
+    echo "cannot save the reboot time in $STATE_DIR; not rebooting"
+    return 1
+  }
+  [ "$(cat "$STATE_DIR/last-reboot" 2>/dev/null)" = "$now" ] || {
+    echo "the reboot time did not stick in $STATE_DIR; not rebooting"
+    return 1
+  }
   systemctl reboot
 }
 
@@ -78,7 +91,6 @@ reboot_allowed() {
 
 start_hotspot() { "$HOTSPOT" start; }
 stop_hotspot() { "$HOTSPOT" stop; }
-restart_hotspot() { "$HOTSPOT" stop; "$HOTSPOT" start; }
 
 # The hotspot let 10.42.0.0/24 through the firewall; the home network it is
 # back on gets its own rule once the router answers.
@@ -96,23 +108,38 @@ flock -n 9 || { echo "a join or another check is running"; exit 0; }
 
 if [ -e "$HOTSPOT_DIR/active" ]; then
   echo 0 > "$RUN_DIR/fails"
-  # The access point can go without the hotspot being stopped: a networkd
-  # restart (a package upgrade) starts the client service, which Conflicts=
-  # with it. Bring it straight back rather than at the next recheck.
-  if ! systemctl -q is-active wifi-hotspot-ap.service; then
-    echo "the hotspot's access point is down; starting it again"
-    act restart_hotspot
-    exit 0
-  fi
   now=$(date +%s)
   last=$(cat "$HOTSPOT_DIR/last-recheck" 2>/dev/null || echo 0)
-  [ $((now - last)) -ge "$HOTSPOT_RECHECK" ] || exit 0
-  # Someone is on it, maybe half-way through a film: leave it alone, but not
-  # for ever. A phone set to stay connected would otherwise keep the mini off
-  # its home network after the router comes back.
-  if [ $((now - last)) -lt "$HOTSPOT_FORCE" ] &&
-     [ "$(iw dev "$IF" station dump 2>/dev/null | grep -c '^Station')" -gt 0 ]; then
-    exit 0
+  # The access point can go without the hotspot being stopped: a networkd
+  # restart (a package upgrade) starts the client service, which Conflicts=
+  # with it, or the radio's firmware gives up in AP mode. Recheck at once,
+  # which brings the hotspot back or goes home. Three drops in a row mean the
+  # radio cannot hold an access point: give the hotspot up until a reboot, so
+  # the usual healing (driver reload, reboot) gets its turn.
+  if ! systemctl -q is-active wifi-hotspot-ap.service; then
+    drops=$(( $(cat "$HOTSPOT_DIR/ap-drops" 2>/dev/null || echo 0) + 1 ))
+    echo "$drops" > "$HOTSPOT_DIR/ap-drops"
+    if [ "$drops" -ge "$AP_DROPS_MAX" ]; then
+      echo "the access point dropped $drops times in a row; giving the hotspot up until a reboot"
+      : > "$HOTSPOT_DIR/broken"
+      rm -f "$HOTSPOT_DIR/ap-drops"
+      act stop_hotspot
+      echo 6 > "$RUN_DIR/fails"
+      exit 0
+    fi
+    echo "the hotspot's access point is down; checking for a saved network now"
+  else
+    [ $((now - last)) -ge "$HOTSPOT_RECHECK" ] || exit 0
+    # A full recheck period with the access point up: its drops are not in a
+    # row any more.
+    rm -f "$HOTSPOT_DIR/ap-drops"
+    # Someone is on it, maybe half-way through a film: leave it alone, but not
+    # for ever. A phone set to stay connected would otherwise keep the mini off
+    # its home network after the router comes back.
+    if [ $((now - last)) -lt "$HOTSPOT_FORCE" ] &&
+       [ "$(iw dev "$IF" station dump 2>/dev/null | grep -c '^Station')" -gt 0 ]; then
+      exit 0
+    fi
   fi
   echo "$now" > "$HOTSPOT_DIR/last-recheck"
   act stop_hotspot
@@ -150,6 +177,9 @@ if connected; then
   # being tried (this holds the lock, so none is). The ones live now work, so
   # an older copy must never come back over them.
   [ "$DRY_RUN" = 1 ] || rm -f "$NETPLAN_DIR"/70-joined-*.yaml.bak
+  # A network works again: the next trouble may reboot before the hotspot
+  # once more, and the hotspot may be tried again.
+  rm -f "$STATE_DIR/rebooted-before-hotspot" "$HOTSPOT_DIR/broken"
   exit 0
 fi
 
@@ -162,19 +192,25 @@ echo "router ${GW:-(none)} unreachable on $IF ($fails checks in a row)"
 # saved network can be in range and still unusable (too weak from the garden,
 # its password changed). The 5-minute recheck tries it again, and comes
 # straight back to the hotspot if nothing answers on it. One exception: with
-# a saved network in range and a reboot allowed, the reboot comes first, so a
+# a saved network in range and a reboot allowed, one reboot comes first, so a
 # radio only a reboot fixes is not left bouncing between hotspot and client.
-# A hotspot that fails to start falls through to the usual healing.
+# Only one until a network works again (a marker in STATE_DIR), so the garden
+# is not rebooted every 6 hours; a reboot that cannot happen means the hotspot.
+# A hotspot that fails to start, or was given up (broken), falls through to
+# the usual healing.
 if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
   "$HOTSPOT" known-visible
   seen=$?
   if [ "$fails" -ge "$HOTSPOT_ANYWAY" ]; then
-    if [ "$seen" = 0 ] && reboot_allowed; then
-      echo "a saved network is in range; rebooting before the hotspot"
-      want_hotspot=0
-    else
-      reason="still nothing after $fails checks"
-      want_hotspot=1
+    reason="still nothing after $fails checks"
+    want_hotspot=1
+    if [ "$seen" = 0 ] && reboot_allowed && [ ! -e "$STATE_DIR/rebooted-before-hotspot" ]; then
+      echo "a saved network is in range; one reboot before the hotspot"
+      # touch, not `: >`: a failed redirect on a special builtin ends sh.
+      if touch "$STATE_DIR/rebooted-before-hotspot" 2>/dev/null && act reboot_box; then
+        exit 0
+      fi
+      reason="the reboot could not happen"
     fi
   else
     case $seen in
@@ -182,6 +218,10 @@ if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
       2) echo "could not scan; healing as usual"; want_hotspot=0 ;;
       *) want_hotspot=0 ;;
     esac
+  fi
+  if [ "$want_hotspot" = 1 ] && [ -e "$HOTSPOT_DIR/broken" ]; then
+    echo "the hotspot was given up until a reboot; healing as usual"
+    want_hotspot=0
   fi
   if [ "$want_hotspot" = 1 ]; then
     echo "$reason"
