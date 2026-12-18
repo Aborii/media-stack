@@ -6,17 +6,20 @@
 #   scripts/publish-app.sh --run <owner/repo> <run-id> <artifact>
 #
 # The folder (or the GitHub run's artifact, downloaded with gh) holds the
-# app's update file, its .sig, and update.json, as the app's build writes it:
+# app's update file, its .sig, maybe an installer, and update.json, as the
+# app's build writes it:
 #
-#   { "app": "myclaude", "version": "1.2.3", "notes": "...",
+#   { "app": "myclaude", "title": "MyClaude", "version": "1.2.3", "notes": "...",
 #     "pub_date": "2026-12-16T13:00:00Z", "platform": "darwin-aarch64",
-#     "file": "MyClaude.app.tar.gz", "signature": "<the .sig's text>" }
+#     "file": "MyClaude.app.tar.gz", "installer": "MyClaude-1.2.3.dmg",
+#     "signature": "<the .sig's text>" }
 #
-# It lays out, under APPS_DIR (default /srv/appdata/apps):
+# title and installer may be left out. It lays out, under APPS_DIR (default
+# /srv/appdata/apps):
 #
-#   <app>/<version>/<file>   the update itself, one folder per version
+#   <app>/<version>/         the update, the installer and update.json, one folder per version
 #   <app>/latest.json        what the installed app reads (Tauri's updater format)
-#   apps.json                every app with its newest and kept versions
+#   apps.json                every app with its kept releases, newest first, for the site's page
 #
 # Only a version newer than the published one goes out, and the newest
 # KEEP (default 3) versions of each app are kept. latest.json is written last,
@@ -68,6 +71,8 @@ file="$(field file)"
 signature="$(field signature)"
 pub_date="$(field pub_date)"
 notes="$(jq -r '.notes // "" | strings' "$from/update.json")"
+title="$(jq -r '.title // "" | strings' "$from/update.json")"
+installer="$(jq -r '.installer // "" | strings' "$from/update.json")"
 
 [[ "$app" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "app \"$app\" must be lower-case letters, digits and dashes"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version \"$version\" must look like 1.2.3"
@@ -76,6 +81,12 @@ notes="$(jq -r '.notes // "" | strings' "$from/update.json")"
 [[ "$pub_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || die "pub_date \"$pub_date\" must look like 2026-12-16T13:00:00Z"
 [ -f "$from/$file" ] && [ -s "$from/$file" ] || die "$from/$file is missing or empty"
 [ -n "$signature" ] || die "the signature is empty"
+[ "${#title}" -le 60 ] || die "title is longer than 60 characters"
+if [ -n "$installer" ]; then
+  [[ "$installer" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "installer \"$installer\" must be a plain file name"
+  [ "$installer" != "$file" ] && [ "$installer" != update.json ] || die "installer \"$installer\" clashes with another file"
+  [ -f "$from/$installer" ] && [ -s "$from/$installer" ] || die "$from/$installer is missing or empty"
+fi
 if [ -f "$from/$file.sig" ] && [ "$(tr -d '\n' <"$from/$file.sig")" != "$(printf '%s' "$signature" | tr -d '\n')" ]; then
   die "update.json's signature is not the one in $file.sig"
 fi
@@ -112,11 +123,15 @@ fi
 # stopped before latest.json is used again when it holds the same update.
 if [ -d "$place/$version" ]; then
   cmp -s "$from/$file" "$place/$version/$file" || die "$place/$version holds a different $file: remove it first"
+  if [ -n "$installer" ]; then
+    cmp -s "$from/$installer" "$place/$version/$installer" || die "$place/$version holds a different $installer: remove it first"
+  fi
 else
   staging="$place/.incoming-$version"
   rm -rf "$staging"
   mkdir "$staging"
   cp "$from/$file" "$staging/$file"
+  [ -z "$installer" ] || cp "$from/$installer" "$staging/$installer"
   cp "$from/update.json" "$staging/update.json"
   chmod -R a+rX "$staging"
   mv "$staging" "$place/$version"
@@ -157,10 +172,31 @@ published_versions "$place" "$version" | head -n "-$KEEP" | while read -r old; d
   rm -rf "${place:?}/$old"
 done
 
-# Every app on the site, for a page listing them later. An app whose latest.json cannot be read
-# is left out with a warning, rather than stopping the list for every other app.
+# A file's size in bytes, or null when it is not there.
+size_of() { if [ -n "$1" ] && [ -f "$1" ]; then stat -c %s "$1"; else echo null; fi; }
+
+# One kept version, from the update.json published with it: what the site's page lists.
+release_json() {
+  local folder="$1/$2" kept file installer
+  kept="$folder/update.json"
+  # A record that is gone or cannot be read leaves the version listed bare, and stops nothing.
+  if ! jq -e 'type == "object"' "$kept" >/dev/null 2>&1; then
+    [ ! -e "$kept" ] || echo "publish-app: $kept cannot be read: $2 is listed without its details" >&2
+    jq -n --arg version "$2" '{version: $version}'
+    return
+  fi
+  file="$(jq -r '.file // "" | strings' "$kept")"
+  installer="$(jq -r '.installer // "" | strings' "$kept")"
+  jq --argjson file_size "$(size_of "${file:+$folder/$file}")" \
+    --argjson installer_size "$(size_of "${installer:+$folder/$installer}")" \
+    '{version, pub_date, notes: (.notes // ""), file, file_size: $file_size,
+      installer: (.installer // null), installer_size: $installer_size}' "$kept"
+}
+
+# Every app on the site, for its page. An app whose latest.json cannot be read is left out with a
+# warning, rather than stopping the list for every other app.
 apps_json() {
-  local latest dir name published
+  local latest dir name published version releases title
   for latest in "$APPS_DIR"/*/latest.json; do
     [ -f "$latest" ] || continue
     dir="$(dirname "$latest")"
@@ -169,8 +205,14 @@ apps_json() {
       echo "publish-app: $latest cannot be read: $name is left out of apps.json" >&2
       continue
     fi
-    jq --arg name "$name" --argjson versions "$(published_versions "$dir" "$published" | jq -R . | jq -s .)" \
-      '{name: $name, version: .version, pub_date: .pub_date, notes: .notes, versions: $versions}' "$latest"
+    releases="$(published_versions "$dir" "$published" | while read -r version; do
+      release_json "$dir" "$version"
+    done | jq -s 'reverse')"
+    title="$(jq -r '.title // "" | strings' "$dir/$published/update.json" 2>/dev/null || true)"
+    jq --arg name "$name" --arg title "${title:-$name}" --argjson releases "$releases" \
+      '{name: $name, title: $title, version: .version, pub_date: .pub_date, notes: .notes,
+        latest: ($name + "/latest.json"), versions: ($releases | map(.version) | reverse),
+        releases: $releases}' "$latest"
   done | jq -s 'sort_by(.name)'
 }
 write "$APPS_DIR/apps.json" apps_json

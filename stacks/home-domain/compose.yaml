@@ -52,6 +52,8 @@ services:
       # mkdir it as yourself before the `up` that adds this line: a folder
       # Docker makes is root's, and publish-app.sh cannot write to it.
       - ${FOLDER_FOR_DATA:?err}/apps:/srv/apps:ro
+      # Its page, from this repo.
+      - ./apps-site:/srv/apps-site:ro
     logging:
       driver: 'json-file'
       options:
