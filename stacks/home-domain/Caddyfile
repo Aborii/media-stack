@@ -170,16 +170,32 @@
 	import app storychat 8101
 	import app code 8448
 
-	# App updates and downloads, put here by scripts/publish-app.sh: each app
-	# reads <app>/latest.json to find its next version. Files only, no listing,
-	# and nothing hidden (a publish's half-written files start with a dot).
+	# App updates and installers, put here by scripts/publish-app.sh: each app
+	# reads <app>/latest.json to find its next version. The page at / lists
+	# them, from apps-site/ in this repo. Files only, no listing, and nothing
+	# hidden (a publish's half-written files start with a dot).
 	@apps host apps.{$HOME_DOMAIN}
 	handle @apps {
-		root * /srv/apps
-		header /*/latest.json Cache-Control "no-cache"
-		header /apps.json Cache-Control "no-cache"
-		file_server {
-			hide .*
+		@page path / /index.html
+		handle @page {
+			root * /srv/apps-site
+			rewrite * /index.html
+			header {
+				Cache-Control "no-cache"
+				Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+				Referrer-Policy "no-referrer"
+				X-Content-Type-Options "nosniff"
+			}
+			file_server
+		}
+		handle {
+			root * /srv/apps
+			header /*/latest.json Cache-Control "no-cache"
+			header /apps.json Cache-Control "no-cache"
+			header X-Content-Type-Options "nosniff"
+			file_server {
+				hide .*
+			}
 		}
 	}
 

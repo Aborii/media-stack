@@ -45,7 +45,10 @@ kept="$(cd "$APPS_DIR/myclaude" && ls -d */ | tr -d / | sort -V | tr '\n' ' ')"
 if [ "$kept" = "0.1.10 0.2.0 " ]; then pass "keeps the newest KEEP versions"; else fail "kept: $kept"; fi
 
 want='[{"name":"myclaude","version":"0.2.0","pub_date":"2026-12-16T13:00:00Z","notes":"Notes for 0.2.0","versions":["0.1.10","0.2.0"]}]'
-if [ "$(jq -c . "$APPS_DIR/apps.json")" = "$want" ]; then pass "apps.json lists the app"; else fail "apps.json: $(cat "$APPS_DIR/apps.json")"; fi
+if [ "$(jq -c 'map({name, version, pub_date, notes, versions})' "$APPS_DIR/apps.json")" = "$want" ]; then pass "apps.json lists the app"; else fail "apps.json: $(cat "$APPS_DIR/apps.json")"; fi
+want='[{"version":"0.2.0","notes":"Notes for 0.2.0","file":"MyClaude.app.tar.gz","file_size":9,"installer":null},{"version":"0.1.10","notes":"Notes for 0.1.10","file":"MyClaude.app.tar.gz","file_size":10,"installer":null}]'
+if [ "$(jq -c '.[0].releases | map({version, notes, file, file_size, installer})' "$APPS_DIR/apps.json")" = "$want" ]; then pass "apps.json lists each kept release, newest first, with its size"; else fail "releases: $(jq -c '.[0].releases' "$APPS_DIR/apps.json")"; fi
+if [ "$(jq -r '.[0].title' "$APPS_DIR/apps.json")" = myclaude ] && [ "$(jq -r '.[0].latest' "$APPS_DIR/apps.json")" = myclaude/latest.json ]; then pass "an app with no title is listed by its name"; else fail "title: $(jq -c '.[0] | {title, latest}' "$APPS_DIR/apps.json")"; fi
 
 # A publish that stopped after the version's folder and before latest.json: the same update goes out on a retry.
 half="$(build 0.3.0)"
@@ -117,6 +120,41 @@ if publishes "$next" && [ ! -e "$APPS_DIR/myclaude/0.9.5" ] && [ "$(jq -r .versi
 mkdir -p "$APPS_DIR/myclaude/.incoming-0.10.5"
 printf 'half' >"$APPS_DIR/myclaude/.incoming-0.10.5/MyClaude.app.tar.gz"
 if publishes "$(build 0.11.0)" && [ ! -e "$APPS_DIR/myclaude/.incoming-0.10.5" ]; then pass "clears a dead publish's half-copied folder"; else fail "half-copied folder left: $(cat "$root/err")"; fi
+
+# An installer, as the Mac build adds it, goes in beside the update and is listed with its size.
+with_installer() {
+  local dir
+  dir="$(build "$1")"
+  printf 'dmg %s' "$1" >"$dir/MyClaude-$1.dmg"
+  jq --arg i "MyClaude-$1.dmg" '.installer = $i | .title = "MyClaude"' "$dir/update.json" >"$dir/u" && mv "$dir/u" "$dir/update.json"
+  echo "$dir"
+}
+if publishes "$(with_installer 0.12.0)" && cmp -s "$APPS_DIR/myclaude/0.12.0/MyClaude-0.12.0.dmg" <(printf 'dmg 0.12.0'); then pass "keeps the installer beside the update"; else fail "installer: $(cat "$root/err")"; fi
+want='{"title":"MyClaude","installer":"MyClaude-0.12.0.dmg","installer_size":10}'
+if [ "$(jq -c '.[0] | {title, installer: .releases[0].installer, installer_size: .releases[0].installer_size}' "$APPS_DIR/apps.json")" = "$want" ]; then pass "apps.json names the installer, its size and the app's title"; else fail "apps.json: $(jq -c '.[0]' "$APPS_DIR/apps.json")"; fi
+bad="$(with_installer 0.13.0)"
+jq '.installer = "../evil.dmg"' "$bad/update.json" >"$bad/u" && mv "$bad/u" "$bad/update.json"
+if publishes "$bad"; then fail "refuses an installer name with a path"; else pass "refuses an installer name with a path"; fi
+bad="$(with_installer 0.13.0)"
+jq '.installer = "MyClaude.app.tar.gz"' "$bad/update.json" >"$bad/u" && mv "$bad/u" "$bad/update.json"
+if publishes "$bad"; then fail "refuses an installer named like the update"; else pass "refuses an installer named like the update"; fi
+bad="$(with_installer 0.13.0)"
+rm "$bad/MyClaude-0.13.0.dmg"
+if publishes "$bad"; then fail "refuses a missing installer"; else pass "refuses a missing installer"; fi
+bad="$(with_installer 0.13.0)"
+jq --arg t "$(printf 'x%.0s' $(seq 61))" '.title = $t' "$bad/update.json" >"$bad/u" && mv "$bad/u" "$bad/update.json"
+if publishes "$bad"; then fail "refuses a title over 60 characters"; else pass "refuses a title over 60 characters"; fi
+if [ "$(jq -r .version "$latest")" = 0.12.0 ] && [ ! -e "$APPS_DIR/myclaude/0.13.0" ]; then pass "refused installers leave the site as it was"; else fail "a refused installer changed the site"; fi
+
+# One version's record that cannot be read leaves that version bare in the list, and stops nothing.
+printf '{broken' >"$APPS_DIR/myclaude/0.12.0/update.json"
+mkdir -p "$APPS_DIR/zz-other"
+other="$(build 1.0.0)"
+jq '.app = "zz-other"' "$other/update.json" >"$other/u" && mv "$other/u" "$other/update.json"
+if publishes "$other" && [ "$(jq -c 'map(.name)' "$APPS_DIR/apps.json")" = '["myclaude","zz-other"]' ]; then pass "a broken version record stops no publish"; else fail "broken record: $(cat "$root/err") $(cat "$APPS_DIR/apps.json")"; fi
+if [ "$(jq -c '.[0].releases[] | select(.version == "0.12.0")' "$APPS_DIR/apps.json")" = '{"version":"0.12.0"}' ]; then pass "and lists that version bare"; else fail "bare: $(jq -c '.[0].releases' "$APPS_DIR/apps.json")"; fi
+if grep -q "0.12.0/update.json cannot be read" "$root/err"; then pass "and says which record"; else fail "warning: $(cat "$root/err")"; fi
+rm -rf "$APPS_DIR/zz-other"
 
 # A site folder this user cannot write to is refused before anything is touched.
 locked="$root/locked"

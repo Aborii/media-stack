@@ -52,6 +52,8 @@ services:
       # mkdir it as yourself before the `up` that adds this line: a folder
       # Docker makes is root's, and publish-app.sh cannot write to it.
       - ${FOLDER_FOR_DATA:?err}/apps:/srv/apps:ro
+      # Its page, from this repo.
+      - ./apps-site:/srv/apps-site:ro
       # Sleeping apps' names and old ports, written by the idler page
       # (stacks/idler). mkdir it as yourself first, for the same reason.
       - ${FOLDER_FOR_DATA:?err}/idler/caddy:/idler:ro
