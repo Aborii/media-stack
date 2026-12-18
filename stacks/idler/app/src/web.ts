@@ -143,6 +143,7 @@ export function makePageHandler(deps: WebDeps): (req: IncomingMessage, res: Serv
         const pv = m.preview(url.searchParams.get('container') ?? '');
         return pv ? sendJson(res, 200, pv) : sendJson(res, 404, { error: 'no such container' });
       }
+      if (req.method === 'GET') return send(res, 404, 'not found\n');
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
       // A custom header a cross-site form cannot send: with the cookie being
       // SameSite=Lax this is belt and braces against a forged click.

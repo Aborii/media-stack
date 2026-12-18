@@ -131,6 +131,11 @@ test('status answers for the dashboard', async () => {
 test('the page shell has one menu builder for the button and the right-click', async () => {
   const { renderPage } = await import('../src/views/page.ts');
   const html = renderPage();
+  // The script is a string inside a template literal; one wrong escape and
+  // the browser gets a page that never loads.
+  const { Script } = await import('node:vm');
+  const script = /<script>([\s\S]*)<\/script>/.exec(html)![1];
+  assert.doesNotThrow(() => new Script(script));
   assert.match(html, /function menuItems/);
   assert.match(html, /addEventListener\('contextmenu'/);
   assert.equal((html.match(/openMenu\(/g) ?? []).length, 3, 'defined once, called from the click and the right-click');

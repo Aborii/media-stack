@@ -12,6 +12,7 @@ export function renderPage(): string {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="dark">
 <title>Idler</title>
+<link rel="icon" href="data:,">
 <style>${CSS}</style>
 </head>
 <body>
@@ -95,6 +96,7 @@ dialog::backdrop{background:rgba(5,7,10,.65)}
 .dlg h3{margin:0;font-size:17px} .dlg p{margin:0;color:var(--dim);font-size:13px}
 .dlg fieldset{border:1px solid var(--line);border-radius:10px;padding:8px 12px 10px;margin:0}
 .dlg legend{color:var(--dim);font-size:12px;padding:0 6px}
+.dlg details{margin-top:4px} .dlg summary{cursor:pointer;color:var(--dim);font-size:12.5px;padding:6px 0}
 .opt{display:flex;gap:10px;align-items:flex-start;padding:6px 0;font-size:13.5px}
 .opt input{margin-top:3px} .opt small{display:block;color:var(--faint);font-size:12px}
 .opt.off{color:var(--faint)}
@@ -112,17 +114,21 @@ select{padding:8px 10px;border-radius:8px;border:1px solid var(--line);backgroun
 .job pre{margin:6px 0 0;white-space:pre-wrap;color:var(--dim);font:12px/1.4 ui-monospace,monospace;max-height:120px;overflow:auto}
 .job .x{margin-left:auto;background:none;border:0;color:var(--faint);cursor:pointer;font-size:15px}
 @media (max-width:700px){
- .row{grid-template-columns:minmax(0,1fr) 36px;row-gap:6px}
- .row .mem,.row .idle{grid-column:1;padding-left:19px}
- .row .more{grid-row:1;grid-column:2}
+ .row{grid-template-columns:auto minmax(0,1fr) 36px;row-gap:6px}
+ .row .name{grid-column:1/3}
+ .row .mem{grid-column:1;grid-row:2;padding-left:19px;white-space:nowrap}
+ .row .idle{grid-column:2;grid-row:2;justify-self:end}
+ .row .more{grid-row:1;grid-column:3}
  .mem .mbar{display:none}
+ .cards{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:14px 0}
+ .card{padding:10px 11px} .card .v{font-size:16px} .card .v span{display:none} .card .s{display:none} .card .k{font-size:11px}
 }
 `;
 
 const SCRIPT = `
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
-let S = null, filter = 'all', query = '', menuFor = null, dismissed = new Set();
+let S = null, filter = 'all', query = '', menuFor = null, menuAt = 0, dismissed = new Set();
 
 const FILTERS = [['all','All'],['sleeps','Sleep when idle'],['asleep','Asleep now'],['awake','Awake'],['always','Always on']];
 
@@ -259,6 +265,7 @@ function openMenu(name, x, y) {
   const c = S.containers.find((k) => k.name === name);
   if (!c) return;
   menuFor = name;
+  menuAt = Date.now();
   const menu = $('#menu');
   menu.innerHTML = '';
   for (const it of menuItems(c)) {
@@ -309,16 +316,24 @@ function showDialog(html, onOk) {
 async function enableDialog(name) {
   let p;
   try { p = await api('/api/preview?container=' + encodeURIComponent(name)); } catch (e) { return toast(e.message); }
-  const members = p.candidates.map((c) => {
+  const memberRow = (c) => {
     const mine = c.container === name, off = !mine && (c.locked || c.managedBy);
-    const why = c.locked ? c.locked : c.managedBy ? 'already sleeps with ' + c.managedBy : (c.memory ? 'uses ' + mb(c.memory) : '');
+    const why = mine ? 'this one' : c.locked ? c.locked : c.managedBy ? 'already sleeps with ' + c.managedBy : (c.memory ? 'uses ' + mb(c.memory) : '');
     return '<label class="opt' + (off ? ' off' : '') + '"><input type="checkbox" name="m" value="' + esc(c.container) + '"' + (mine ? ' checked disabled' : '') + (off ? ' disabled' : '') + '><span>' + esc(c.container) + '<small>' + esc(why) + '</small></span></label>';
-  }).join('');
-  const addrs = p.addresses.length ? p.addresses.map((a) => {
+  };
+  const addrRow = (a) => {
     const label = a.kind === 'name' ? a.name + '.' + S.homeDomain : 'aboriis-mini:' + a.port;
-    const help = a.kind === 'name' ? 'its home address' + (a.owner !== name ? ', served by ' + a.owner : '') : 'its old address; the proxy takes this port and ' + a.owner + ' moves to ' + a.backend + ' on this machine only';
+    const help = a.kind === 'name' ? 'home address' + (a.owner !== name ? ', served by ' + a.owner : '') : 'old address; the proxy takes this port and ' + a.owner + ' moves to ' + a.backend + ' on this machine only';
     return '<label class="opt"><input type="checkbox" name="a" value="' + esc(a.key) + '"' + (a.selected ? ' checked' : '') + '><span>' + esc(label) + '<small>' + esc(help) + '</small></span></label>';
-  }).join('') : '<p>No web address reaches it, so only this page\\'s Wake now button wakes it.</p>';
+  };
+  const self = p.candidates.filter((c) => c.container === name);
+  const others = p.candidates.filter((c) => c.container !== name);
+  const ownA = p.addresses.filter((a) => a.owner === name || a.selected);
+  const otherA = p.addresses.filter((a) => !(a.owner === name || a.selected));
+  const more = (title, rows) => rows.length ? '<details><summary>' + title + ' (' + rows.length + ')</summary>' + rows.join('') + '</details>' : '';
+  const members = self.map(memberRow).join('') + more('Other containers in ' + esc(p.project || 'this stack') + ' that should sleep with it', others.map(memberRow));
+  const addrs = (ownA.length ? ownA.map(addrRow).join('') : '<p>No web address of its own: only this page\\'s Wake now button wakes it, unless you tick one below.</p>') +
+    more('Other addresses in this stack', otherA.map(addrRow));
   showDialog(
     '<h3>Let ' + esc(name) + ' sleep when idle</h3>' +
     '<p>After the idle time with no visits and no traffic, it stops and frees its memory. A visit to one of the addresses below starts it again, behind a "Starting…" page.</p>' +
@@ -368,7 +383,9 @@ document.addEventListener('contextmenu', (e) => {
   openMenu(row.dataset.c, e.clientX, e.clientY);
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); });
-addEventListener('scroll', closeMenu, { passive: true });
+// The scroll that brings a row into view as it is clicked must not close
+// the menu it opens.
+addEventListener('scroll', () => { if (Date.now() - menuAt > 300) closeMenu(); }, { passive: true });
 $('#q').addEventListener('input', (e) => { query = e.target.value.trim().toLowerCase(); render(); });
 load();
 setInterval(() => { if (!$('#dlg').open && $('#menu').hidden) load(); }, 4000);
