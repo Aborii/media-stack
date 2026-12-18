@@ -87,7 +87,7 @@ docker compose down
 | | paperless-gpt | 8001 (this host only) | reads each new document with a vision model on the PC's GPU, then names and tags it; runs only while the PC is on and not paused; see `pc/ollama/README.md` |
 | | opencloud | 19200 | files in the browser, with its own sign-in; HTTPS only, at `https://cloud.home.almofleh.dev`; files in `data/opencloud` |
 | | euro-office | 18095 | edits Word, Excel and PowerPoint files inside OpenCloud; opened from there |
-| **Tools** | stirling-pdf | 8090 | PDF tools: merge, split, compress, OCR, sign |
+| **Tools** | stirling-pdf | 8090 | PDF tools: merge, split, compress, OCR, sign; sleeps after an hour idle and wakes on the next visit (up to 2 minutes) |
 | | convertx | 3006 | file format converter; files deleted after a day |
 | | searxng | 8092 | private web search |
 | | changedetection | 5010 | watches pages for changes, with a Chrome for JavaScript sites |

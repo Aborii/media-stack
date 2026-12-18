@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
+{{- $failed := false }}{{ range .InstanceStates }}{{ if .Error }}{{ $failed = true }}{{ end }}{{ end }}
+{{- if not $failed }}
+<meta http-equiv="refresh" content="{{ .RefreshFrequency }}">
+{{- end }}
+<title>{{ if $failed }}{{ .DisplayName }} did not start{{ else }}Starting {{ .DisplayName }}…{{ end }}</title>
+<style>
+ body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1216;
+      font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#e6e8eb}
+ main{box-sizing:border-box;width:min(92vw,380px);background:#181c22;border:1px solid #262c35;border-radius:12px;
+      padding:28px 26px 24px;box-shadow:0 10px 40px rgba(0,0,0,.45)}
+ .top{display:flex;align-items:center;gap:14px}
+ .spin{width:26px;height:26px;flex:none;border-radius:50%;border:3px solid #262c35;
+       border-top-color:#3b82f6;animation:r 0.9s linear infinite}
+ .bad{width:26px;height:26px;flex:none;border-radius:50%;background:#3a1d1d;border:1px solid #7a2e2e;
+      color:#ffb4b4;display:grid;place-items:center;font-weight:700}
+ @keyframes r{to{transform:rotate(360deg)}}
+ h1{margin:0;font-size:19px;font-weight:600}
+ p{margin:14px 0 0;color:#9aa3ad;font-size:13px}
+ ul{list-style:none;margin:16px 0 0;padding:0;border-top:1px solid #262c35}
+ li{display:flex;justify-content:space-between;gap:10px;padding:9px 0 0;font-size:13px}
+ .name{color:#c7ccd2;overflow-wrap:anywhere}
+ .ready{color:#6ee7a8} .waiting{color:#9aa3ad} .error{color:#ffb4b4}
+ .err{margin-top:6px;font-size:12px;color:#ffb4b4;overflow-wrap:anywhere}
+ #elapsed{font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<main>
+{{- if $failed }}
+ <div class="top"><div class="bad">!</div><h1>{{ .DisplayName }} did not start</h1></div>
+ <p>The mini tried to wake it and it failed. Reload to try again; if it keeps failing, check its logs.</p>
+{{- else }}
+ <div class="top"><div class="spin" aria-hidden="true"></div><h1>Starting {{ .DisplayName }}…</h1></div>
+ <p>It was asleep to save memory. This page opens it as soon as it is ready. <span id="elapsed"></span></p>
+{{- end }}
+{{- if .InstanceStates }}
+ <ul>
+ {{- range .InstanceStates }}
+  <li><span class="name">{{ .Name }}</span>
+  {{- if .Error }}<span class="error">failed</span>{{ else if eq .Status "ready" }}<span class="ready">ready</span>{{ else }}<span class="waiting">starting</span>{{ end }}</li>
+  {{- if .Error }}<li class="err">{{ .Error }}</li>{{ end }}
+ {{- end }}
+ </ul>
+{{- end }}
+</main>
+<script>
+ // The page reloads every few seconds, so the start time is kept per tab.
+ (function () {
+   var el = document.getElementById('elapsed');
+   if (!el) return;
+   var key = 'idler-start:' + location.host + location.pathname;
+   var start = Number(sessionStorage.getItem(key)) || 0;
+   // A start older than any wake-up is from an earlier one in this tab.
+   if (Date.now() - start > 10 * 60 * 1000) start = Date.now();
+   sessionStorage.setItem(key, String(start));
+   function tick() {
+     var s = Math.round((Date.now() - start) / 1000);
+     el.textContent = s >= 3 ? '(' + s + ' s so far)' : '';
+   }
+   tick(); setInterval(tick, 1000);
+ })();
+</script>
+</body>
+</html>
