@@ -183,6 +183,26 @@ check "reboot time cannot be saved, over 6 h up: reboots on uptime alone" logged
 teardown
 
 setup
+echo 9 > "$T/run/fails"; echo "30000.00 1.00" > "$T/uptime"; chmod 555 "$T/state"; KNOWN_RC=0 watchdog
+chmod 755 "$T/state"
+check "read-only state, saved network in range, over 6 h up: no reboot (the once-marker cannot stick)" not_logged "systemctl reboot"
+check "... the hotspot instead" logged "hotspot start"
+teardown
+
+setup
+# The lock file already exists, as it does after the first run: no new files
+# can be made in the folder, as when /run is out of inodes.
+: > "$T/hs/lock"; : > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; echo 2 > "$T/hs/ap-drops"; chmod 555 "$T/hs"; AP_ACTIVE_RC=3 watchdog
+chmod 755 "$T/hs"
+check "giving the hotspot up with /run not writable: it is still stopped" logged "hotspot stop"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; AP_ACTIVE_RC=3 DRY_RUN=1 watchdog
+check "dry run: a drop is not counted" test ! -e "$T/hs/ap-drops"
+teardown
+
+setup
 : > "$T/hs/broken"; echo 3 > "$T/run/fails"; KNOWN_RC=0 watchdog
 check "driver reload: the hotspot gets another try" test ! -e "$T/hs/broken"
 teardown
