@@ -1,0 +1,262 @@
+#!/bin/sh
+# The mini's own Wi-Fi, for places with no network it knows: a garden, a new
+# flat before anyone has typed the password in.
+#
+#   wifi-hotspot start          the radio stops being a client and becomes an
+#                               access point at 10.42.0.1, with the setup page
+#   wifi-hotspot stop           back to the saved networks, as after a boot
+#   wifi-hotspot join <file>    try the network a netplan file describes; on
+#                               failure put back what was there before (the
+#                               page's .bak, or nothing) and bring the hotspot back
+#   wifi-hotspot known-visible  exit 0 if a saved network is in range, 1 if not,
+#                               2 if the scan itself failed
+#
+# The wifi-watchdog decides when to start and stop it; the setup page calls
+# join. Everything that marks the hotspot as running lives in /run, so a reboot
+# always comes back as a normal Wi-Fi client.
+#
+# No hostapd or dnsmasq: wpa_supplicant runs the access point (mode=2) and
+# systemd-networkd hands out the addresses. 2.4 GHz only, because the card will
+# not start an access point on 5 GHz under its regulatory rules.
+
+IF=${IF:-wlp132s0f0}
+SSID=${HOTSPOT_SSID:-aboriis-mini}
+ADDR=${HOTSPOT_ADDR:-10.42.0.1}
+FREQ=${HOTSPOT_FREQ:-2437}
+PASS_FILE=${PASS_FILE:-/etc/wifi-hotspot/password}
+RUN_DIR=${RUN_DIR:-/run/wifi-hotspot}
+NET_DIR=${NET_DIR:-/run/systemd/network}
+WPA_CONF=${WPA_CONF:-/run/netplan/wpa-$IF.conf}
+WPA_CTRL=${WPA_CTRL:-/run/wpa_supplicant}
+SCAN_WAIT=${SCAN_WAIT:-8}
+JOIN_WAIT=${JOIN_WAIT:-90}
+JOIN_DELAY=${JOIN_DELAY:-3}
+LOCK_WAIT=${LOCK_WAIT:-240}
+NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
+
+NET_FILE=$NET_DIR/05-wifi-hotspot.network
+
+say() { echo "wifi-hotspot: $*"; }
+
+# A file the firewall needs re-reading for: on the hotspot it lets in
+# 10.42.0.0/24, and once the mini is a client again the watchdog re-runs it
+# against the new home network as soon as the router answers.
+# touch, not `: >`, here and below: a failed redirect on a special builtin
+# ends sh half-way.
+mark_firewall_stale() { touch "$RUN_DIR/firewall-stale"; }
+
+reload_firewall() {
+  systemctl -q is-enabled media-stack-firewall.service 2>/dev/null || return 0
+  systemctl restart media-stack-firewall.service
+}
+
+# The saved networks, one SSID per line, read from the file netplan generated
+# for wpa_supplicant. netplan 1.2 writes ssid=P"..." (escaped, octal for
+# non-ASCII); older ones ssid="...". Both are read, and compared with the scan
+# only after both sides are decoded to bytes (see known_visible).
+saved_ssids() {
+  sed -n 's/^[[:space:]]*ssid=P\{0,1\}"\(.*\)"[[:space:]]*$/\1/p' "$WPA_CONF" 2>/dev/null
+}
+
+# The networks the client radio last saw, one SSID per line.
+visible_ssids() {
+  wpa_cli -p "$WPA_CTRL" -i "$IF" scan >/dev/null 2>&1 || return 1
+  sleep "$SCAN_WAIT"
+  out=$(wpa_cli -p "$WPA_CTRL" -i "$IF" scan_results 2>/dev/null) || return 1
+  # The first line is the header: bssid / frequency / signal level / flags / ssid
+  printf '%s\n' "$out" | tail -n +2 | cut -f5
+}
+
+known_visible() {
+  # Empty lines dropped: as a grep pattern an empty line matches everything.
+  saved_ssids | grep -v '^$' > "$RUN_DIR/saved"
+  if [ ! -s "$RUN_DIR/saved" ]; then
+    # Networks in the file but none read: a format this does not know. Say
+    # "cannot tell" rather than "nothing saved", or the mini would leave a
+    # home network it could have rejoined.
+    grep -q 'network={' "$WPA_CONF" 2>/dev/null && return 2
+    return 1
+  fi
+  visible=$(visible_ssids) || return 2
+  printf '%s\n' "$visible" > "$RUN_DIR/scan"
+  # netplan escapes non-ASCII as octal (caf\303\251), wpa_cli as hex
+  # (caf\xc3\xa9): compared as text, a home network called café would never
+  # be found, and the mini would leave it for the hotspot. Both are C escapes,
+  # so decode both to bytes. A saved name that will not decode, with no other
+  # match, is "cannot tell" (2), never "nothing saved in range" (1).
+  printf '%s\n' "$visible" | python3 -I -c '
+import codecs, sys
+
+def decode(text):
+    try:
+        return codecs.escape_decode(text.encode("utf-8", "surrogateescape"))[0]
+    except Exception:
+        return None
+
+with open(sys.argv[1], encoding="utf-8", errors="surrogateescape") as f:
+    saved = [decode(line.rstrip("\n")) for line in f]
+visible = {decode(line.rstrip("\n")) for line in sys.stdin} - {None, b""}
+if {s for s in saved if s} & visible:
+    sys.exit(0)
+sys.exit(2 if None in saved else 1)
+' "$RUN_DIR/saved"
+}
+
+write_ap_config() {
+  pass=$(cat "$PASS_FILE" 2>/dev/null) || { say "no password in $PASS_FILE"; return 1; }
+  len=${#pass}
+  if [ "$len" -lt 8 ] || [ "$len" -gt 63 ]; then
+    say "the password in $PASS_FILE must be 8 to 63 characters"
+    return 1
+  fi
+  # The passphrase turned into its 64-hex key (WPA's PBKDF2), so no quote or
+  # backslash in it can break the config file. Passed on stdin, never as an
+  # argument any user could read from the process list; wpa_passphrase cannot
+  # read a pipe, hence Python.
+  psk=$(printf '%s' "$pass" | python3 -I -c '
+import hashlib, sys
+print(hashlib.pbkdf2_hmac("sha1", sys.stdin.buffer.read(), sys.argv[1].encode(), 4096, 32).hex())
+' "$SSID")
+  case $psk in
+    *[!0-9a-f]*|'') say "could not derive the key"; return 1 ;;
+  esac
+  [ "${#psk}" -eq 64 ] || { say "could not derive the key"; return 1; }
+  (
+    umask 077
+    cat > "$RUN_DIR/ap.conf" <<EOF
+ctrl_interface=$RUN_DIR/wpa
+network={
+	ssid="$SSID"
+	mode=2
+	frequency=$FREQ
+	key_mgmt=WPA-PSK
+	proto=RSN
+	pairwise=CCMP
+	group=CCMP
+	psk=$psk
+}
+EOF
+  )
+  # Wins over netplan's 10-netplan-$IF.network while it exists: networkd uses
+  # the first file, by name, that matches.
+  cat > "$NET_FILE" <<EOF
+[Match]
+Name=$IF
+
+[Network]
+Address=$ADDR/24
+DHCPServer=yes
+ConfigureWithoutCarrier=yes
+
+[DHCPServer]
+PoolOffset=10
+PoolSize=200
+EmitDNS=yes
+DNS=$ADDR
+EOF
+}
+
+start() {
+  [ -e "$RUN_DIR/active" ] && { say "already running"; return 0; }
+  write_ap_config || return 1
+  # The last scan, for the setup page's list of networks: the radio cannot
+  # scan once it is an access point. Only when the watchdog has not just
+  # written it.
+  [ -s "$RUN_DIR/scan" ] || visible_ssids > "$RUN_DIR/scan" 2>/dev/null || true
+  # Marked before the radio changes, so a crash half-way still leaves a mark
+  # that stop (and the watchdog) will act on.
+  touch "$RUN_DIR/active" || { say "cannot write $RUN_DIR"; return 1; }
+  mark_firewall_stale
+  systemctl stop "netplan-wpa-$IF.service"
+  networkctl reload
+  networkctl reconfigure "$IF"
+  if ! systemctl start wifi-hotspot-ap.service; then
+    say "the access point did not start; going back to the saved networks"
+    stop
+    return 1
+  fi
+  reload_firewall
+  # The watchdog's 5-minute recheck counts from here, so a fresh hotspot stays
+  # up long enough for a phone to find it.
+  date +%s > "$RUN_DIR/last-recheck"
+  systemctl start wifi-hotspot-page.service || say "the setup page did not start"
+  say "running as $SSID at $ADDR"
+}
+
+stop() {
+  systemctl stop wifi-hotspot-page.service wifi-hotspot-ap.service
+  rm -f "$NET_FILE" "$RUN_DIR/ap.conf"
+  networkctl reload
+  ip -4 addr del "$ADDR/24" dev "$IF" 2>/dev/null
+  systemctl start "netplan-wpa-$IF.service"
+  networkctl reconfigure "$IF"
+  rm -f "$RUN_DIR/active"
+  # The page's list of networks and its last error belong to this hotspot; a
+  # later one scans afresh. join writes its own error after this.
+  rm -f "$RUN_DIR/scan" "$RUN_DIR/join-error"
+  say "stopped; back to the saved networks"
+}
+
+# The default route through the radio, and the router on it answering, or the
+# internet through it for a router that ignores ping.
+online() {
+  gw=$(ip -4 route show default dev "$IF" 2>/dev/null | awk '{print $3; exit}')
+  [ -n "$gw" ] || return 1
+  ping -c 1 -W 2 -I "$IF" "$gw" >/dev/null 2>&1 ||
+    ping -c 1 -W 2 -I "$IF" 1.1.1.1 >/dev/null 2>&1
+}
+
+# What the page set aside comes back (a network joined earlier), or the new
+# file goes.
+restore_previous() {
+  if [ -f "$1.bak" ]; then mv -f "$1.bak" "$1"; else rm -f "$1"; fi
+}
+
+join() {
+  file=$1
+  case $file in
+    */../*) say "not a joined-network file: $file"; return 1 ;;
+    "$NETPLAN_DIR"/70-joined-*.yaml) ;;
+    *) say "not a joined-network file: $file"; return 1 ;;
+  esac
+  [ -f "$file" ] || { say "no such file: $file"; return 1; }
+  # The watchdog takes this lock too, so it never restarts the radio while a
+  # join is waiting for the new network.
+  exec 9>"$RUN_DIR/lock"
+  if ! flock -w "$LOCK_WAIT" 9; then
+    # Nothing was tried, so nothing of this try may go live at the next
+    # netplan apply or boot.
+    restore_previous "$file"
+    printf 'The mini was busy and did not try the network. Nothing changed; try again.\n' > "$RUN_DIR/join-error"
+    say "the watchdog held the lock too long"
+    return 1
+  fi
+  rm -f "$RUN_DIR/join-error"
+  # Time for the page to send its answer before stop takes it down.
+  sleep "$JOIN_DELAY"
+  stop
+  if netplan generate && netplan apply; then
+    waited=0
+    while [ "$waited" -lt "$JOIN_WAIT" ]; do
+      if online; then rm -f "$file.bak"; say "joined"; return 0; fi
+      sleep 5
+      waited=$((waited + 5))
+    done
+  fi
+  ssid=$(sed -n 's/^ *"\(.*\)":\( {}\)\{0,1\}$/\1/p' "$file" | head -n 1)
+  restore_previous "$file"
+  netplan generate && netplan apply
+  rm -f "$RUN_DIR/scan"
+  printf 'Could not join %s. Nothing changed; check the password and try again.\n' "$ssid" > "$RUN_DIR/join-error"
+  if start; then say "could not join; hotspot back"; else say "could not join, and the hotspot did not come back"; fi
+  return 1
+}
+
+mkdir -p "$RUN_DIR"
+case ${1:-} in
+  start) start ;;
+  stop) stop ;;
+  join) join "${2:-}" ;;
+  known-visible) known_visible ;;
+  *) echo "usage: wifi-hotspot start|stop|join <file>|known-visible" >&2; exit 2 ;;
+esac

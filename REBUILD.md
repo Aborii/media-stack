@@ -211,6 +211,96 @@ Two findings worth keeping if an AP is ever needed anyway:
   a bad password.** `AP-STA-CONNECTED` followed by `EAPOL-4WAY-HS-COMPLETED`
   means the PSK was accepted. Look at dnsmasq and the firewall instead.
 
+### Wi-Fi — the mini's fallback hotspot
+
+The section above is about the Pi running an access point *beside* its uplink.
+The mini does something else: with one radio, it becomes an access point only
+**instead of** a client, when no saved network is in range at all — carried to
+a garden, or to a new flat before the password is known. Nothing shares the air
+with an uplink, so the Pi's finding does not apply.
+
+- **How it starts.** `wifi-watchdog` (every minute) counts failed checks: a
+  check passes when the router answers, or the internet (1.1.1.1) does through
+  the radio, so a router that ignores ping is left alone. From the third
+  failure, it asks `wifi-hotspot known-visible`: if no saved network is in the
+  scan, it runs `wifi-hotspot start` instead of the usual restart, driver
+  reload and reboot. A saved network that is in range but failing gets the
+  usual healing first, and the hotspot from the 10th failed check anyway (a
+  home network still visible from the garden but too weak to use), except that
+  a reboot the reboot rule allows (30 minutes up, 6 hours since the last
+  watchdog reboot) comes before it, once until a network works again, so a
+  radio only a reboot fixes is not left bouncing between hotspot and client
+  (a scan that fails by then gets that reboot too: a wedged radio cannot
+  scan). Before the 10th check, a scan that fails, or a hotspot that will not
+  start, falls back to the usual healing. netplan 1.2
+  writes saved names as `ssid=P"..."` with octal escapes, `wpa_cli` with hex
+  ones; both are decoded to bytes before comparing, so a name like `café`
+  still matches.
+- **What runs.** wpa_supplicant in access-point mode (`aboriis-mini`, WPA2,
+  2.4 GHz channel 6; the card will not start an AP on 5 GHz under its
+  regulatory rules) and a systemd-networkd file in `/run` that gives the radio
+  `10.42.0.1/24` and a DHCP server. No hostapd or dnsmasq.
+- **What phones get.** `http://10.42.0.1:8099` lists every service by address
+  and by name, and has a form to join a Wi-Fi. The names work too once the
+  AdGuard rule below is in: Caddy's wildcard certificate is real, so browsers
+  trust it with no internet. Android sends traffic over mobile data when a
+  Wi-Fi has no internet: tap "stay connected" or turn mobile data off.
+- **Joining.** The form writes `/etc/netplan/70-joined-<id>.yaml` and runs
+  `wifi-hotspot join`, which stops the hotspot and tries the network for 90
+  seconds. If it cannot get online, the settings from before come back (a
+  network joined earlier is kept as `.bak` meanwhile; the watchdog drops any
+  `.bak` once a network answers, so an old copy never comes back over working
+  settings), and the hotspot comes back with the reason on the page. Only a phone with a hotspot address may
+  post the form: containers, LXD guests and the cable to the PC can route to
+  10.42.0.1 too.
+- **Getting back.** Every 5 minutes with nobody on the hotspot, the watchdog
+  stops it for about a minute and looks for a saved network. If none is in
+  range, or one is but nothing answers on it once the radio has had a minute
+  to join, the hotspot is back at the next check. A phone on it is not cut off
+  for 3 hours (a film); after that the check runs anyway, so a phone left
+  connected cannot keep the mini off its home network. If the access point
+  goes down on its own (a networkd restart stops it), the next check looks for
+  a saved network at once and starts it again if there is none. Three drops in
+  a row give the hotspot up for a while, so the usual healing gets its turn.
+  A driver reload gives the hotspot another try. The watchdog reboots once it
+  has saved the reboot time; on a full or read-only disk, where it cannot, it
+  reboots only when the uptime itself is past 6 hours, so it neither loops
+  nor stops healing. The one reboot before the hotspot needs its marker saved
+  too; without it (read-only disk) it waits for 24 hours of uptime. A reboot always comes back as a normal client: everything that marks
+  the hotspot lives in `/run`, and the page's network list and last error go
+  with each stop.
+- **Firewall.** `host-firewall.sh` takes the home network from the radio's own
+  route, which on the hotspot is `10.42.0.0/24`. The hotspot re-runs it when it
+  starts, and the watchdog re-runs it once a router answers again. It also lets
+  in DHCP requests (UDP 68 → 67) at all times: they come from `0.0.0.0`, before
+  a phone has a hotspot address, and nothing listens on 67 while the mini is a
+  client.
+
+Install, or reinstall after a change:
+
+```bash
+sudo /home/aborii/media-stack/scripts/install-wifi-hotspot.sh
+```
+
+It asks for the hotspot's password the first time. Then once, by hand, in
+AdGuard (Filters → Custom filtering rules), so the home names lead to the mini
+for phones on the hotspot and for nobody else:
+
+```text
+||home.almofleh.dev^$dnsrewrite=NOERROR;A;10.42.0.1,client=10.42.0.0/24
+```
+
+Tests, with every system command stubbed (safe anywhere):
+
+```bash
+scripts/test-wifi-hotspot.sh
+python3 -I scripts/test_wifi_hotspot_page.py
+```
+
+To try it without leaving: `sudo wifi-hotspot start`, then `sudo wifi-hotspot
+stop` from the hotspot or a screen (the mini has no other way in while it
+runs, unless the cable to the PC is plugged in).
+
 ## Phase 2 — the stack
 
 ```bash

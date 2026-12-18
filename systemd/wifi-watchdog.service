@@ -1,0 +1,8 @@
+[Unit]
+Description=Wi-Fi watchdog: heal the Wi-Fi if the mini loses the router
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wifi-watchdog
+TimeoutStartSec=3min
