@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { Manager } from '../src/manager.ts';
 import { caddyFiles, OVERRIDE_MARK } from '../src/plan.ts';
 import { fakeDocker, json, tempStack, type FakeContainer } from './helpers.ts';
+import type { Run } from '../src/run.ts';
 
 function setup(extra: FakeContainer[] = [], fetcher?: typeof fetch) {
   const t = tempStack();
@@ -497,4 +498,104 @@ test('review 10: a proxy that refuses the files is asked again after a few minut
   assert.equal(syncs().length, 2);
   assert.equal(syncs()[0].status, 'done');
   assert.equal(readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8'), caddyFiles([]).sites);
+});
+
+// Like setup(), with convertx able to sleep on its own port too, and a
+// compose call that can be held half way, to look at the page mid-change.
+function held() {
+  const { t, docker } = setup();
+  let hold: (() => Promise<void>) | null = null;
+  const run: Run = async (args, opts) => {
+    if (args[0] === 'compose' && hold) {
+      const h = hold;
+      hold = null;
+      await h();
+    }
+    return docker.run(args, opts);
+  };
+  const m = new Manager({ run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', fetcher: async () => json({}), settleMs: 0, sleep: async () => {} });
+  return { t, docker, m, holdNextCompose: (h: () => Promise<void>) => (hold = h) };
+}
+
+const CONVERTX = { container: 'convertx', members: [], addresses: ['name:convertx', 'port:3006'], idle: '1h' };
+
+test('review 13: while one app in a stack changes, the others show no problem and no Repair', async () => {
+  const { m, holdNextCompose } = held();
+  await m.refresh();
+  m.enable(CONVERTX);
+  await m.idle();
+  let release!: () => void;
+  let entered!: () => void;
+  const inCompose = new Promise<void>((r) => (entered = r));
+  holdNextCompose(() => {
+    entered();
+    return new Promise<void>((r) => (release = r));
+  });
+  const r = m.enable(ENABLE);
+  await inCompose;
+  assert.deepEqual(m.problemsOf(m.state.apps.convertx), [], 'the new override is not a fault of convertx');
+  release();
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  assert.deepEqual(m.problemsOf(m.state.apps.convertx), []);
+  assert.deepEqual(m.problemsOf(m.state.apps['stirling-pdf']), []);
+});
+
+test('review 14: Repair also brings back the owner of a port the app wakes on', async () => {
+  const { t, docker, m } = held();
+  await m.refresh();
+  const e = m.enable({ container: 'convertx', members: [], addresses: ['name:convertx', 'port:8090'], idle: '1h' });
+  assert.ok('job' in e);
+  await m.idle();
+  assert.equal(e.job.status, 'done', e.job.log.join('\n'));
+  const wt = path.join(t.root, 'worktree', 'stacks', 'tools');
+  for (const n of ['convertx', 'stirling-pdf']) Object.assign(docker.containers.get(n)!, { workingDir: wt, configFiles: [path.join(wt, 'compose.yaml')], labels: {} });
+  docker.containers.get('stirling-pdf')!.ports = [{ hostIp: '', hostPort: 8090, target: 8080 }];
+  await m.refresh();
+  await m.idle();
+  const r = m.repair('convertx');
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  await m.refresh();
+  await m.idle();
+  assert.equal(docker.containers.get('stirling-pdf')!.workingDir, t.workingDir);
+  assert.deepEqual(m.problemsOf(m.state.apps.convertx), []);
+});
+
+test('review 15: a change to another app leaves a container under test in a worktree alone', async () => {
+  const { t, docker, m } = held();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  const wt = path.join(t.root, 'worktree', 'stacks', 'tools');
+  Object.assign(docker.containers.get('stirling-pdf')!, { workingDir: wt, configFiles: [path.join(wt, 'compose.yaml')], labels: {}, ports: [{ hostIp: '', hostPort: 8090, target: 8080 }] });
+  await m.refresh();
+  await m.idle();
+  docker.calls.length = 0;
+  const r = m.enable(CONVERTX);
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  assert.deepEqual(docker.calls.filter((c) => c.startsWith('compose')).map((c) => c.split(' --no-build ')[1]), ['convertx']);
+  assert.equal(docker.containers.get('stirling-pdf')!.workingDir, wt);
+});
+
+test('review 16: an app whose folder was deleted gets no Repair that cannot work', async () => {
+  const t = tempStack();
+  const wt = path.join(t.root, 'worktree', 'tools');
+  mkdirSync(wt, { recursive: true });
+  writeFileSync(path.join(wt, 'compose.yaml'), 'services: {}\n');
+  const docker = fakeDocker([
+    { name: 'scratch', project: 'tools', service: 'scratch', workingDir: wt, configFiles: [path.join(wt, 'compose.yaml')] },
+    { name: 'home-proxy', networkMode: 'host' },
+  ]);
+  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', fetcher: async () => json({}), settleMs: 0, sleep: async () => {} });
+  await m.refresh();
+  m.enable({ container: 'scratch', members: [], addresses: [], idle: '1h' });
+  await m.idle();
+  rmSync(path.join(t.root, 'worktree'), { recursive: true });
+  await m.refresh();
+  assert.deepEqual(m.problemsOf(m.state.apps.scratch), []);
 });

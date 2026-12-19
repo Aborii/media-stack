@@ -226,8 +226,12 @@ export class Manager {
   }
 
   // What is wrong with an app as it runs now; the page offers Repair for it.
+  // The override is only compared with no job queued or running, since a
+  // change writes it before it saves the apps; and not when the stack's folder
+  // is gone, where a Repair cannot write it.
   problemsOf(app: App): string[] {
     const problems = driftOf(app, this.byName()).problems;
+    if (this.pending || !existsSync(app.configFiles[0])) return problems;
     const file = this.overridePathFor(app.configFiles);
     const inStack = this.apps().filter((a) => a.workingDir === app.workingDir && a.project === app.project);
     const want = overrideYaml(inStack, this.state.originalPorts[app.workingDir] ?? {});
@@ -517,13 +521,18 @@ export class Manager {
       for (const x of a.addresses) if (x.kind === 'port') wanted.add(x.ownerService);
     }
     if (force === undefined && oldOverride === newOverride) wanted.clear();
-    // Only containers that exist: a stack taken down stays down. A member
-    // last created from another folder (a worktree, with no override there)
-    // counts too: compose finds a service's container by project and service,
-    // so running it from this folder brings it back here.
-    const members = new Set([...stackBefore, ...stackAfter].flatMap((a) => a.members.map((m) => m.container)));
+    // Only containers that exist: a stack taken down stays down. On a Repair,
+    // a member or port owner last created from another folder (a worktree,
+    // with no override there) counts too: compose finds a service's container
+    // by project and service, so running it from this folder brings it back
+    // here. Any other change leaves a container under test in a worktree alone.
+    const ours = new Set(
+      force === undefined
+        ? []
+        : [...stackBefore, ...stackAfter].flatMap((a) => [...a.members.map((m) => m.container), ...a.addresses.flatMap((x) => (x.kind === 'port' ? [x.owner] : []))]),
+    );
     const present = new Set(
-      this.containers.filter((c) => c.project === stack.project && (c.workingDir === stack.workingDir || members.has(c.name))).map((c) => c.service),
+      this.containers.filter((c) => c.project === stack.project && (c.workingDir === stack.workingDir || ours.has(c.name))).map((c) => c.service),
     );
     const services = [...wanted].filter((s) => present.has(s));
 
