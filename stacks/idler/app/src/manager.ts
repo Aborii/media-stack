@@ -425,7 +425,7 @@ export class Manager {
     const busy = this.busyApp(id);
     if (busy) return busy;
     const app = this.state.apps[id];
-    return { job: this.guarded(app.members.map((m) => m.container), `Repair ${id}`, (log) => this.change(app, { ...this.state.apps }, log, [])) };
+    return { job: this.guarded(app.members.map((m) => m.container), `Repair ${id}`, (log) => this.change(app, { ...this.state.apps }, log, [], reclaimOf(app))) };
   }
 
   // Containers with Sablier's labels from this page's override that no saved
@@ -493,7 +493,8 @@ export class Manager {
   // project name, and must never share an override or a recreate.
   // `force` lists services to recreate even when the override text is
   // unchanged (a repair); an empty list means every service of the stack's apps.
-  private async change(stack: Stack, after: Record<string, App>, log: (l: string) => void, force?: string[]): Promise<void> {
+  // `reclaim` names the containers a Repair may bring back from another folder.
+  private async change(stack: Stack, after: Record<string, App>, log: (l: string) => void, force?: string[], reclaim: string[] = []): Promise<void> {
     const beforeApps = this.apps();
     const afterApps = Object.values(after);
     const inStack = (apps: App[]) => apps.filter((a) => a.workingDir === stack.workingDir && a.project === stack.project);
@@ -521,20 +522,17 @@ export class Manager {
       for (const x of a.addresses) if (x.kind === 'port') wanted.add(x.ownerService);
     }
     if (force === undefined && oldOverride === newOverride) wanted.clear();
-    // Only containers that exist: a stack taken down stays down. On a Repair,
-    // a member or port owner last created from another folder (a worktree,
-    // with no override there) counts too: compose finds a service's container
-    // by project and service, so running it from this folder brings it back
-    // here. Any other change leaves a container under test in a worktree alone.
-    const ours = new Set(
-      force === undefined
-        ? []
-        : [...stackBefore, ...stackAfter].flatMap((a) => [...a.members.map((m) => m.container), ...a.addresses.flatMap((x) => (x.kind === 'port' ? [x.owner] : []))]),
-    );
+    // Only containers that exist: a stack taken down stays down. The ones a
+    // Repair reclaims (its app's members and port owners) count from another
+    // folder too: compose finds a service's container by project and service,
+    // so running it from this folder brings it back here. Any other container
+    // in another folder, such as one under test in a worktree, is left alone.
+    const ours = new Set(reclaim);
     const present = new Set(
       this.containers.filter((c) => c.project === stack.project && (c.workingDir === stack.workingDir || ours.has(c.name))).map((c) => c.service),
     );
     const services = [...wanted].filter((s) => present.has(s));
+    const elsewhere = this.containers.filter((c) => c.project === stack.project && c.service && wanted.has(c.service) && !present.has(c.service));
 
     const oldNames = readOr(path.join(this.deps.dataDir, 'caddy', 'names.caddy'));
     const oldSites = readOr(path.join(this.deps.dataDir, 'caddy', 'sites.caddy'));
@@ -547,8 +545,9 @@ export class Manager {
         if (newOverride) writeAtomic(overridePath, newOverride);
         else if (existsSync(overridePath)) rmSync(overridePath);
         log(newOverride ? `Wrote ${overridePath}.` : `Removed ${overridePath}.`);
+        for (const c of elsewhere) log(`Left ${c.name} alone: it was last started from ${c.workingDir}. Repair brings it back here.`);
         if (services.length) await this.recreate(stack, services, newOverride ? overridePath : null, log);
-        else log('None of its containers exist, so none were started.');
+        else if (!elsewhere.length) log('None of its containers exist, so none were started.');
       }
     } catch (err) {
       log('Putting the stack back as it was.');
@@ -660,3 +659,8 @@ export function writeAtomic(file: string, text: string): void {
   renameSync(tmp, file);
 }
 
+
+// A Repair's own containers: its members, and the owners of the ports it wakes on.
+function reclaimOf(app: App): string[] {
+  return [...app.members.map((m) => m.container), ...app.addresses.flatMap((a) => (a.kind === 'port' ? [a.owner] : []))];
+}

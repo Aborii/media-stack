@@ -599,3 +599,58 @@ test('review 16: an app whose folder was deleted gets no Repair that cannot work
   await m.refresh();
   assert.deepEqual(m.problemsOf(m.state.apps.scratch), []);
 });
+
+// Stirling-PDF and ConvertX both sleep in tools; Stirling-PDF was then
+// recreated from a worktree to try a branch.
+async function oneInAWorktree() {
+  const s = held();
+  await s.m.refresh();
+  s.m.enable(ENABLE);
+  await s.m.idle();
+  s.m.enable(CONVERTX);
+  await s.m.idle();
+  const wt = path.join(s.t.root, 'worktree', 'stacks', 'tools');
+  Object.assign(s.docker.containers.get('stirling-pdf')!, { workingDir: wt, configFiles: [path.join(wt, 'compose.yaml')], labels: {}, ports: [{ hostIp: '', hostPort: 8090, target: 8080 }] });
+  return { ...s, wt };
+}
+
+test('review 17: Repair of one app leaves another app\'s container in its worktree', async () => {
+  const { docker, m, wt } = await oneInAWorktree();
+  docker.containers.get('convertx')!.labels = {};
+  await m.refresh();
+  await m.idle();
+  docker.calls.length = 0;
+  const r = m.repair('convertx');
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  assert.deepEqual(docker.calls.filter((c) => c.startsWith('compose')).map((c) => c.split(' --no-build ')[1]), ['convertx']);
+  assert.equal(docker.containers.get('stirling-pdf')!.workingDir, wt);
+  assert.match(r.job.log.join('\n'), /Left stirling-pdf alone: it was last started from .*worktree/);
+});
+
+test('review 17: an orphan\'s Repair leaves an app\'s container in its worktree', async () => {
+  const { docker, m, wt } = await oneInAWorktree();
+  delete m.state.apps.convertx;
+  await m.refresh();
+  await m.idle();
+  assert.deepEqual(m.orphans().map((o) => o.container), ['convertx']);
+  docker.calls.length = 0;
+  const r = m.repairStack('convertx');
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  assert.equal(docker.containers.get('stirling-pdf')!.workingDir, wt);
+});
+
+test('review 18: a change that skips a container in a worktree says so, not "none exist"', async () => {
+  const { m } = await oneInAWorktree();
+  await m.refresh();
+  await m.idle();
+  const r = m.setIdle('stirling-pdf', '4h');
+  await m.idle();
+  assert.ok('job' in r);
+  const log = r.job.log.join('\n');
+  assert.match(log, /Left stirling-pdf alone: it was last started from .*worktree/);
+  assert.doesNotMatch(log, /None of its containers exist/);
+});
