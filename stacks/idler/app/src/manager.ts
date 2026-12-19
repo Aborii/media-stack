@@ -545,7 +545,8 @@ export class Manager {
         if (newOverride) writeAtomic(overridePath, newOverride);
         else if (existsSync(overridePath)) rmSync(overridePath);
         log(newOverride ? `Wrote ${overridePath}.` : `Removed ${overridePath}.`);
-        for (const c of elsewhere) log(`Left ${c.name} alone: it was last started from ${c.workingDir}. Repair brings it back here.`);
+        const repairable = new Set(stackAfter.flatMap(reclaimOf));
+        for (const c of elsewhere) log(`Left ${c.name} alone: it was last started from ${c.workingDir}.${repairable.has(c.name) ? ' Repair brings it back here.' : ''}`);
         if (services.length) await this.recreate(stack, services, newOverride ? overridePath : null, log);
         else if (!elsewhere.length) log('None of its containers exist, so none were started.');
       }

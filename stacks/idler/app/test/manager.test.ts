@@ -654,3 +654,15 @@ test('review 18: a change that skips a container in a worktree says so, not "non
   assert.match(log, /Left stirling-pdf alone: it was last started from .*worktree/);
   assert.doesNotMatch(log, /None of its containers exist/);
 });
+
+test('review 19: "Keep always on" for an app in a worktree promises no Repair it no longer has', async () => {
+  const { m } = await oneInAWorktree();
+  await m.refresh();
+  await m.idle();
+  const r = m.disable('stirling-pdf');
+  await m.idle();
+  assert.ok('job' in r);
+  const log = r.job.log.join('\n');
+  assert.match(log, /Left stirling-pdf alone/);
+  assert.doesNotMatch(log, /Repair brings it back here/);
+});
