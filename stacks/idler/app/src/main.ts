@@ -1,7 +1,6 @@
 // idler: the page that picks which containers sleep, and the status answers
 // for the dashboard. Sablier does the sleeping and waking; this sets it up.
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { Manager } from './manager.ts';
 import { runDocker } from './run.ts';
 import { listen, makePageHandler, makeStatusHandler } from './web.ts';
@@ -15,11 +14,6 @@ const manager = new Manager({
   proxyContainer: env('PROXY_CONTAINER', 'home-proxy'),
   sablierUrl: env('SABLIER_URL', 'http://sablier:10000').replace(/\/+$/, ''),
 });
-
-// home-proxy imports these; missing files only cost a warning there, but a
-// restart of the proxy should find the apps that already sleep.
-const caddyDir = path.join(env('DATA_DIR', '/data'), 'caddy');
-if (!existsSync(path.join(caddyDir, 'names.caddy')) || !existsSync(path.join(caddyDir, 'sites.caddy'))) manager.ensureCaddyFiles();
 
 function meminfo(): { total: number; available: number } | null {
   try {

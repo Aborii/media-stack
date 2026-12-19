@@ -29,7 +29,9 @@
 #   1. writes compose.override.yaml beside the app's compose file, with
 #      Sablier's labels and, for an old port that should wake it, that port
 #      moved to 127.0.0.1 (compose loads the file by itself, so a later
-#      `docker compose up` keeps both);
+#      `docker compose up` in that folder keeps both; one run from another
+#      checkout, such as a worktree, has no override, and the page then
+#      shows a Repair that brings the container back here);
 #   2. recreates the containers that change;
 #   3. writes /srv/appdata/idler/caddy/{names,sites}.caddy, which home-proxy
 #      imports, and reloads home-proxy through its admin socket (nothing drops).

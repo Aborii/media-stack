@@ -130,10 +130,16 @@ export function fakeDocker(list: FakeContainer[]): FakeDocker {
         const missing = files.find((f) => !existsSync(f));
         if (missing) return { code: 1, stdout: '', stderr: `open ${missing}: no such file or directory` };
         const dir = args[args.indexOf('--project-directory') + 1];
+        const project = args[args.indexOf('-p') + 1];
         const override = files.find((f) => /override/.test(f));
         const services = args.slice(args.indexOf('--no-build') + 1);
+        // Like the real one: a service's container is found by its project and
+        // service labels, whichever folder it was last created from, and the
+        // recreate records this folder and these files on it.
         for (const c of containers.values()) {
-          if (!services.includes(c.service ?? '') || c.workingDir !== dir) continue;
+          if (!services.includes(c.service ?? '') || c.project !== project) continue;
+          c.workingDir = dir;
+          c.configFiles = files;
           const base = originals.get(c.name)!;
           if (override) applyOverride(readFileSync(override, 'utf8'), c, base);
           else {

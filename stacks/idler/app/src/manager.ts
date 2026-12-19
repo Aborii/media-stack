@@ -63,6 +63,8 @@ type Stack = { project: string; workingDir: string; configFiles: string[] };
 
 export type EnableRequest = { container: string; members: string[]; addresses: string[]; idle: string };
 
+const RETRY_REFUSED_MS = 5 * 60_000;
+
 export class Manager {
   state: State = { apps: {}, originalPorts: {}, lastMemory: {} };
   containers: Container[] = [];
@@ -78,6 +80,13 @@ export class Manager {
   // only changes when a job runs, so without this two quick clicks would
   // both pass the checks and queue the same change twice.
   private busy = new Set<string>();
+  // Jobs queued or running. The proxy files are checked against the saved
+  // apps only when there are none, since a change writes them on purpose
+  // half way through.
+  private pending = 0;
+  // Proxy files a check last failed to load, and when, so a config the proxy
+  // refuses is tried again every few minutes rather than on every refresh.
+  private refusedCaddy: { files: string; at: number } | null = null;
   private queue: Promise<void> = Promise.resolve();
   private nextJob = 1;
   private readonly deps: Deps;
@@ -90,8 +99,12 @@ export class Manager {
     this.now = deps.now ?? Date.now;
     this.fetcher = deps.fetcher ?? fetch;
     this.sleepFor = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
-    mkdirSync(path.join(deps.dataDir, 'caddy'), { recursive: true });
+    const caddyDir = path.join(deps.dataDir, 'caddy');
+    mkdirSync(caddyDir, { recursive: true });
     this.state = this.load();
+    // home-proxy imports these; missing files only cost a warning there, but a
+    // restart of the proxy should find the apps that already sleep.
+    if (!existsSync(path.join(caddyDir, 'names.caddy')) || !existsSync(path.join(caddyDir, 'sites.caddy'))) this.ensureCaddyFiles();
   }
 
   private get statePath(): string {
@@ -172,7 +185,7 @@ export class Manager {
     const byName = this.byName();
     const conflicts = new Set<number>();
     for (const app of Object.values(this.state.apps)) for (const p of driftOf(app, byName).portConflicts) conflicts.add(p);
-    if (sameSet(conflicts, this.skipPorts)) return;
+    if (sameSet(conflicts, this.skipPorts)) return this.syncCaddy();
     const before = this.skipPorts;
     this.skipPorts = conflicts;
     const title = conflicts.size ? `Proxy: left out port ${[...conflicts].join(', ')}, held by a container again` : 'Proxy: took its ports back';
@@ -186,8 +199,41 @@ export class Manager {
     });
   }
 
+  // The proxy files on disk must match the saved apps. They do not after a
+  // change whose last reload failed, or one cut short by a restart of this
+  // page; left alone, the app's name and old port point nowhere.
+  private syncCaddy(): void {
+    if (this.pending) return;
+    const files = caddyFiles(this.apps(), this.skipPorts);
+    const want = `${files.names}\0${files.sites}`;
+    const dir = path.join(this.deps.dataDir, 'caddy');
+    const have = `${readOr(path.join(dir, 'names.caddy'))}\0${readOr(path.join(dir, 'sites.caddy'))}`;
+    if (have === want) return;
+    if (this.refusedCaddy && this.refusedCaddy.files === want && this.now() - this.refusedCaddy.at < RETRY_REFUSED_MS) return;
+    this.enqueue('Proxy: brought back in line with the saved apps', async (log) => {
+      try {
+        await this.writeCaddy(this.apps(), this.skipPorts, log);
+        this.refusedCaddy = null;
+      } catch (err) {
+        this.refusedCaddy = { files: want, at: this.now() };
+        throw err;
+      }
+    });
+  }
+
   apps(): App[] {
     return Object.values(this.state.apps);
+  }
+
+  // What is wrong with an app as it runs now; the page offers Repair for it.
+  problemsOf(app: App): string[] {
+    const problems = driftOf(app, this.byName()).problems;
+    const file = this.overridePathFor(app.configFiles);
+    const inStack = this.apps().filter((a) => a.workingDir === app.workingDir && a.project === app.project);
+    const want = overrideYaml(inStack, this.state.originalPorts[app.workingDir] ?? {});
+    const have = existsSync(file) ? readFileSync(file, 'utf8') : null;
+    if (have !== want) problems.push(`${file} is not what this page last wrote (a change cut short?).`);
+    return problems;
   }
 
   overridePathFor(configFiles: string[]): string {
@@ -255,6 +301,7 @@ export class Manager {
     const job: Job = { id: this.nextJob++, title, status: 'running', log: [], started: this.now(), finished: null };
     this.jobs = [job, ...this.jobs].slice(0, 20);
     const log = (line: string) => job.log.push(line);
+    this.pending++;
     this.queue = this.queue.then(async () => {
       try {
         await work(log);
@@ -264,6 +311,7 @@ export class Manager {
         log((err as Error).message);
       } finally {
         job.finished = this.now();
+        this.pending--;
       }
     });
     return job;
@@ -404,12 +452,16 @@ export class Manager {
     return { job: this.guarded([container], `Repair ${container}`, (log) => this.change(stack, { ...this.state.apps }, log, services)) };
   }
 
+  // Wake and sleep wait for a queued change to the app, and check it still
+  // sleeps when their turn comes: a stop after "Keep always on" would leave
+  // it stopped with nothing to wake it.
   wake(id: string, duration?: string): { problem: string } | { job: Job } {
-    const app = this.state.apps[id];
-    if (!app) return { problem: `${id} does not sleep.` };
-    const span = duration ?? app.idle;
+    const busy = this.busyApp(id);
+    if (busy) return busy;
+    const span = duration ?? this.state.apps[id].idle;
     return {
       job: this.enqueue(duration ? `Keep ${id} awake for ${duration}` : `Wake ${id}`, async (log) => {
+        if (!this.state.apps[id]) throw new Error(`${id} no longer sleeps, so it was left as it is.`);
         const url = `${this.deps.sablierUrl}/api/strategies/poke?group=${encodeURIComponent(id)}&session_duration=${encodeURIComponent(span)}`;
         const r = await this.fetcher(url, { signal: AbortSignal.timeout(15_000) });
         if (!r.ok) throw new Error(`Sablier answered ${r.status}: ${(await r.text()).slice(0, 300)}`);
@@ -419,10 +471,12 @@ export class Manager {
   }
 
   sleepNow(id: string): { problem: string } | { job: Job } {
-    const app = this.state.apps[id];
-    if (!app) return { problem: `${id} does not sleep.` };
+    const busy = this.busyApp(id);
+    if (busy) return busy;
     return {
       job: this.enqueue(`Put ${id} to sleep`, async (log) => {
+        const app = this.state.apps[id];
+        if (!app) throw new Error(`${id} no longer sleeps, so it was left running.`);
         await stopContainers(this.deps.run, app.members.map((m) => m.container));
         log('Stopped. The next visit wakes it.');
       }),
@@ -463,8 +517,14 @@ export class Manager {
       for (const x of a.addresses) if (x.kind === 'port') wanted.add(x.ownerService);
     }
     if (force === undefined && oldOverride === newOverride) wanted.clear();
-    // Only containers that exist: a stack taken down stays down.
-    const present = new Set(this.containers.filter((c) => c.workingDir === stack.workingDir && c.project === stack.project).map((c) => c.service));
+    // Only containers that exist: a stack taken down stays down. A member
+    // last created from another folder (a worktree, with no override there)
+    // counts too: compose finds a service's container by project and service,
+    // so running it from this folder brings it back here.
+    const members = new Set([...stackBefore, ...stackAfter].flatMap((a) => a.members.map((m) => m.container)));
+    const present = new Set(
+      this.containers.filter((c) => c.project === stack.project && (c.workingDir === stack.workingDir || members.has(c.name))).map((c) => c.service),
+    );
     const services = [...wanted].filter((s) => present.has(s));
 
     const oldNames = readOr(path.join(this.deps.dataDir, 'caddy', 'names.caddy'));
@@ -555,7 +615,7 @@ export class Manager {
   }
 
   // Writes the proxy files from the saved apps, for a fresh start.
-  ensureCaddyFiles(): void {
+  private ensureCaddyFiles(): void {
     const files = caddyFiles(this.apps(), this.skipPorts);
     const dir = path.join(this.deps.dataDir, 'caddy');
     writeAtomic(path.join(dir, 'names.caddy'), files.names);

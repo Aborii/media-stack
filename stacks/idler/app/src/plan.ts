@@ -4,7 +4,8 @@
 //   - compose.override.yaml beside the stack's compose file: Sablier's labels
 //     on every container that sleeps, and, for an old port that should wake
 //     the app, that port moved to 127.0.0.1 so home-proxy can take it. Compose
-//     loads the file by itself, so a later `docker compose up` keeps both.
+//     loads the file by itself, so a later `docker compose up` in that folder
+//     keeps both (not one run from another checkout of the repo).
 //   - two Caddy files home-proxy imports: names.caddy inside the home-name
 //     site (ahead of the Caddyfile's own lines, so it wins) and sites.caddy
 //     for the old ports.

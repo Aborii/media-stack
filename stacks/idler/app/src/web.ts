@@ -9,7 +9,7 @@
 // answers 503 when Sablier is down, since then no sleeping app can wake.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Manager } from './manager.ts';
-import { driftOf, IDLE_CHOICES } from './plan.ts';
+import { IDLE_CHOICES } from './plan.ts';
 import { renderPage } from './views/page.ts';
 
 export type WebDeps = { manager: Manager; loginUrl: string; homeDomain: string; fetcher?: typeof fetch; meminfo?: () => { total: number; available: number } | null };
@@ -82,7 +82,7 @@ export function stateJson(deps: WebDeps): Record<string, unknown> {
       idle: a.idle,
       members: a.members.map((x) => x.container),
       addresses: a.addresses.map((x) => (x.kind === 'name' ? { kind: 'name', label: `${x.name}.${deps.homeDomain}`, href: `https://${x.name}.${deps.homeDomain}/` } : { kind: 'port', label: `port ${x.port}`, href: null })),
-      problems: driftOf(a, byName).problems,
+      problems: m.problemsOf(a),
     })),
     // Left with sleep labels and no app: nothing wakes them until repaired.
     orphans: m.orphans().map((o) => o.container),

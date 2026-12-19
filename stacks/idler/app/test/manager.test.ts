@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Manager } from '../src/manager.ts';
-import { OVERRIDE_MARK } from '../src/plan.ts';
+import { caddyFiles, OVERRIDE_MARK } from '../src/plan.ts';
 import { fakeDocker, json, tempStack, type FakeContainer } from './helpers.ts';
 
 function setup(extra: FakeContainer[] = [], fetcher?: typeof fetch) {
@@ -366,4 +366,135 @@ test('review 8: a container that crash-loops after the change fails the job and 
   assert.ok('job' in r);
   assert.equal(r.job.status, 'failed');
   assert.equal(existsSync(path.join(t.workingDir, 'compose.override.yaml')), false);
+});
+
+test('review 9: Repair brings back a container recreated from another folder', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  // `docker compose up -d` from a worktree: same project and container, a
+  // folder with no override, so no labels and the old port taken back.
+  const wt = path.join(t.root, 'worktree', 'stacks', 'tools');
+  Object.assign(docker.containers.get('stirling-pdf')!, { workingDir: wt, configFiles: [path.join(wt, 'compose.yaml')], labels: {}, ports: [{ hostIp: '', hostPort: 8090, target: 8080 }] });
+  await m.refresh();
+  await m.idle();
+  assert.notDeepEqual(m.problemsOf(m.state.apps['stirling-pdf']), []);
+  const r = m.repair('stirling-pdf');
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  const c = docker.containers.get('stirling-pdf')!;
+  assert.equal(c.workingDir, t.workingDir);
+  assert.equal(c.labels!['sablier.group'], 'stirling-pdf');
+  assert.deepEqual(m.problemsOf(m.state.apps['stirling-pdf']), []);
+  assert.match(readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8'), /http:\/\/:8090/, 'the proxy serves the old port again');
+});
+
+test('review 10: a final reload that fails is retried, so the name follows the moved port', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  // The reload after the recreate is refused; the one before it is not.
+  const push = docker.calls.push.bind(docker.calls);
+  docker.calls.push = (...items: string[]) => {
+    if (items.some((c) => c.startsWith('compose'))) docker.failReload = true;
+    return push(...items);
+  };
+  const r = m.enable(ENABLE);
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'failed');
+  docker.failReload = false;
+  await m.refresh();
+  await m.idle();
+  assert.match(readFileSync(path.join(t.dataDir, 'caddy', 'names.caddy'), 'utf8'), /reverse_proxy 127\.0\.0\.1:28090/);
+  assert.match(readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8'), /http:\/\/:8090/);
+});
+
+test('review 11: a restart in the middle of a change is put right', async () => {
+  const { t, docker, m } = setup();
+  const restart = () =>
+    new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://sablier:10000', fetcher: async () => json({}), settleMs: 0, sleep: async () => {} });
+  await m.refresh();
+  // Turning on, stopped after step 1: the proxy already names an app that was never saved.
+  const planned = m.planEnable(ENABLE);
+  assert.ok('app' in planned);
+  writeFileSync(path.join(t.dataDir, 'caddy', 'names.caddy'), caddyFiles([planned.app]).names);
+  const m1 = restart();
+  await m1.refresh();
+  await m1.idle();
+  assert.doesNotMatch(readFileSync(path.join(t.dataDir, 'caddy', 'names.caddy'), 'utf8'), /stirling/);
+
+  // Turning off, stopped after the override was removed and before the recreate.
+  m1.enable(ENABLE);
+  await m1.idle();
+  writeFileSync(path.join(t.dataDir, 'caddy', 'names.caddy'), caddyFiles([]).names);
+  writeFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), caddyFiles([]).sites);
+  rmSync(path.join(t.workingDir, 'compose.override.yaml'));
+  const m2 = restart();
+  await m2.refresh();
+  await m2.idle();
+  assert.match(readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8'), /http:\/\/:8090/, 'the saved app is served again');
+  assert.notDeepEqual(m2.problemsOf(m2.state.apps['stirling-pdf']), [], 'the missing override is shown');
+  const r = m2.repair('stirling-pdf');
+  await m2.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  assert.ok(existsSync(path.join(t.workingDir, 'compose.override.yaml')));
+  assert.deepEqual(m2.problemsOf(m2.state.apps['stirling-pdf']), []);
+});
+
+test('review 12: sleep and wake wait for no change, and are refused while one is queued', async () => {
+  const { docker, m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  const off = m.disable('stirling-pdf');
+  assert.ok('job' in off);
+  assert.ok('problem' in m.sleepNow('stirling-pdf'));
+  assert.ok('problem' in m.wake('stirling-pdf'));
+  assert.ok('problem' in m.wake('stirling-pdf', '4h'));
+  await m.idle();
+  assert.equal(docker.containers.get('stirling-pdf')!.state, 'running');
+});
+
+test('review 12: a sleep queued before the app was turned off does not stop it', async () => {
+  const { docker, m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  // Queued behind a slow job, then the app is turned off before it runs.
+  const hold = m.enqueue('slow', async () => {});
+  const sleep = m.sleepNow('stirling-pdf');
+  delete m.state.apps['stirling-pdf'];
+  await m.idle();
+  assert.equal(hold.status, 'done');
+  assert.ok('job' in sleep);
+  assert.equal(sleep.job.status, 'failed');
+  assert.equal(docker.containers.get('stirling-pdf')!.state, 'running');
+});
+
+test('review 10: a proxy that refuses the files is asked again after a few minutes, not on every refresh', async () => {
+  const t = tempStack();
+  const docker = fakeDocker([{ name: 'home-proxy', networkMode: 'host' }]);
+  let now = 1_000_000;
+  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', fetcher: async () => json({}), now: () => now, settleMs: 0, sleep: async () => {} });
+  writeFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'http://:9999 {\n}\n');
+  docker.failReload = true;
+  const syncs = () => m.jobs.filter((j) => j.title.startsWith('Proxy: brought back'));
+  await m.refresh();
+  await m.idle();
+  assert.equal(syncs().length, 1);
+  assert.equal(syncs()[0].status, 'failed');
+  now += 60_000;
+  await m.refresh();
+  await m.idle();
+  assert.equal(syncs().length, 1, 'not again within a minute');
+  docker.failReload = false;
+  now += 5 * 60_000;
+  await m.refresh();
+  await m.idle();
+  assert.equal(syncs().length, 2);
+  assert.equal(syncs()[0].status, 'done');
+  assert.equal(readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8'), caddyFiles([]).sites);
 });
