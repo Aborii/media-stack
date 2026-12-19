@@ -55,6 +55,9 @@ HTTP = [
     # Hardware monitoring. Both health endpoints answer 200 with no session.
     ("Beszel",         "http://beszel:8090/api/health",             OK2XX),
     ("Grafana",        "http://grafana:3000/api/health",            OK2XX),
+    # Whether sleeping apps can wake (stacks/idler). The idler page asks
+    # Sablier, which publishes on 127.0.0.1 only; 503 when it does not answer.
+    ("Sablier",        "http://idler:8081/status/sablier",          OK2XX),
 ]
 
 api = UptimeKumaApi("http://127.0.0.1:3001", wait_events=0.5)

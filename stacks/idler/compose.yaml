@@ -2,6 +2,9 @@
 # Idler — apps used once a day sleep when nobody uses them, and wake on the
 # next visit.
 #
+#   idler     3013             the page: every container, which ones sleep,
+#                              wake or sleep one now, change its idle time;
+#                              https://idler.home.almofleh.dev, sign-in required
 #   sablier   127.0.0.1:10000  stops a chosen app after it has been idle, and
 #                              starts it again when home-proxy asks
 #
@@ -9,7 +12,7 @@
 #
 # home-proxy (stacks/home-domain) asks Sablier before passing a request to a
 # sleeping app, both on its home name and on its old port, which home-proxy
-# now serves too. A stopped app is started there and then:
+# then serves too. A stopped app is started there and then:
 #   - a browser gets the waiting page (themes/mini.html), which reloads itself
 #     until the app answers;
 #   - anything else (a phone app, the page's own API calls) is held until the
@@ -21,25 +24,48 @@
 #
 # PUTTING AN APP TO SLEEP
 #
-# 1. Labels on its service, then recreate it:
-#      sablier.enable: 'true'
-#      sablier.group: <name>              what home-proxy asks for
-#      sablier.activity.enable: 'true'
-#    Containers that must wake together (an app and its database) share the
-#    group. Without the labels Sablier does not touch a container.
-# 2. Publish it on 127.0.0.1 only, on a port of its own, and give its old
-#    port to home-proxy, so a visit there wakes it too.
-# 3. In stacks/home-domain/Caddyfile, `import sleepy` for its name and
-#    `import wake` in a site for its old port.
-#
-# Idle time is 1 hour unless the Caddyfile sets another for that app.
+# On the page: an app's menu (its ⋯ button, or right-click) → "Let it sleep
+# when idle". The page then
+#   1. writes compose.override.yaml beside the app's compose file, with
+#      Sablier's labels and, for an old port that should wake it, that port
+#      moved to 127.0.0.1 (compose loads the file by itself, so a later
+#      `docker compose up` in that folder keeps both; one run from another
+#      checkout, such as a worktree, has no override, and the page then
+#      shows a Repair that brings the container back here);
+#   2. recreates the containers that change;
+#   3. writes /srv/appdata/idler/caddy/{names,sites}.caddy, which home-proxy
+#      imports, and reloads home-proxy through its admin socket (nothing drops).
+# "Keep always on" undoes all three. The page's own data is apps.json there.
 #
 # A container started by hand or by `docker compose up` is given a normal
 # session, so it sleeps after the idle time like any other.
 #
-# The Docker access goes through a socket proxy that allows containers only.
-# Sablier has no sign-in of its own, so its port is on 127.0.0.1: anything on
-# the mini itself can wake or stop the managed apps, nothing else can.
+# DOCKER ACCESS
+#
+# Sablier goes through a socket proxy that allows containers only, and has no
+# sign-in, so its port is on 127.0.0.1. The page has the full socket and the
+# home folder: recreating any stack needs both, which is root on the mini in
+# all but name. That is why it sits behind its own sign-in (idler-login) and
+# runs as the owner, so the files it writes are the owner's.
+#
+# FIRST START
+#   ln -s ../../docker-compose.env .env
+#   mkdir -p /srv/appdata/idler/caddy /srv/appdata/idler-login/auth
+#   docker compose up -d --build
+# Make the page's user once, typing the password when asked (login.py is
+# glances-login's):
+#   printf 'aborii:%s\n' "$(read -rsp 'Password: ' p; printf %s "$p" | python3 \
+#     ../monitoring/glances-web/login.py hash)" > /srv/appdata/idler-login/auth/users
+#
+# Coming from hand-written sleep settings (Stirling-PDF had them before the
+# page existed), the order matters, or two things want port 8090:
+#   1. stacks/home-domain up: the proxy stops serving the old port itself;
+#   2. stacks/tools up: Stirling-PDF takes 8090 back, without the labels;
+#   3. on the page, let it sleep again: that moves it the page's way.
+# A container last created from a folder that is gone (a deleted worktree)
+# shows as locked: its compose file is not there. Recreate it from the main
+# checkout first; compose skips a plain `up` when only that label differs, so
+#   docker compose up -d --force-recreate --no-deps <service>
 # ─────────────────────────────────────────────────────────────────────────────
 name: idler
 
@@ -114,6 +140,82 @@ services:
     networks:
       - docker
 
+  idler:
+    build:
+      context: ./app
+    image: media-stack/idler:local
+    container_name: idler
+    restart: unless-stopped
+    labels:
+      # Built here, so there is no registry for wud to check for updates.
+      - wud.watch=false
+    depends_on:
+      idler-login:
+        condition: service_started
+    user: '${PUID:?err}:${PGID:?err}'
+    # The docker group's id on the host, for the socket.
+    group_add:
+      - '${DOCKER_GID:-983}'
+    environment:
+      TZ: ${TIMEZONE:?err}
+      HOME_DOMAIN: ${HOME_DOMAIN:?err}
+      LOGIN_URL: http://idler-login:8000
+      SABLIER_URL: http://sablier:10000
+      DATA_DIR: /data
+      HOME_CADDYFILE: ${STACK_HOME:-/home/aborii}/media-stack/stacks/home-domain/Caddyfile
+    ports:
+      - '${IDLER_PORT:-3013}:8080'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Every stack's folder at the path compose recorded on its containers,
+      # so `docker compose` here finds the same files the owner's would.
+      - ${STACK_HOME:-/home/aborii}:${STACK_HOME:-/home/aborii}
+      - ${FOLDER_FOR_DATA:?err}/idler:/data
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:8080/healthz']
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
+    networks:
+      - default
+      # Glance and Uptime Kuma read /status/<container> on 8081 here.
+      - mediastack
+
+  # The same login.py as glances-login and subfill-login, with its own users,
+  # signing secret and cookie name. The page asks it on every request
+  # (app/src/web.ts). No published port.
+  idler-login:
+    image: python:3.12-alpine
+    container_name: idler-login
+    restart: unless-stopped
+    command: ['python', '/app/login.py', 'serve']
+    environment:
+      TZ: ${TIMEZONE:?err}
+      LOGIN_TITLE: Idler
+      LOGIN_COOKIE: idler_session
+    volumes:
+      - ../monitoring/glances-web/login.py:/app/login.py:ro
+      - ${FOLDER_FOR_DATA:?err}/idler-login/auth:/data
+    healthcheck:
+      test: ['CMD', 'python', '-c', "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=3)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
+    networks:
+      - default
+
 networks:
   # The published port needs a normal bridge.
   default:
@@ -122,3 +224,6 @@ networks:
   docker:
     name: idler-docker
     internal: true
+  mediastack:
+    name: mediastack
+    external: true
