@@ -52,9 +52,12 @@ HTTP = [
     ("Bazarr",         "http://bazarr:6767/",                       OK4XX),
     # /healthz needs no session; everything else redirects to the sign-in.
     ("subfill",        "http://subfill:8080/healthz",               OK2XX),
-    # Hardware monitoring. Both health endpoints answer 200 with no session.
+    # Hardware monitoring. Beszel's health endpoint answers 200 with no session.
     ("Beszel",         "http://beszel:8090/api/health",             OK2XX),
-    ("Grafana",        "http://grafana:3000/api/health",            OK2XX),
+    # Grafana sleeps when idle (stacks/idler), and asleep it does not resolve
+    # at all. The idler page answers for it: 200 awake or asleep on purpose,
+    # 503 when it crashed.
+    ("Grafana",        "http://idler:8081/status/grafana",          OK2XX),
     # Whether sleeping apps can wake (stacks/idler). The idler page asks
     # Sablier, which publishes on 127.0.0.1 only; 503 when it does not answer.
     ("Sablier",        "http://idler:8081/status/sablier",          OK2XX),
