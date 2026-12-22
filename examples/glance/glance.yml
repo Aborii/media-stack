@@ -917,7 +917,7 @@ pages:
               - { title: Dozzle,      url: https://dozzle.home.almofleh.dev, check-url: http://dozzle:8080/healthcheck,         icon: di:dozzle }
               - { title: What's Up Docker, url: https://wud.home.almofleh.dev, check-url: http://wud:3000/health,            icon: di:whats-up-docker }
               - { title: Beszel,      url: https://beszel.home.almofleh.dev, check-url: http://beszel:8090/api/health,         icon: di:beszel }
-              - { title: Grafana,     url: https://grafana.home.almofleh.dev, check-url: http://grafana:3000/api/health,        icon: di:grafana }
+              - { title: Grafana,     url: https://grafana.home.almofleh.dev, check-url: http://idler:8081/status/grafana,        icon: di:grafana }
 
           # The household apps, documents and tools. Same shape as Services:
           # the check goes to the container, the link opens the browser URL.
@@ -938,11 +938,17 @@ pages:
               - { title: Vaultwarden, url: https://vault.home.almofleh.dev, check-url: http://vaultwarden:80/alive, icon: di:vaultwarden }
               - { title: OpenCloud,   url: https://cloud.home.almofleh.dev, check-url: http://opencloud:9200/status.php,      icon: di:open-cloud }
               - { title: AdGuard,     url: https://adguard.home.almofleh.dev, check-url: http://172.28.10.1:3053/,              icon: di:adguard-home }
-              - { title: Stirling-PDF, url: https://stirling.home.almofleh.dev, check-url: http://stirling-pdf:8080/api/v1/info/status, icon: di:stirling-pdf }
+              - { title: Stirling-PDF, url: https://stirling.home.almofleh.dev, check-url: http://idler:8081/status/stirling-pdf, icon: di:stirling-pdf }
               - { title: ConvertX,    url: https://convertx.home.almofleh.dev, check-url: http://convertx:3000/,                   icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/convertx.png }
               - { title: SearXNG,     url: https://searxng.home.almofleh.dev, check-url: http://searxng:8080/healthz,             icon: di:searxng }
               - { title: changedetection, url: https://changedetection.home.almofleh.dev, check-url: http://changedetection:5000/,        icon: di:changedetection }
               - { title: OmniTools,   url: https://omnitools.home.almofleh.dev, check-url: http://omnitools:80/healthz,             icon: di:omni-tools }
+              # firefox-web is not on mediastack, so this checks its fallback port
+              # through the host, where the certificate is Caddy's own.
+              - { title: Firefox,     url: https://firefox.home.almofleh.dev, check-url: https://172.28.10.1:3011/login, allow-insecure: true, icon: di:firefox }
+              # The idler page; the dot is whether Sablier answers, so a red one
+              # means sleeping apps cannot wake.
+              - { title: Idler,       url: https://idler.home.almofleh.dev, check-url: http://idler:8081/status/sablier, icon: mdi:sleep }
 
           # Homepage's Registry tile: how many repositories the private
           # registry holds. It publishes to 127.0.0.1 only, so the count is
@@ -1056,6 +1062,8 @@ pages:
                   - { title: SearXNG,     url: https://searxng.home.almofleh.dev }
                   - { title: changedetection, url: https://changedetection.home.almofleh.dev }
                   - { title: OmniTools,   url: https://omnitools.home.almofleh.dev }
+                  - { title: Firefox,     url: https://firefox.home.almofleh.dev }
+                  - { title: Idler,       url: https://idler.home.almofleh.dev }
                   - { title: VS Code,     url: https://code.home.almofleh.dev }
 
   # Prices, on a tab of their own.
