@@ -83,6 +83,8 @@ export function stateJson(deps: WebDeps): Record<string, unknown> {
       members: a.members.map((x) => x.container),
       addresses: a.addresses.map((x) => (x.kind === 'name' ? { kind: 'name', label: `${x.name}.${deps.homeDomain}`, href: `https://${x.name}.${deps.homeDomain}/` } : { kind: 'port', label: `port ${x.port}`, href: null })),
       problems: m.problemsOf(a),
+      // Shown without a Repair button: only the owner can bring the folder back.
+      blocked: m.folderGone(a),
     })),
     // Left with sleep labels and no app: nothing wakes them until repaired.
     orphans: m.orphans().map((o) => o.container),

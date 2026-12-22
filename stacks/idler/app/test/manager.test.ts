@@ -495,7 +495,7 @@ test('review 10: a proxy that refuses the files is asked again after a few minut
   now += 5 * 60_000;
   await m.refresh();
   await m.idle();
-  assert.equal(syncs().length, 2);
+  assert.equal(syncs().length, 1, 'the same job, retried');
   assert.equal(syncs()[0].status, 'done');
   assert.equal(readFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'utf8'), caddyFiles([]).sites);
 });
@@ -665,4 +665,84 @@ test('review 19: "Keep always on" for an app in a worktree promises no Repair it
   const log = r.job.log.join('\n');
   assert.match(log, /Left stirling-pdf alone/);
   assert.doesNotMatch(log, /Repair brings it back here/);
+});
+
+// ── small issues left from the reviews ──────────────────────────────────────
+
+test('no Repair is offered while a change is under way, only once it is done', async () => {
+  const { docker, m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  // Mid "Keep always on": the container is already recreated without its
+  // labels, but the app is only removed when the job ends.
+  let seen: string[] | null = null;
+  let orphansSeen: string[] | null = null;
+  const run = docker.run;
+  docker.run = async (args, opts) => {
+    const r = await run(args, opts);
+    if (args[0] === 'compose') {
+      await m.refresh();
+      seen = m.problemsOf(m.state.apps['stirling-pdf']);
+      orphansSeen = m.orphans().map((o) => o.container);
+    }
+    return r;
+  };
+  (m as unknown as { deps: { run: unknown } }).deps.run = docker.run;
+  m.disable('stirling-pdf');
+  await m.idle();
+  assert.deepEqual(seen, [], 'no problem while the change runs');
+  assert.deepEqual(orphansSeen, []);
+});
+
+test('an app whose stack folder is gone says so, and its idle time is refused rather than failing', async () => {
+  const { m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  const app = m.state.apps['stirling-pdf'];
+  app.configFiles = ['/nowhere/stacks/tools/compose.yaml'];
+  app.workingDir = '/nowhere/stacks/tools';
+  assert.match(m.folderGone(app) ?? '', /\/nowhere\/stacks\/tools\/compose\.yaml is gone/);
+  const r = m.setIdle('stirling-pdf', '4h');
+  assert.ok('problem' in r && /is gone/.test(r.problem), JSON.stringify(r));
+  const rep = m.repair('stirling-pdf');
+  assert.ok('problem' in rep && /is gone/.test(rep.problem));
+});
+
+test('a proxy that keeps refusing its files is retried on the same job, not a new one each time', async () => {
+  const t = tempStack();
+  const base = { project: 'tools', workingDir: t.workingDir, configFiles: [t.composeFile] };
+  const docker = fakeDocker([{ name: 'stirling-pdf', service: 'stirling-pdf', ...base, ports: [{ hostIp: '', hostPort: 8090, target: 8080 }] }, { name: 'home-proxy', networkMode: 'host' }]);
+  docker.listening = [443, 8090];
+  let clock = 1_000_000;
+  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', fetcher: async () => new Response('OK'), now: () => clock, settleMs: 0, sleep: async () => {} });
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  writeFileSync(path.join(t.dataDir, 'caddy', 'names.caddy'), '# out of line\n');
+  docker.failReload = true;
+  for (let i = 0; i < 4; i++) {
+    clock += 6 * 60_000;
+    await m.refresh();
+    await m.idle();
+  }
+  const syncs = m.jobs.filter((j) => /brought back in line/.test(j.title));
+  assert.equal(syncs.length, 1, 'one job, retried');
+  // Twenty newer jobs push it off the list; a retry brings it back.
+  for (let i = 0; i < 20; i++) m.enqueue(`filler ${i}`, async () => {});
+  await m.idle();
+  assert.ok(!m.jobs.includes(syncs[0]));
+  clock += 6 * 60_000;
+  await m.refresh();
+  await m.idle();
+  assert.ok(m.jobs.includes(syncs[0]), 'shown again when retried');
+  assert.equal(syncs[0].status, 'failed');
+  assert.ok(syncs[0].log.filter((l) => /Tried again/.test(l)).length >= 3, syncs[0].log.join('\n'));
+  docker.failReload = false;
+  clock += 6 * 60_000;
+  await m.refresh();
+  await m.idle();
+  assert.equal(m.jobs.filter((j) => /brought back in line/.test(j.title)).length, 1);
+  assert.equal(syncs[0].status, 'done', 'the same job ends done once the proxy takes the files');
 });
