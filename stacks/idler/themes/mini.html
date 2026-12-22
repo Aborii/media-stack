@@ -4,7 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="dark">
-{{- $failed := false }}{{ range .InstanceStates }}{{ if .Error }}{{ $failed = true }}{{ end }}{{ end }}
+{{- /* An app stopped on purpose last exited 0, or 143/137 for SIGTERM/SIGKILL;
+     Sablier reports that exit as an error on the first request of a wake,
+     while it is already starting it. Only another error is a failed start. */ -}}
+{{- $failed := false }}{{ range .InstanceStates }}{{ $e := printf "%v" .Error }}{{ if and .Error (ne $e `container exited with code "0"`) (ne $e `container exited with code "143"`) (ne $e `container exited with code "137"`) }}{{ $failed = true }}{{ end }}{{ end }}
 {{- if not $failed }}
 <meta http-equiv="refresh" content="{{ .RefreshFrequency }}">
 {{- end }}
@@ -43,8 +46,10 @@
  <ul>
  {{- range .InstanceStates }}
   <li><span class="name">{{ .Name }}</span>
-  {{- if .Error }}<span class="error">failed</span>{{ else if eq .Status "ready" }}<span class="ready">ready</span>{{ else }}<span class="waiting">starting</span>{{ end }}</li>
-  {{- if .Error }}<li class="err">{{ .Error }}</li>{{ end }}
+  {{- $e := printf "%v" .Error }}
+  {{- $bad := and .Error (ne $e `container exited with code "0"`) (ne $e `container exited with code "143"`) (ne $e `container exited with code "137"`) }}
+  {{- if $bad }}<span class="error">failed</span>{{ else if eq .Status "ready" }}<span class="ready">ready</span>{{ else }}<span class="waiting">starting</span>{{ end }}</li>
+  {{- if $bad }}<li class="err">{{ .Error }}</li>{{ end }}
  {{- end }}
  </ul>
 {{- end }}
