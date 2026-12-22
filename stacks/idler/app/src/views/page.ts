@@ -41,6 +41,7 @@ const CSS = `
 :root{--bg:#0f1216;--card:#181c22;--line:#262c35;--text:#e6e8eb;--dim:#9aa3ad;--faint:#6b7480;--blue:#3b82f6;
  --green:#34d399;--amber:#fbbf24;--red:#f87171;--purple:#a78bfa}
 *{box-sizing:border-box}
+button,input,select{font:inherit}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px clamp(12px,3vw,32px) 120px;max-width:1100px;margin-inline:auto}
 h1{margin:0;font-size:22px;font-weight:650;letter-spacing:-.01em}
 .sub{margin:2px 0 0;color:var(--dim);font-size:13px}
@@ -220,6 +221,9 @@ function render() {
         '<button class="more" aria-label="Actions for ' + esc(c.name) + '" data-more="' + esc(c.name) + '">⋯</button>';
       if (!app && S.orphans.includes(c.name)) {
         html += '<div class="problem"><span>It still has sleep settings from this page but no app owns them, so Sablier puts it to sleep and nothing wakes it.</span><button class="btn small" data-repair-stack="' + esc(c.name) + '">Repair</button></div>';
+      }
+      if (app && app.id === c.name && app.blocked) {
+        html += '<div class="problem"><span>' + esc(app.blocked) + '</span></div>';
       }
       if (app && app.id === c.name && app.problems.length) {
         html += '<div class="problem"><span>' + app.problems.map(esc).join(' ') + '</span><button class="btn small" data-repair="' + esc(app.id) + '">Repair</button></div>';

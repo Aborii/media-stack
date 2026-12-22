@@ -140,3 +140,8 @@ test('the page shell has one menu builder for the button and the right-click', a
   assert.match(html, /addEventListener\('contextmenu'/);
   assert.equal((html.match(/openMenu\(/g) ?? []).length, 3, 'defined once, called from the click and the right-click');
 });
+
+test('buttons and links in the menu use the page font, not the browser default', async () => {
+  const { renderPage } = await import('../src/views/page.ts');
+  assert.match(renderPage(), /button,input,select\{font:inherit\}/);
+});

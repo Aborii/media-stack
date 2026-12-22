@@ -86,7 +86,7 @@ export class Manager {
   private pending = 0;
   // Proxy files a check last failed to load, and when, so a config the proxy
   // refuses is tried again every few minutes rather than on every refresh.
-  private refusedCaddy: { files: string; at: number } | null = null;
+  private refusedCaddy: { files: string; at: number; job: Job } | null = null;
   private queue: Promise<void> = Promise.resolve();
   private nextJob = 1;
   private readonly deps: Deps;
@@ -209,16 +209,21 @@ export class Manager {
     const dir = path.join(this.deps.dataDir, 'caddy');
     const have = `${readOr(path.join(dir, 'names.caddy'))}\0${readOr(path.join(dir, 'sites.caddy'))}`;
     if (have === want) return;
-    if (this.refusedCaddy && this.refusedCaddy.files === want && this.now() - this.refusedCaddy.at < RETRY_REFUSED_MS) return;
-    this.enqueue('Proxy: brought back in line with the saved apps', async (log) => {
+    const again = this.refusedCaddy && this.refusedCaddy.files === want ? this.refusedCaddy : null;
+    if (again && this.now() - again.at < RETRY_REFUSED_MS) return;
+    const work = async (log: (l: string) => void) => {
+      if (again) log(`Tried again at ${new Date(this.now()).toISOString().slice(11, 16)} UTC.`);
       try {
         await this.writeCaddy(this.apps(), this.skipPorts, log);
         this.refusedCaddy = null;
       } catch (err) {
-        this.refusedCaddy = { files: want, at: this.now() };
+        this.refusedCaddy = { files: want, at: this.now(), job: again?.job ?? job };
         throw err;
       }
-    });
+    };
+    // A refusal that keeps happening stays one job, retried, not a new
+    // failed job every few minutes.
+    const job = again ? this.run(again.job, work) : this.enqueue('Proxy: brought back in line with the saved apps', work);
   }
 
   apps(): App[] {
@@ -230,14 +235,26 @@ export class Manager {
   // change writes it before it saves the apps; and not when the stack's folder
   // is gone, where a Repair cannot write it.
   problemsOf(app: App): string[] {
+    // Mid-change the containers are already recreated and the apps not yet
+    // saved, so everything looks wrong for those seconds; say nothing then.
+    if (this.pending) return [];
     const problems = driftOf(app, this.byName()).problems;
-    if (this.pending || !existsSync(app.configFiles[0])) return problems;
+    // A deleted folder is said apart (folderGone): a Repair cannot fix it.
+    if (this.folderGone(app)) return problems;
     const file = this.overridePathFor(app.configFiles);
     const inStack = this.apps().filter((a) => a.workingDir === app.workingDir && a.project === app.project);
     const want = overrideYaml(inStack, this.state.originalPorts[app.workingDir] ?? {});
     const have = existsSync(file) ? readFileSync(file, 'utf8') : null;
     if (have !== want) problems.push(`${file} is not what this page last wrote (a change cut short?).`);
     return problems;
+  }
+
+  // An app whose stack folder was deleted (a worktree it was last started
+  // from) cannot have its override written; say so instead of failing a job.
+  folderGone(app: App): string | null {
+    const file = withoutOverride(app.configFiles)[0];
+    if (existsSync(file)) return null;
+    return `${file} is gone, so its sleep settings cannot be changed here. Recreate it from the folder its stack lives in now, then turn sleep off and on again.`;
   }
 
   overridePathFor(configFiles: string[]): string {
@@ -304,9 +321,16 @@ export class Manager {
   enqueue(title: string, work: (log: (line: string) => void) => Promise<void>): Job {
     const job: Job = { id: this.nextJob++, title, status: 'running', log: [], started: this.now(), finished: null };
     this.jobs = [job, ...this.jobs].slice(0, 20);
+    return this.run(job, work);
+  }
+
+  // Queues work on an existing job, a new one or one being retried.
+  private run(job: Job, work: (log: (line: string) => void) => Promise<void>): Job {
     const log = (line: string) => job.log.push(line);
     this.pending++;
     this.queue = this.queue.then(async () => {
+      job.status = 'running';
+      job.finished = null;
       try {
         await work(log);
         job.status = 'done';
@@ -414,6 +438,8 @@ export class Manager {
     if (busy) return busy;
     if (!validIdle(idle)) return { problem: 'Pick an idle time from the list.' };
     const app = this.state.apps[id];
+    const gone = this.folderGone(app);
+    if (gone) return { problem: gone };
     return {
       job: this.guarded(app.members.map((m) => m.container), `${id}: sleep after ${idle} idle`, (log) =>
         this.change(app, { ...this.state.apps, [id]: { ...this.state.apps[id], idle } }, log),
@@ -425,6 +451,8 @@ export class Manager {
     const busy = this.busyApp(id);
     if (busy) return busy;
     const app = this.state.apps[id];
+    const gone = this.folderGone(app);
+    if (gone) return { problem: gone };
     return { job: this.guarded(app.members.map((m) => m.container), `Repair ${id}`, (log) => this.change(app, { ...this.state.apps }, log, [], reclaimOf(app))) };
   }
 
@@ -434,6 +462,7 @@ export class Manager {
   // to sleep, but nothing wakes them.
   orphans(): { container: string; service: string; workingDir: string; project: string; configFiles: string[] }[] {
     const out: { container: string; service: string; workingDir: string; project: string; configFiles: string[] }[] = [];
+    if (this.pending) return out;
     for (const c of this.containers) {
       if (!c.labels['sablier.group'] || this.appOf(c.name) || !c.service || !c.workingDir || !c.project) continue;
       const base = withoutOverride(c.configFiles);
