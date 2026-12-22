@@ -16,7 +16,8 @@
 #   - a browser gets the waiting page (themes/mini.html), which reloads itself
 #     until the app answers;
 #   - anything else (a phone app, the page's own API calls) is held until the
-#     app answers, so it only looks slow.
+#     app answers, so it only looks slow. An app can be set to skip this ("What
+#     wakes it" on the page), so a tab left open cannot wake it by itself.
 # Each visit restarts the idle timer. Traffic counts too, not only visits:
 # Sablier counts each app's bytes with eBPF, so a long stream or WebSocket
 # (Firefox) keeps it awake. Small pollers like Glance's status check stay under

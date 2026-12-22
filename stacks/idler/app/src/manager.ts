@@ -449,6 +449,21 @@ export class Manager {
     };
   }
 
+  // Only the proxy's files change, so nothing is recreated.
+  setPageOnly(id: string, pageOnly: boolean): { problem: string } | { job: Job } {
+    const busy = this.busyApp(id);
+    if (busy) return busy;
+    const app = this.state.apps[id];
+    return {
+      job: this.guarded(app.members.map((m) => m.container), pageOnly ? `${id}: only page visits wake it` : `${id}: any request wakes it`, async (log) => {
+        const after = { ...this.state.apps, [id]: { ...this.state.apps[id], pageOnly } };
+        await this.writeCaddy(Object.values(after), this.skipPorts, log);
+        this.state.apps = after;
+        this.save();
+      }),
+    };
+  }
+
   repair(id: string): { problem: string } | { job: Job } {
     const busy = this.busyApp(id);
     if (busy) return busy;

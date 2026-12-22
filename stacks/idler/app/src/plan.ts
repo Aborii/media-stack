@@ -27,6 +27,10 @@ export type App = {
   idle: string;
   addresses: Address[];
   enabledAt: number;
+  // Only opening or reloading a page wakes it. For an app whose open tab
+  // reconnects by itself (Firefox): otherwise a forgotten tab wakes it again
+  // seconds after every sleep. Not for one a phone app uses.
+  pageOnly?: boolean;
 };
 
 export type State = {
@@ -183,6 +187,24 @@ function displayOf(app: App): string {
   return raw.replace(/[^A-Za-z0-9._-]/g, '-');
 }
 
+// Asks Sablier to wake the app. Page only is the page half of the Caddyfile's
+// `wake`, written out here because a snippet of its own would need home-proxy
+// restarted to load; without the other half, a background request goes
+// straight to the app and fails while it sleeps.
+function wakeLines(key: string, app: App, display: string): string[] {
+  if (!app.pageOnly) return [`\timport wake ${key} ${app.id} ${display} ${app.idle}`];
+  return [
+    `\t@${key}_page header Accept *text/html*`,
+    `\tsablier @${key}_page http://127.0.0.1:10000 {`,
+    `\t\tgroup ${app.id}`,
+    `\t\tsession_duration ${app.idle}`,
+    '\t\tdynamic {',
+    `\t\t\tdisplay_name ${display}`,
+    '\t\t}',
+    '\t}',
+  ];
+}
+
 // What home-proxy imports. Ports in `skipPorts` are left out: something else
 // holds them, and a Caddy that cannot bind a port does not start at all.
 export function caddyFiles(apps: App[], skipPorts: Set<number> = new Set()): { names: string; sites: string } {
@@ -200,7 +222,7 @@ export function caddyFiles(apps: App[], skipPorts: Set<number> = new Set()): { n
         names.push(
           `@${key} host ${a.name}.{$HOME_DOMAIN}`,
           `handle @${key} {`,
-          `\timport wake ${key} ${app.id} ${display} ${app.idle}`,
+          ...wakeLines(key, app, display),
           `\treverse_proxy 127.0.0.1:${port} {`,
           ...(a.upstreamHost ? ['\t\theader_up Host {upstream_hostport}'] : []),
           '\t\theader_down Location "^http://(.*)$" "https://$1"',
@@ -209,7 +231,7 @@ export function caddyFiles(apps: App[], skipPorts: Set<number> = new Set()): { n
         );
       } else if (!skipPorts.has(a.port)) {
         const key = `idler_p${a.port}`;
-        sites.push(`http://:${a.port} {`, `\timport wake ${key} ${app.id} ${display} ${app.idle}`, `\treverse_proxy 127.0.0.1:${a.backend}`, '}');
+        sites.push(`http://:${a.port} {`, ...wakeLines(key, app, display), `\treverse_proxy 127.0.0.1:${a.backend}`, '}');
       }
     }
   }

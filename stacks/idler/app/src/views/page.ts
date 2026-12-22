@@ -256,6 +256,7 @@ function menuItems(c) {
     items.push(['Keep awake for 24 hours', () => act('/api/keep', { app: app.id, hours: 24 })]);
     items.push('-');
     items.push(['Change idle time…', () => idleDialog(app)]);
+    if (app.addresses.length) items.push(['Change what wakes it…', () => wakeDialog(app)]);
     for (const a of app.addresses) if (a.href) items.push(['Open ' + a.label, a.href]);
     items.push('-');
     items.push(['Keep always on…', () => offDialog(app), 'danger']);
@@ -362,6 +363,17 @@ function idleDialog(app) {
     '<ul class="notes"><li>' + esc(app.members.join(', ')) + ' restart' + (app.members.length === 1 ? 's' : '') + ' once to take the new time.</li></ul>' +
     '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Save</button></div>',
     (d) => api('/api/idle', { app: app.id, idle: d.querySelector('#idle').value }));
+}
+
+function wakeDialog(app) {
+  const row = (value, title, help) => '<label class="opt"><input type="radio" name="w" value="' + value + '"' + ((value === 'page') === app.pageOnly ? ' checked' : '') + '><span>' + title + '<small>' + help + '</small></span></label>';
+  showDialog('<h3>What wakes ' + esc(app.id) + '</h3>' +
+    '<fieldset><legend>Wake it on</legend>' +
+    row('any', 'Any request', 'Needed when a phone app uses it. A page left open in a tab can wake it again by itself.') +
+    row('page', 'Only opening or reloading its page', 'A forgotten tab stays disconnected until you reload it. Phone apps get an error while it sleeps.') +
+    '</fieldset><ul class="notes"><li>Nothing restarts.</li></ul>' +
+    '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Save</button></div>',
+    (d) => api('/api/page-only', { app: app.id, pageOnly: d.querySelector('input[name=w]:checked').value === 'page' }));
 }
 
 function offDialog(app) {
