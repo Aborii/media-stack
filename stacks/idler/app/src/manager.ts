@@ -223,6 +223,8 @@ export class Manager {
     };
     // A refusal that keeps happening stays one job, retried, not a new
     // failed job every few minutes.
+    // Back at the front if twenty newer jobs pushed it off the list.
+    if (again && !this.jobs.includes(again.job)) this.jobs = [again.job, ...this.jobs].slice(0, 20);
     const job = again ? this.run(again.job, work) : this.enqueue('Proxy: brought back in line with the saved apps', work);
   }
 

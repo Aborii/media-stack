@@ -729,6 +729,14 @@ test('a proxy that keeps refusing its files is retried on the same job, not a ne
   }
   const syncs = m.jobs.filter((j) => /brought back in line/.test(j.title));
   assert.equal(syncs.length, 1, 'one job, retried');
+  // Twenty newer jobs push it off the list; a retry brings it back.
+  for (let i = 0; i < 20; i++) m.enqueue(`filler ${i}`, async () => {});
+  await m.idle();
+  assert.ok(!m.jobs.includes(syncs[0]));
+  clock += 6 * 60_000;
+  await m.refresh();
+  await m.idle();
+  assert.ok(m.jobs.includes(syncs[0]), 'shown again when retried');
   assert.equal(syncs[0].status, 'failed');
   assert.ok(syncs[0].log.filter((l) => /Tried again/.test(l)).length >= 3, syncs[0].log.join('\n'));
   docker.failReload = false;
