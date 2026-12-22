@@ -205,8 +205,11 @@ function wakeLines(key: string, app: App, display: string): string[] {
   ];
 }
 
-// What home-proxy imports. Ports in `skipPorts` are left out: something else
-// holds them, and a Caddy that cannot bind a port does not start at all.
+// What home-proxy imports. When Sablier does not answer, its handler ends the
+// request with a 500 before it reaches the app; handle_errors then sends it
+// there anyway, so an app that is up keeps working without Sablier. Ports in
+// `skipPorts` are left out: something else holds them, and a Caddy that cannot
+// bind a port does not start at all.
 export function caddyFiles(apps: App[], skipPorts: Set<number> = new Set()): { names: string; sites: string } {
   const moved = new Map<string, number>(); // owner:port -> backend
   for (const app of apps) for (const a of app.addresses) if (a.kind === 'port' && !skipPorts.has(a.port)) moved.set(`${a.owner}:${a.port}`, a.backend);
@@ -219,19 +222,29 @@ export function caddyFiles(apps: App[], skipPorts: Set<number> = new Set()): { n
       if (a.kind === 'name') {
         const key = `idler_n${n++}`;
         const port = moved.get(`${a.owner}:${a.port}`) ?? a.port;
+        const proxy = [
+          `reverse_proxy 127.0.0.1:${port} {`,
+          ...(a.upstreamHost ? ['\theader_up Host {upstream_hostport}'] : []),
+          '\theader_down Location "^http://(.*)$" "https://$1"',
+          '}',
+        ];
         names.push(
           `@${key} host ${a.name}.{$HOME_DOMAIN}`,
           `handle @${key} {`,
           ...wakeLines(key, app, display),
-          `\treverse_proxy 127.0.0.1:${port} {`,
-          ...(a.upstreamHost ? ['\t\theader_up Host {upstream_hostport}'] : []),
-          '\t\theader_down Location "^http://(.*)$" "https://$1"',
+          ...proxy.map((l) => `\t${l}`),
+          '}',
+          'handle_errors 500 {',
+          `\t@${key}_down host ${a.name}.{$HOME_DOMAIN}`,
+          `\thandle @${key}_down {`,
+          ...proxy.map((l) => `\t\t${l}`),
           '\t}',
           '}',
         );
       } else if (!skipPorts.has(a.port)) {
         const key = `idler_p${a.port}`;
-        sites.push(`http://:${a.port} {`, ...wakeLines(key, app, display), `\treverse_proxy 127.0.0.1:${a.backend}`, '}');
+        const proxy = `reverse_proxy 127.0.0.1:${a.backend}`;
+        sites.push(`http://:${a.port} {`, ...wakeLines(key, app, display), `\t${proxy}`, '\thandle_errors 500 {', `\t\t${proxy}`, '\t}', '}');
       }
     }
   }

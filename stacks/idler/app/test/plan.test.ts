@@ -83,7 +83,7 @@ test('the proxy files send the name to the moved port and serve the old one', ()
   assert.match(f.names, /@idler_n0 host stirling\.\{\$HOME_DOMAIN\}/);
   assert.match(f.names, /import wake idler_n0 stirling-pdf stirling 1h/);
   assert.match(f.names, /reverse_proxy 127\.0\.0\.1:28090/);
-  assert.match(f.sites, /http:\/\/:8090 \{\n\timport wake idler_p8090 stirling-pdf stirling 1h\n\treverse_proxy 127\.0\.0\.1:28090\n\}/);
+  assert.match(f.sites, /http:\/\/:8090 \{\n\timport wake idler_p8090 stirling-pdf stirling 1h\n\treverse_proxy 127\.0\.0\.1:28090\n/);
   const skipped = caddyFiles([STIRLING], new Set([8090]));
   assert.doesNotMatch(skipped.sites, /:8090/);
   assert.match(skipped.names, /reverse_proxy 127\.0\.0\.1:8090/, 'with the port given back, the name goes to it again');
@@ -155,4 +155,12 @@ test('page only: a page visit wakes the app, a background request does not', () 
     assert.match(text, new RegExp(`sablier @${key}_page http://127\\.0\\.0\\.1:10000 \\{\\s+group stirling-pdf\\s+session_duration 1h\\s+dynamic \\{\\s+display_name stirling\\s+\\}\\s+\\}`));
     assert.match(text, /reverse_proxy 127\.0\.0\.1:28090/);
   }
+});
+
+test('with Sablier down, a running app still answers: each address falls back to it', () => {
+  const both = caddyFiles([STIRLING, { ...STIRLING, id: 'qbittorrent', pageOnly: true, addresses: [{ kind: 'name', key: 'name:qbittorrent', name: 'qbittorrent', owner: 'gluetun', port: 8200, upstreamHost: true }] }]);
+  // Names share one site, so each fallback is for its own host only.
+  assert.match(both.names, /handle_errors 500 \{\n\t@idler_n1_down host stirling\.\{\$HOME_DOMAIN\}\n\thandle @idler_n1_down \{\n\t\treverse_proxy 127\.0\.0\.1:28090 \{/);
+  assert.match(both.names, /@idler_n0_down host qbittorrent\.\{\$HOME_DOMAIN\}\n\thandle @idler_n0_down \{\n\t\treverse_proxy 127\.0\.0\.1:8200 \{\n\t\t\theader_up Host \{upstream_hostport\}/);
+  assert.match(both.sites, /\thandle_errors 500 \{\n\t\treverse_proxy 127\.0\.0\.1:28090\n\t\}\n\}/);
 });
