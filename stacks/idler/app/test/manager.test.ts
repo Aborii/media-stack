@@ -746,3 +746,43 @@ test('a proxy that keeps refusing its files is retried on the same job, not a ne
   assert.equal(m.jobs.filter((j) => /brought back in line/.test(j.title)).length, 1);
   assert.equal(syncs[0].status, 'done', 'the same job ends done once the proxy takes the files');
 });
+
+test('page only: changes the proxy files and the saved app, and restarts nothing', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  const names = () => readFileSync(path.join(t.dataDir, 'caddy', 'names.caddy'), 'utf8');
+  docker.calls.length = 0;
+  const on = m.setPageOnly('stirling-pdf', true);
+  assert.ok('job' in on);
+  assert.ok('problem' in m.setIdle('stirling-pdf', '4h'), 'held while the change waits');
+  await m.idle();
+  assert.equal(on.job.status, 'done', on.job.log.join('\n'));
+  assert.doesNotMatch(names(), /import wake/);
+  assert.equal(docker.calls.filter((c) => c.startsWith('compose') || c.startsWith('stop')).length, 0);
+  assert.equal(docker.calls.filter((c) => c.includes('caddy reload')).length, 1);
+  assert.equal(JSON.parse(readFileSync(path.join(t.dataDir, 'apps.json'), 'utf8')).apps['stirling-pdf'].pageOnly, true);
+  // It survives the other changes to the app.
+  m.setIdle('stirling-pdf', '4h');
+  await m.idle();
+  assert.equal(m.state.apps['stirling-pdf'].pageOnly, true);
+  m.setPageOnly('stirling-pdf', false);
+  await m.idle();
+  assert.match(names(), /import wake/);
+  assert.ok('problem' in m.setPageOnly('nope', true));
+});
+
+test('page only: a proxy that refuses the files leaves the app as it was', async () => {
+  const { t, docker, m } = setup();
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  docker.failReload = true;
+  const r = m.setPageOnly('stirling-pdf', true);
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'failed');
+  assert.ok(!m.state.apps['stirling-pdf'].pageOnly);
+  assert.match(readFileSync(path.join(t.dataDir, 'caddy', 'names.caddy'), 'utf8'), /import wake/);
+});

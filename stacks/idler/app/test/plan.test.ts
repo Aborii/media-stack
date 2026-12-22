@@ -145,3 +145,14 @@ test('review 2: the stack\'s own override is not one of its compose files', () =
   assert.deepEqual(withoutOverride(['/s/compose.yaml', '/s/compose.override.yaml']), ['/s/compose.yaml']);
   assert.deepEqual(withoutOverride(['/s/docker-compose.yml', '/s/docker-compose.override.yml']), ['/s/docker-compose.yml']);
 });
+
+test('page only: a page visit wakes the app, a background request does not', () => {
+  const f = caddyFiles([{ ...STIRLING, pageOnly: true }]);
+  for (const [text, key] of [[f.names, 'idler_n0'], [f.sites, 'idler_p8090']]) {
+    assert.doesNotMatch(text, /import wake/, 'the wake snippet also holds background requests');
+    assert.doesNotMatch(text, /blocking/);
+    assert.ok(text.includes(`@${key}_page header Accept *text/html*`));
+    assert.match(text, new RegExp(`sablier @${key}_page http://127\\.0\\.0\\.1:10000 \\{\\s+group stirling-pdf\\s+session_duration 1h\\s+dynamic \\{\\s+display_name stirling\\s+\\}\\s+\\}`));
+    assert.match(text, /reverse_proxy 127\.0\.0\.1:28090/);
+  }
+});

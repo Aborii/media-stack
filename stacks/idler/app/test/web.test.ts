@@ -93,6 +93,11 @@ test('actions need the X-Idler header and a JSON object, and answer with a job o
     assert.equal((await post('/api/keep', { app: 'stirling-pdf', hours: 3 })).status, 400);
     assert.equal((await post('/api/keep', { app: 'stirling-pdf', hours: 4 })).status, 202);
     assert.equal((await post('/api/idle', { app: 'stirling-pdf', idle: 'forever' })).status, 409);
+    assert.equal((await post('/api/page-only', { app: 'stirling-pdf', pageOnly: 'yes' })).status, 400);
+    assert.equal((await post('/api/page-only', { app: 'stirling-pdf', pageOnly: true })).status, 202);
+    await m.idle();
+    const state = (await call(`${s.base}/api/state`, { headers: { cookie: 's=ok' } })).json() as { apps: { pageOnly: boolean }[] };
+    assert.equal(state.apps[0].pageOnly, true);
     assert.equal((await post('/api/sleep', { app: 'nope' })).status, 409);
     assert.equal((await post('/api/nothing', {})).status, 404);
     assert.equal((await call(`${s.base}/api/wake`, { method: 'PUT', headers: { cookie: 's=ok' } })).status, 405);

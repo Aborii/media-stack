@@ -80,6 +80,7 @@ export function stateJson(deps: WebDeps): Record<string, unknown> {
       id: a.id,
       project: a.project,
       idle: a.idle,
+      pageOnly: a.pageOnly ?? false,
       members: a.members.map((x) => x.container),
       addresses: a.addresses.map((x) => (x.kind === 'name' ? { kind: 'name', label: `${x.name}.${deps.homeDomain}`, href: `https://${x.name}.${deps.homeDomain}/` } : { kind: 'port', label: `port ${x.port}`, href: null })),
       problems: m.problemsOf(a),
@@ -166,6 +167,10 @@ export function makePageHandler(deps: WebDeps): (req: IncomingMessage, res: Serv
         return answer(res, m.enable({ container: String(body.container ?? ''), members: strings(body.members), addresses: strings(body.addresses), idle: String(body.idle ?? '') }));
       }
       if (p === '/api/disable') return answer(res, m.disable(id));
+      if (p === '/api/page-only') {
+        if (typeof body.pageOnly !== 'boolean') return sendJson(res, 400, { error: 'pageOnly must be true or false' });
+        return answer(res, m.setPageOnly(id, body.pageOnly));
+      }
       if (p === '/api/idle') return answer(res, m.setIdle(id, String(body.idle ?? '')));
       if (p === '/api/wake') return answer(res, m.wake(id));
       if (p === '/api/keep') {
