@@ -37,8 +37,10 @@ HTTP = [
     ("Sonarr",         "http://sonarr:8989/ping",                   OK2XX),
     ("Radarr",         "http://radarr:7878/ping",                   OK2XX),
     ("Prowlarr",       "http://gluetun:9696/ping",                  OK2XX),
-    ("Kavita",         "http://kavita:5000/api/health",             OK2XX),
-    ("Audiobookshelf", "http://audiobookshelf:80/healthcheck",      OK2XX),
+    # Both sleep when idle (stacks/idler); the idler page answers for them,
+    # 200 awake or asleep on purpose, 503 when crashed.
+    ("Kavita",         "http://idler:8081/status/kavita",           OK2XX),
+    ("Audiobookshelf", "http://idler:8081/status/audiobookshelf",   OK2XX),
     ("Pinchflat",      "http://pinchflat:8945/healthcheck",         OK2XX),
     ("MeTube",         "http://metube:8081/",                       OK2XX),
     # The dashboard. Not "/", which 303s to the login page once auth is on -

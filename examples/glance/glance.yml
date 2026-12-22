@@ -908,8 +908,8 @@ pages:
             cache: 1m
             sites:
               - { title: Uptime Kuma, url: https://uptime.home.almofleh.dev, check-url: http://uptime-kuma:3001/,               icon: di:uptime-kuma }
-              - { title: Kavita,      url: https://kavita.home.almofleh.dev, check-url: http://kavita:5000/api/health,          icon: di:kavita }
-              - { title: Audiobookshelf, url: https://audiobookshelf.home.almofleh.dev, check-url: http://audiobookshelf:80/healthcheck, icon: di:audiobookshelf }
+              - { title: Kavita,      url: https://kavita.home.almofleh.dev, check-url: http://idler:8081/status/kavita,          icon: di:kavita }
+              - { title: Audiobookshelf, url: https://audiobookshelf.home.almofleh.dev, check-url: http://idler:8081/status/audiobookshelf, icon: di:audiobookshelf }
               - { title: Pinchflat,   url: https://pinchflat.home.almofleh.dev, check-url: http://pinchflat:8945/healthcheck,    icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/pinchflat.png }
               - { title: MeTube,      url: https://metube.home.almofleh.dev, check-url: http://metube:8081/,                    icon: di:metube }
               - { title: subfill,     url: https://subfill.home.almofleh.dev, check-url: http://subfill:8080/healthz,            icon: di:bazarr }
