@@ -29,6 +29,7 @@ import hmac
 import html
 import os
 import secrets
+import signal
 import sys
 import time
 import urllib.parse
@@ -293,6 +294,9 @@ def main():
         pw = sys.argv[2] if len(sys.argv) > 2 else sys.stdin.readline().rstrip(os.linesep)
         print(hash_password(pw))
         return
+    # As a container's first process it gets no default action for SIGTERM, so
+    # without this every `docker stop` waits 10 seconds and then kills it.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     SECRET = load_secret()
     print("glances-login listening on :" + str(PORT) + " users=" + str(len(load_users())), flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
