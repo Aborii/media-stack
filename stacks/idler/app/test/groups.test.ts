@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Container } from '../src/docker.ts';
 import { groupContainers } from '../src/groups.ts';
+import type { App } from '../src/plan.ts';
 
 // The mini's own stacks, as of December 2026: name, dependencies (services),
 // published port. The service is the name unless given.
@@ -35,6 +36,23 @@ test('a shared container joins no group and links none', () => {
   // Its own script starts and stops paperless-gpt; Docker itself uses registry.
   assert.deepEqual(shown(stack('paperless', [['paperless', ['paperless-tika'], 8000], ['paperless-tika'], ['paperless-gpt', ['paperless']]])), ['paperless paperless-tika', 'paperless-gpt']);
   assert.deepEqual(shown(stack('registry', [['registry', [], 5001], ['registry-ui', ['registry'], 5002]])), ['registry', 'registry-ui']);
+});
+
+test('review: a helper named and linked to nothing is placed by hand', () => {
+  assert.deepEqual(shown(stack('vpn', [['gluetun'], ['qbittorrent', ['gluetun']], ['qbit-port-sync', ['gluetun']]])), ['gluetun', 'qbittorrent qbit-port-sync']);
+});
+
+const saved = (id: string, members: string[]): App => ({ id, project: 'tools', workingDir: '/s/tools', configFiles: [], idle: '1h', addresses: [], enabledAt: 0, members: members.map((m) => ({ container: m, service: m, restartAlways: false })) });
+
+test('review: a saved app whose first container is gone is still one group', () => {
+  const g = groupContainers(stack('tools', [['firefox-login'], ['firefox-web', ['firefox-login']], ['searxng'], ['omnitools']]), [saved('firefox', ['firefox', 'searxng', 'omnitools', 'firefox-web'])]);
+  assert.equal(g.length, 1);
+  assert.equal(g[0].id, 'firefox');
+});
+
+test('two saved apps that belong together stay two, and every container shows once', () => {
+  const g = groupContainers(stack('tools', [['firefox'], ['firefox-login'], ['firefox-web', ['firefox-login']]]), [saved('firefox', ['firefox']), saved('firefox-web', ['firefox-web'])]);
+  assert.deepEqual(g.map((x) => [x.id, x.members.join(' '), x.app?.id ?? null]), [['firefox', 'firefox', 'firefox'], ['firefox-login', 'firefox-login', null], ['firefox-web', 'firefox-web', 'firefox-web']]);
 });
 
 test('two checkouts of a stack, and containers outside compose, are never joined', () => {

@@ -369,7 +369,7 @@ async function enableDialog(name) {
     '<fieldset><legend>Sleep together</legend>' + members + '</fieldset>' +
     '<fieldset><legend>Wake it when someone opens</legend>' + addrs + '</fieldset>' +
     '<label class="opt" style="align-items:center">Sleep after ' + idleSelect(name === 'firefox' ? '4h' : p.idle) + ' with nothing happening</label>' +
-    '<ul class="notes"><li>The containers that change restart once.</li><li>The settings go in a <code>compose.override.yaml</code> beside the stack\\'s compose file, so a later <code>docker compose up</code> keeps them.</li></ul>' +
+    '<ul class="notes"><li>The containers that change restart once.</li><li>While it sleeps, any port not ticked above does not answer.</li><li>The settings go in a <code>compose.override.yaml</code> beside the stack\\'s compose file, so a later <code>docker compose up</code> keeps them.</li></ul>' +
     '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Let it sleep</button></div>',
     async (d) => {
       const members = [...d.querySelectorAll('input[name=m]:checked')].map((i) => i.value);
@@ -390,7 +390,7 @@ function includeDialog(id) {
   const g = S.groups.find((x) => x.app === id);
   showDialog('<h3>Let all of ' + esc(id) + ' sleep together?</h3>' +
     '<p>' + esc(g.missing.join(', ')) + ' will stop and start with ' + esc(id) + ' from now on.</p>' +
-    '<ul class="notes"><li>They restart once, and ' + esc(id) + ' is woken if it is asleep.</li><li>While it sleeps, only its home address and this page wake it. Its other ports do not answer.</li></ul>' +
+    '<ul class="notes"><li>They restart once, and ' + esc(id) + ' is woken if it is asleep.</li><li>While it sleeps, only the addresses set for it and this page wake it. Any other port of theirs does not answer.</li></ul>' +
     '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Include them</button></div>',
     () => api('/api/include', { app: id }));
 }

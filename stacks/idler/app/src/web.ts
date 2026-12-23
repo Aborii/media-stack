@@ -200,7 +200,7 @@ export function makeStatusHandler(m: Manager): (req: IncomingMessage, res: Serve
       const ok = await m.sablierHealthy();
       return send(res, ok ? 200 : 503, ok ? 'sablier ok\n' : 'sablier does not answer: sleeping apps cannot wake\n');
     }
-    const s = m.statusOf(match[1]);
+    const s = m.appStatus(match[1]);
     return send(res, s.code, `${s.text}\n`);
   };
 }

@@ -144,7 +144,7 @@ export class Manager {
         id: g.id,
         members: g.members,
         app: g.app?.id ?? null,
-        missing: g.app ? g.members.filter((n) => !has.has(n)) : [],
+        missing: g.app ? g.members.filter((n) => !has.has(n) && !this.lockOf(byName.get(n)!)) : [],
         locked: blocked ? (blocked.n !== g.members[0] ? `Its container ${blocked.n} cannot sleep. ${blocked.why}` : blocked.why) : null,
       };
     });
@@ -728,6 +728,16 @@ export class Manager {
     const dir = path.join(this.deps.dataDir, 'caddy');
     writeAtomic(path.join(dir, 'names.caddy'), files.names);
     writeAtomic(path.join(dir, 'sites.caddy'), files.sites);
+  }
+
+  // What the dashboard and Uptime Kuma ask. For an app it answers for all its
+  // containers: Firefox running behind a dead front door is down.
+  appStatus(name: string): { code: number; text: string } {
+    for (const m of this.state.apps[name]?.members ?? []) {
+      const s = this.statusOf(m.container);
+      if (s.code !== 200) return { code: 503, text: m.container === name ? s.text : `${m.container}: ${s.text}` };
+    }
+    return this.statusOf(name);
   }
 
   // What the page shows for one container.

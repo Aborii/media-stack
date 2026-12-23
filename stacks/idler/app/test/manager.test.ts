@@ -828,10 +828,14 @@ test('group: the preview offers the whole app and its address, from any of its c
 
 test('group: an app set to sleep before its helpers were known says which are left out, and includes them', async () => {
   const { t, docker, m } = setup(FIREFOX);
+  // Set to sleep while its helpers did not exist yet.
+  const helpers = ALL.slice(1).map((c) => [c, docker.containers.get(c)!] as const);
+  for (const [c] of helpers) docker.containers.delete(c);
   await m.refresh();
-  m.enable({ container: 'firefox', members: [], addresses: ['name:firefox'], idle: '4h' });
+  m.enable({ container: 'firefox', members: [], addresses: [], idle: '4h' });
   await m.idle();
-  m.state.apps.firefox.members = m.state.apps.firefox.members.slice(0, 1);
+  for (const [c, x] of helpers) docker.containers.set(c, x);
+  await m.refresh();
   m.state.apps.firefox.pageOnly = true;
   assert.deepEqual(m.groupOf('firefox')!.missing, ['firefox-login', 'firefox-web']);
   assert.deepEqual(m.groupOf('firefox-web')!.id, 'firefox', 'still shown with its app');
@@ -855,4 +859,46 @@ test('group: one locked member locks the whole app', async () => {
   assert.match(m.groupOf('euro-office')!.locked!, /backup/);
   const r = m.enable({ container: 'euro-office', members: [], addresses: [], idle: '1h' });
   assert.ok('problem' in r && /backup/.test(r.problem));
+});
+
+test('review: the status of an app counts its helpers', async () => {
+  const { docker, m } = setup(FIREFOX);
+  await m.refresh();
+  m.enable({ container: 'firefox', members: [], addresses: [], idle: '1h' });
+  await m.idle();
+  assert.equal(m.appStatus('firefox').code, 200);
+  Object.assign(docker.containers.get('firefox-web')!, { state: 'exited', exitCode: 1 });
+  await m.refresh();
+  assert.deepEqual(m.appStatus('firefox'), { code: 503, text: 'firefox-web: exited (exit 1)' });
+  assert.equal(m.statusOf('firefox').code, 200, 'the page still shows each container as it is');
+  for (const c of ALL) Object.assign(docker.containers.get(c)!, { state: 'exited', exitCode: 143 });
+  await m.refresh();
+  assert.deepEqual(m.appStatus('firefox'), { code: 200, text: 'asleep' });
+  assert.equal(m.appStatus('nope').code, 404);
+});
+
+test('review: a locked helper is not offered to include', async () => {
+  const { m } = setup([{ name: 'opencloud', service: 'opencloud', dependsOn: ['euro-office'] }, { name: 'euro-office', service: 'euro-office' }]);
+  await m.refresh();
+  m.state.apps['euro-office'] = { id: 'euro-office', project: 'tools', workingDir: '/x', configFiles: [], members: [{ container: 'euro-office', service: 'euro-office', restartAlways: false }], idle: '1h', addresses: [], enabledAt: 0 };
+  assert.deepEqual(m.groupOf('euro-office')!.missing, []);
+});
+
+test('group: an include that fails puts everything back', async () => {
+  const { t, docker, m } = setup(FIREFOX);
+  // Set to sleep while its helpers did not exist yet.
+  const helpers = ALL.slice(1).map((c) => [c, docker.containers.get(c)!] as const);
+  for (const [c] of helpers) docker.containers.delete(c);
+  await m.refresh();
+  m.enable({ container: 'firefox', members: [], addresses: [], idle: '4h' });
+  await m.idle();
+  for (const [c, x] of helpers) docker.containers.set(c, x);
+  await m.refresh();
+  docker.failCompose = true;
+  const r = m.include('firefox');
+  await m.idle();
+  assert.ok('job' in r);
+  assert.equal(r.job.status, 'failed');
+  assert.deepEqual(m.state.apps.firefox.members.map((x) => x.container), ['firefox']);
+  assert.doesNotMatch(readFileSync(path.join(t.workingDir, 'compose.override.yaml'), 'utf8'), /firefox-web/);
 });

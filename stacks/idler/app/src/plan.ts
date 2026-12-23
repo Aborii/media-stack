@@ -69,6 +69,11 @@ const LOCKED: Record<string, string> = {
   immich_server: 'is stopped and started by the nightly Immich backup',
   immich_postgres: 'is dumped by the nightly Immich backup',
   opencloud: 'is stopped and started by the nightly OpenCloud backup',
+  // Dumped while running; asleep, the backup would skip it without a word.
+  dawarich_db: 'is dumped by the nightly backup',
+  // Glance reads both all day, and its polls wake nothing.
+  glances: "feeds the dashboard's tiles",
+  'glances-cpu': "feeds the dashboard's tiles",
 };
 
 export function isLoopback(ip: string): boolean {
