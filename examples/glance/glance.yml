@@ -943,9 +943,7 @@ pages:
               - { title: SearXNG,     url: https://searxng.home.almofleh.dev, check-url: http://searxng:8080/healthz,             icon: di:searxng }
               - { title: changedetection, url: https://changedetection.home.almofleh.dev, check-url: http://changedetection:5000/,        icon: di:changedetection }
               - { title: OmniTools,   url: https://omnitools.home.almofleh.dev, check-url: http://omnitools:80/healthz,             icon: di:omni-tools }
-              # firefox-web is not on mediastack, so this checks its fallback port
-              # through the host, where the certificate is Caddy's own.
-              - { title: Firefox,     url: https://firefox.home.almofleh.dev, check-url: https://172.28.10.1:3011/login, allow-insecure: true, icon: di:firefox }
+              - { title: Firefox,     url: https://firefox.home.almofleh.dev, check-url: http://idler:8081/status/firefox, icon: di:firefox }
               # The idler page; the dot is whether Sablier answers, so a red one
               # means sleeping apps cannot wake.
               - { title: Idler,       url: https://idler.home.almofleh.dev, check-url: http://idler:8081/status/sablier, icon: mdi:sleep }

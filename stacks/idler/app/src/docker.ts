@@ -21,6 +21,7 @@ export type Container = {
   startedAt: number | null;
   finishedAt: number | null;
   restartCount: number;
+  dependsOn: string[]; // services, from compose's depends_on
 };
 
 type Inspect = {
@@ -68,6 +69,8 @@ export function parseInspect(raw: Inspect): Container {
     startedAt: time(raw.State.StartedAt),
     finishedAt: time(raw.State.FinishedAt),
     restartCount: raw.RestartCount ?? 0,
+    // "db:service_healthy:false,cache:service_started:false"
+    dependsOn: (labels['com.docker.compose.depends_on'] ?? '').split(',').map((d) => d.split(':')[0]).filter(Boolean),
   };
 }
 

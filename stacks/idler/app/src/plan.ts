@@ -69,6 +69,11 @@ const LOCKED: Record<string, string> = {
   immich_server: 'is stopped and started by the nightly Immich backup',
   immich_postgres: 'is dumped by the nightly Immich backup',
   opencloud: 'is stopped and started by the nightly OpenCloud backup',
+  // Dumped while running; asleep, the backup would skip it without a word.
+  dawarich_db: 'is dumped by the nightly backup',
+  // Glance reads both all day, and its polls wake nothing.
+  glances: "feeds the dashboard's tiles",
+  'glances-cpu': "feeds the dashboard's tiles",
 };
 
 export function isLoopback(ip: string): boolean {
@@ -138,12 +143,18 @@ export function overrideYaml(apps: App[], originalPorts: Record<string, string[]
     return s;
   };
   for (const app of apps) {
+    // Traffic counts as use only on the containers people reach. An app's
+    // chatter with its own database would keep it awake for good.
+    const reached = new Set(app.addresses.map((a) => a.owner).filter((o) => app.members.some((m) => m.container === o)));
+    if (reached.size === 0) reached.add(app.id);
     for (const m of app.members) {
       const s = svc(m.service);
       s.labels['sablier.enable'] = 'true';
       s.labels['sablier.group'] = app.id;
-      s.labels['sablier.activity.enable'] = 'true';
-      s.labels['sablier.activity.session-duration'] = app.idle;
+      if (reached.has(m.container)) {
+        s.labels['sablier.activity.enable'] = 'true';
+        s.labels['sablier.activity.session-duration'] = app.idle;
+      }
       // With `always`, Docker starts a sleeping container again whenever
       // the daemon restarts.
       if (m.restartAlways) s.restart = 'unless-stopped';

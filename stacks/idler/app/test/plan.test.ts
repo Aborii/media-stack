@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { parseHomeNames } from '../src/caddyfile.ts';
 import { parseInspect, parseSize, type Container } from '../src/docker.ts';
@@ -22,6 +23,7 @@ function container(over: Partial<Container> = {}): Container {
     startedAt: null,
     finishedAt: null,
     restartCount: 0,
+    dependsOn: [],
     ...over,
   };
 }
@@ -163,4 +165,26 @@ test('with Sablier down, a running app still answers: each address falls back to
   assert.match(both.names, /handle_errors 500 \{\n\t@idler_n1_down host stirling\.\{\$HOME_DOMAIN\}\n\thandle @idler_n1_down \{\n\t\treverse_proxy 127\.0\.0\.1:28090 \{/);
   assert.match(both.names, /@idler_n0_down host qbittorrent\.\{\$HOME_DOMAIN\}\n\thandle @idler_n0_down \{\n\t\treverse_proxy 127\.0\.0\.1:8200 \{\n\t\t\theader_up Host \{upstream_hostport\}/);
   assert.match(both.sites, /\thandle_errors 500 \{\n\t\treverse_proxy 127\.0\.0\.1:28090\n\t\}\n\}/);
+});
+
+test('review: every database the nightly backup dumps is locked, or its dump is skipped while it sleeps', () => {
+  const script = readFileSync(new URL('../../../../scripts/backup.sh', import.meta.url), 'utf8');
+  const dumped = [...script.matchAll(/^\s*dump_db\s+\S+\s+(\S+)/gm)].map((m) => m[1]);
+  assert.ok(dumped.includes('dawarich_db'), 'the script still names its databases this way');
+  for (const name of dumped) assert.ok(lockReason(container({ name }), false), `${name} is not locked`);
+});
+
+test('review: what feeds the dashboard\'s tiles is locked', () => {
+  for (const name of ['glances', 'glances-cpu']) assert.match(lockReason(container({ name }), false)!, /dashboard/);
+});
+
+test('only the container people reach counts as use, not the app talking to itself', () => {
+  const m = (c: string) => ({ container: c, service: c, restartAlways: false });
+  const tracked = (app: App) => [...overrideYaml([app], {})!.matchAll(/^ {2}"([^"]+)":\n {4}labels:\n(?: {6}.*\n)*? {6}"sablier\.activity\.enable": "true"/gm)].map((x) => x[1]);
+  const web = { kind: 'name' as const, key: 'name:firefox', name: 'firefox', owner: 'firefox-web', port: 3012, upstreamHost: false };
+  const app: App = { ...STIRLING, id: 'firefox', members: [m('firefox'), m('firefox-login'), m('firefox-web')], addresses: [web] };
+  assert.deepEqual(tracked(app), ['firefox-web']);
+  assert.equal(overrideYaml([app], {})!.match(/"sablier\.group": "firefox"/g)!.length, 3, 'they still sleep together');
+  assert.deepEqual(tracked({ ...app, addresses: [] }), ['firefox'], 'with no address, the app itself');
+  assert.deepEqual(tracked({ ...app, members: [m('firefox')] }), ['firefox'], 'and when the one that serves it is not a member');
 });

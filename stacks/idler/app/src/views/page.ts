@@ -70,7 +70,9 @@ h1{margin:0;font-size:22px;font-weight:650;letter-spacing:-.01em}
 .name{display:flex;align-items:center;gap:10px;min-width:0}
 .dot{width:9px;height:9px;border-radius:50%;flex:none;background:var(--faint)}
 .dot.awake{background:var(--green)} .dot.asleep{background:var(--purple)} .dot.starting{background:var(--amber);animation:pulse 1s ease-in-out infinite}
-.dot.bad{background:var(--red)}
+.dot.bad{background:var(--red)} .dot.partly{background:linear-gradient(90deg,var(--green) 50%,var(--purple) 50%)} .dot.off{background:var(--faint)}
+.parts{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:4px 14px;padding-left:19px;color:var(--faint);font-size:12px}
+.parts span{display:inline-flex;align-items:center;gap:6px} .parts .dot{width:6px;height:6px}
 @keyframes pulse{50%{opacity:.35}}
 .nm{min-width:0} .nm b{display:block;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nm small{display:block;color:var(--faint);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -163,6 +165,14 @@ function kind(c) {
   if (!c.app && c.state === 'exited' && (c.exitCode === 0 || c.exitCode === 143)) return 'off';
   return 'bad';
 }
+// One answer for an app and its helpers: any trouble shows, and half asleep
+// is neither awake nor asleep.
+function groupKind(list) {
+  const kinds = list.map(kind);
+  if (kinds.every((k) => k === kinds[0])) return kinds[0];
+  for (const k of ['bad', 'starting']) if (kinds.includes(k)) return k;
+  return 'partly';
+}
 function statusText(c) {
   const k = kind(c);
   if (k === 'asleep') return 'Asleep for ' + ago(c.since);
@@ -189,43 +199,54 @@ function render() {
 
   $('#filters').innerHTML = FILTERS.map(([k, t]) => '<button data-f="' + k + '" class="' + (k === filter ? 'on' : '') + '">' + t + '</button>').join('');
 
-  const maxMem = Math.max(1, ...S.containers.map((c) => c.memory || c.lastMemory || 0));
+  const byName = Object.fromEntries(S.containers.map((c) => [c.name, c]));
+  const sum = (list, f) => list.some((c) => f(c) != null) ? list.reduce((s, c) => s + (f(c) || 0), 0) : null;
+  const all = S.groups.map((g) => ({ ...g, list: g.members.map((n) => byName[n]).filter(Boolean) })).filter((g) => g.list.length);
+  const maxMem = Math.max(1, ...all.map((g) => sum(g.list, (c) => c.memory ?? c.lastMemory) || 0));
   const apps = Object.fromEntries(S.apps.map((a) => [a.id, a]));
-  const shown = S.containers.filter((c) => {
-    if (query && !(c.name + ' ' + (c.project || '')).toLowerCase().includes(query)) return false;
-    if (filter === 'sleeps') return !!c.app;
-    if (filter === 'asleep') return c.status === 'asleep';
-    if (filter === 'awake') return c.state === 'running';
-    if (filter === 'always') return !c.app;
+  const shown = all.filter((g) => {
+    if (query && !(g.members.join(' ') + ' ' + (g.list[0].project || '')).toLowerCase().includes(query)) return false;
+    if (filter === 'sleeps') return !!g.app;
+    if (filter === 'asleep') return g.list.some((c) => c.status === 'asleep');
+    if (filter === 'awake') return g.list.some((c) => c.state === 'running');
+    if (filter === 'always') return !g.app;
     return true;
   });
-  const groups = new Map();
-  for (const c of shown) { const g = c.project || 'not from compose'; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(c); }
-  if (!groups.size) { $('#list').innerHTML = '<p class="empty">Nothing matches.</p>'; return; }
+  const stacks = new Map();
+  for (const g of shown) { const s = g.list[0].project || 'not from compose'; if (!stacks.has(s)) stacks.set(s, []); stacks.get(s).push(g); }
+  if (!stacks.size) { $('#list').innerHTML = '<p class="empty">Nothing matches.</p>'; return; }
   let html = '';
-  for (const [g, list] of [...groups].sort((a, b) => a[0].localeCompare(b[0]))) {
-    const total = list.reduce((s, c) => s + (c.memory || 0), 0);
-    html += '<section class="stack"><h2>' + esc(g) + '<span>' + list.length + ' · ' + mb(total) + '</span></h2>';
-    for (const c of list) {
-      const k = kind(c), app = c.app ? apps[c.app] : null;
-      const m = c.memory ?? null, was = m == null ? c.lastMemory : null;
+  for (const [stack, groups] of [...stacks].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const total = groups.reduce((s, g) => s + (sum(g.list, (c) => c.memory) || 0), 0);
+    html += '<section class="stack"><h2>' + esc(stack) + '<span>' + groups.length + ' · ' + mb(total) + '</span></h2>';
+    for (const g of groups) {
+      const c = g.list[0], k = groupKind(g.list), app = g.app ? apps[g.app] : null;
+      const m = sum(g.list, (c) => c.memory), was = m == null ? sum(g.list, (c) => c.lastMemory) : null;
+      const up = g.list.filter((c) => c.state === 'running').length;
+      const status = k === 'partly' ? up + ' of ' + g.list.length + ' running' : statusText(g.list.find((c) => kind(c) === k));
       const pct = (100 * (m || was || 0) / maxMem).toFixed(1);
       let idle;
       if (app) idle = '<span class="pill sleeps" title="' + esc(app.addresses.map((a) => a.label).join(', ') || 'woken from this page') + '">Sleeps after ' + esc(IDLE_WORDS[app.idle] || app.idle) + '</span>';
-      else if (c.locked) idle = '<span class="pill locked" title="' + esc(c.locked) + '">Always on · locked</span>';
+      else if (g.locked) idle = '<span class="pill locked" title="' + esc(g.locked) + '">Always on · locked</span>';
       else idle = '<span class="pill">Always on</span>';
       html += '<div class="row" data-c="' + esc(c.name) + '">' +
-        '<div class="name"><span class="dot ' + k + '"></span><div class="nm"><b>' + esc(c.name) + '</b><small>' + statusText(c) + (app && app.id !== c.name ? ' · sleeps with ' + esc(app.id) : '') + '</small></div></div>' +
+        '<div class="name"><span class="dot ' + k + '"></span><div class="nm"><b>' + esc(c.name) + '</b><small>' + status + '</small></div></div>' +
         '<div class="mem">' + (m != null ? mb(m) : was != null ? '<span class="was">was ' + mb(was) + '</span>' : '<span class="was">–</span>') + '<div class="mbar"><i style="width:' + pct + '%"></i></div></div>' +
         '<div class="idle">' + idle + '</div>' +
         '<button class="more" aria-label="Actions for ' + esc(c.name) + '" data-more="' + esc(c.name) + '">⋯</button>';
-      if (!app && S.orphans.includes(c.name)) {
-        html += '<div class="problem"><span>It still has sleep settings from this page but no app owns them, so Sablier puts it to sleep and nothing wakes it.</span><button class="btn small" data-repair-stack="' + esc(c.name) + '">Repair</button></div>';
+      if (g.list.length > 1) {
+        html += '<div class="parts">' + g.list.map((x) => '<span title="' + statusText(x) + '"><i class="dot ' + kind(x) + '"></i>' + esc(x.name) + '</span>').join('') + '</div>';
       }
-      if (app && app.id === c.name && app.blocked) {
+      if (g.missing.length) {
+        html += '<div class="problem"><span>' + esc(g.missing.join(', ')) + (g.missing.length === 1 ? ' does' : ' do') + ' not sleep with ' + esc(app.id) + ' yet.</span><button class="btn small" data-include="' + esc(app.id) + '">Include ' + (g.missing.length === 1 ? 'it' : 'them') + '…</button></div>';
+      }
+      for (const o of g.list.filter((x) => !x.app && S.orphans.includes(x.name))) {
+        html += '<div class="problem"><span>' + esc(o.name) + ' still has sleep settings from this page but no app owns them, so Sablier puts it to sleep and nothing wakes it.</span><button class="btn small" data-repair-stack="' + esc(o.name) + '">Repair</button></div>';
+      }
+      if (app && app.blocked) {
         html += '<div class="problem"><span>' + esc(app.blocked) + '</span></div>';
       }
-      if (app && app.id === c.name && app.problems.length) {
+      if (app && app.problems.length) {
         html += '<div class="problem"><span>' + app.problems.map(esc).join(' ') + '</span><button class="btn small" data-repair="' + esc(app.id) + '">Repair</button></div>';
       }
       html += '</div>';
@@ -245,8 +266,8 @@ function renderJobs() {
 }
 
 // One list for the ⋯ button and the right-click, so the two never differ.
-function menuItems(c) {
-  const app = c.app ? S.apps.find((a) => a.id === c.app) : null;
+function menuItems(g) {
+  const app = g.app ? S.apps.find((a) => a.id === g.app) : null;
   const items = [];
   if (app) {
     const asleep = S.containers.filter((x) => app.members.includes(x.name)).every((x) => x.state !== 'running');
@@ -260,23 +281,23 @@ function menuItems(c) {
     for (const a of app.addresses) if (a.href) items.push(['Open ' + a.label, a.href]);
     items.push('-');
     items.push(['Keep always on…', () => offDialog(app), 'danger']);
-  } else if (c.locked) {
+  } else if (g.locked) {
     items.push(['Let it sleep when idle…', null]);
-    items.push({ note: c.locked });
+    items.push({ note: g.locked });
   } else {
-    items.push(['Let it sleep when idle…', () => enableDialog(c.name)]);
+    items.push(['Let it sleep when idle…', () => enableDialog(g.members[0])]);
   }
   return items;
 }
 
 function openMenu(name, x, y) {
-  const c = S.containers.find((k) => k.name === name);
-  if (!c) return;
+  const g = S.groups.find((x) => x.members.includes(name));
+  if (!g) return;
   menuFor = name;
   menuAt = Date.now();
   const menu = $('#menu');
   menu.innerHTML = '';
-  for (const it of menuItems(c)) {
+  for (const it of menuItems(g)) {
     if (it === '-') { menu.insertAdjacentHTML('beforeend', '<div class="sep"></div>'); continue; }
     if (it.note) { menu.insertAdjacentHTML('beforeend', '<div class="note">' + esc(it.note) + '</div>'); continue; }
     const [label, run, cls] = it;
@@ -325,8 +346,8 @@ async function enableDialog(name) {
   let p;
   try { p = await api('/api/preview?container=' + encodeURIComponent(name)); } catch (e) { return toast(e.message); }
   const memberRow = (c) => {
-    const mine = c.container === name, off = !mine && (c.locked || c.managedBy);
-    const why = mine ? 'this one' : c.locked ? c.locked : c.managedBy ? 'already sleeps with ' + c.managedBy : (c.memory ? 'uses ' + mb(c.memory) : '');
+    const mine = c.group, off = !mine && (c.locked || c.managedBy);
+    const why = mine ? (c.container === name ? 'this one' : 'part of ' + name) : c.locked ? c.locked : c.managedBy ? 'already sleeps with ' + c.managedBy : (c.memory ? 'uses ' + mb(c.memory) : '');
     return '<label class="opt' + (off ? ' off' : '') + '"><input type="checkbox" name="m" value="' + esc(c.container) + '"' + (mine ? ' checked disabled' : '') + (off ? ' disabled' : '') + '><span>' + esc(c.container) + '<small>' + esc(why) + '</small></span></label>';
   };
   const addrRow = (a) => {
@@ -334,10 +355,10 @@ async function enableDialog(name) {
     const help = a.kind === 'name' ? 'home address' + (a.owner !== name ? ', served by ' + a.owner : '') : 'old address; the proxy takes this port and ' + a.owner + ' moves to ' + a.backend + ' on this machine only';
     return '<label class="opt"><input type="checkbox" name="a" value="' + esc(a.key) + '"' + (a.selected ? ' checked' : '') + '><span>' + esc(label) + '<small>' + esc(help) + '</small></span></label>';
   };
-  const self = p.candidates.filter((c) => c.container === name);
-  const others = p.candidates.filter((c) => c.container !== name);
-  const ownA = p.addresses.filter((a) => a.owner === name || a.selected);
-  const otherA = p.addresses.filter((a) => !(a.owner === name || a.selected));
+  const self = p.candidates.filter((c) => c.group);
+  const others = p.candidates.filter((c) => !c.group);
+  const ownA = p.addresses.filter((a) => a.selected);
+  const otherA = p.addresses.filter((a) => !a.selected);
   const more = (title, rows) => rows.length ? '<details><summary>' + title + ' (' + rows.length + ')</summary>' + rows.join('') + '</details>' : '';
   const members = self.map(memberRow).join('') + more('Other containers in ' + esc(p.project || 'this stack') + ' that should sleep with it', others.map(memberRow));
   const addrs = (ownA.length ? ownA.map(addrRow).join('') : '<p>No web address of its own: only this page\\'s Wake now button wakes it, unless you tick one below.</p>') +
@@ -347,8 +368,8 @@ async function enableDialog(name) {
     '<p>After the idle time with no visits and no traffic, it stops and frees its memory. A visit to one of the addresses below starts it again, behind a "Starting…" page.</p>' +
     '<fieldset><legend>Sleep together</legend>' + members + '</fieldset>' +
     '<fieldset><legend>Wake it when someone opens</legend>' + addrs + '</fieldset>' +
-    '<label class="opt" style="align-items:center">Sleep after ' + idleSelect(name === 'firefox' || name === 'firefox-web' ? '4h' : p.idle) + ' with nothing happening</label>' +
-    '<ul class="notes"><li>The containers that change restart once.</li><li>The settings go in a <code>compose.override.yaml</code> beside the stack\\'s compose file, so a later <code>docker compose up</code> keeps them.</li></ul>' +
+    '<label class="opt" style="align-items:center">Sleep after ' + idleSelect(name === 'firefox' ? '4h' : p.idle) + ' with nothing happening</label>' +
+    '<ul class="notes"><li>The containers that change restart once.</li><li>While it sleeps, any port not ticked above does not answer.</li><li>The settings go in a <code>compose.override.yaml</code> beside the stack\\'s compose file, so a later <code>docker compose up</code> keeps them.</li></ul>' +
     '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Let it sleep</button></div>',
     async (d) => {
       const members = [...d.querySelectorAll('input[name=m]:checked')].map((i) => i.value);
@@ -363,6 +384,15 @@ function idleDialog(app) {
     '<ul class="notes"><li>' + esc(app.members.join(', ')) + ' restart' + (app.members.length === 1 ? 's' : '') + ' once to take the new time.</li></ul>' +
     '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Save</button></div>',
     (d) => api('/api/idle', { app: app.id, idle: d.querySelector('#idle').value }));
+}
+
+function includeDialog(id) {
+  const g = S.groups.find((x) => x.app === id);
+  showDialog('<h3>Let all of ' + esc(id) + ' sleep together?</h3>' +
+    '<p>' + esc(g.missing.join(', ')) + ' will stop and start with ' + esc(id) + ' from now on.</p>' +
+    '<ul class="notes"><li>They restart once, and ' + esc(id) + ' is woken if it is asleep.</li><li>While it sleeps, only the addresses set for it and this page wake it. Any other port of theirs does not answer.</li></ul>' +
+    '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Include them</button></div>',
+    () => api('/api/include', { app: id }));
 }
 
 function wakeDialog(app) {
@@ -391,6 +421,7 @@ document.addEventListener('click', (e) => {
   const more = t.closest('[data-more]');
   if (more) { e.stopPropagation(); const r = more.getBoundingClientRect(); return menuFor === more.dataset.more ? closeMenu() : openMenu(more.dataset.more, r.right - 220, r.bottom + 4); }
   if (t.closest('[data-f]')) { filter = t.closest('[data-f]').dataset.f; return render(); }
+  if (t.closest('[data-include]')) return includeDialog(t.closest('[data-include]').dataset.include);
   if (t.closest('[data-repair]')) return act('/api/repair', { app: t.closest('[data-repair]').dataset.repair });
   if (t.closest('[data-repair-stack]')) return act('/api/repair-stack', { container: t.closest('[data-repair-stack]').dataset.repairStack });
   if (t.closest('[data-dismiss]')) { dismissed.add(isNaN(+t.closest('[data-dismiss]').dataset.dismiss) ? t.closest('[data-dismiss]').dataset.dismiss : +t.closest('[data-dismiss]').dataset.dismiss); return renderJobs(); }

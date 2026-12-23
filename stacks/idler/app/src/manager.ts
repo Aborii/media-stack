@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseHomeNames, type HomeName } from './caddyfile.ts';
+import { groupContainers } from './groups.ts';
 import { listContainers, memoryUse, stopContainers, type Container } from './docker.ts';
 import {
   addressesOf,
@@ -52,7 +53,7 @@ export type Preview = {
   container: string;
   locked: string | null;
   project: string | null;
-  candidates: { container: string; memory: number | null; locked: string | null; managedBy: string | null }[];
+  candidates: { container: string; memory: number | null; locked: string | null; managedBy: string | null; group: boolean }[];
   addresses: (Address & { selected: boolean })[];
   members: string[];
   idle: string;
@@ -60,6 +61,8 @@ export type Preview = {
 
 // A stack is its folder, with the compose project and files it was started from.
 type Stack = { project: string; workingDir: string; configFiles: string[] };
+
+export type AppGroup = { id: string; members: string[]; app: string | null; missing: string[]; locked: string | null };
 
 export type EnableRequest = { container: string; members: string[]; addresses: string[]; idle: string };
 
@@ -127,6 +130,28 @@ export class Manager {
 
   appOf(container: string): App | null {
     return Object.values(this.state.apps).find((a) => a.members.some((m) => m.container === container)) ?? null;
+  }
+
+  // Every app with its helpers, asleep-able or not. `missing` are helpers an
+  // app set to sleep does not have yet: it was set before they were known, or
+  // the stack gained one since.
+  groups(): AppGroup[] {
+    const byName = this.byName();
+    return groupContainers(this.containers, this.apps()).map((g) => {
+      const has = new Set(g.app?.members.map((m) => m.container));
+      const blocked = g.members.map((n) => ({ n, why: this.lockOf(byName.get(n)!) })).find((x) => x.why);
+      return {
+        id: g.id,
+        members: g.members,
+        app: g.app?.id ?? null,
+        missing: g.app ? g.members.filter((n) => !has.has(n) && !this.lockOf(byName.get(n)!)) : [],
+        locked: blocked ? (blocked.n !== g.members[0] ? `Its container ${blocked.n} cannot sleep. ${blocked.why}` : blocked.why) : null,
+      };
+    });
+  }
+
+  groupOf(container: string): AppGroup | null {
+    return this.groups().find((g) => g.members.includes(container)) ?? null;
   }
 
   // ── reading ──────────────────────────────────────────────────────────────
@@ -288,32 +313,35 @@ export class Manager {
   }
 
   preview(name: string): Preview | null {
-    const c = this.byName().get(name);
-    if (!c) return null;
+    const group = this.groupOf(name);
+    const c = group && this.byName().get(group.members[0]);
+    if (!group || !c) return null;
+    const mine = new Set(group.members);
     const siblings = this.containers.filter((s) => s.project && s.project === c.project && s.workingDir === c.workingDir);
     const taken = this.takenPorts();
     const claimed = new Set(this.apps().flatMap((a) => a.addresses.map((x) => x.key)));
     for (const k of this.busy) if (k.startsWith('addr:')) claimed.add(k.slice(5));
-    const own = addressesOf(c, this.homeNames, taken);
-    const others = siblings.filter((s) => s.name !== c.name).flatMap((s) => (this.lockOf(s) ? [] : addressesOf(s, this.homeNames, taken)));
+    const own = siblings.filter((s) => mine.has(s.name)).flatMap((s) => addressesOf(s, this.homeNames, taken));
+    const others = siblings.filter((s) => !mine.has(s.name)).flatMap((s) => (this.lockOf(s) ? [] : addressesOf(s, this.homeNames, taken)));
     const addresses = [...own, ...others]
       .filter((a) => !claimed.has(a.key))
-      // With no address of its own, the app wakes through its own front
-      // door's name (firefox through firefox-web's "firefox"); the rest of the
-      // stack's addresses are offered, not ticked.
-      .map((a) => ({ ...a, selected: own.length ? own.includes(a) : a.kind === 'name' && (a.name === c.name || a.owner.startsWith(`${c.name}-`)) }));
+      // The app's own addresses, whichever of its containers serves them
+      // (firefox through firefox-web); the rest of the stack's are offered,
+      // not ticked.
+      .map((a) => ({ ...a, selected: own.includes(a) }));
     return {
       container: c.name,
-      locked: this.lockOf(c),
+      locked: group.locked,
       project: c.project,
       candidates: siblings.map((s) => ({
         container: s.name,
         memory: this.memory[s.name] ?? this.state.lastMemory[s.name] ?? null,
         locked: this.lockOf(s),
         managedBy: this.appOf(s.name)?.id ?? null,
+        group: mine.has(s.name),
       })),
       addresses,
-      members: [c.name],
+      members: group.members,
       idle: DEFAULT_IDLE,
     };
   }
@@ -357,7 +385,8 @@ export class Manager {
     if (!p) return { problem: `No container called ${req.container}.` };
     if (p.locked) return { problem: p.locked };
     if (!validIdle(req.idle)) return { problem: 'Pick an idle time from the list.' };
-    const members = [...new Set([req.container, ...req.members])];
+    // The whole app, however few of its containers were named.
+    const members = [...new Set([...p.members, ...req.members])];
     for (const m of members) {
       if (this.busy.has(m)) return { problem: `${m} already has a change waiting.` };
       const cand = p.candidates.find((x) => x.container === m);
@@ -373,10 +402,10 @@ export class Manager {
       addresses.push(plain as Address);
     }
     const byName = this.byName();
-    const c = byName.get(req.container)!;
+    const c = byName.get(p.container)!;
     return {
       app: {
-        id: req.container,
+        id: p.container,
         project: c.project!,
         workingDir: c.workingDir!,
         configFiles: withoutOverride(c.configFiles),
@@ -446,6 +475,30 @@ export class Manager {
       job: this.guarded(app.members.map((m) => m.container), `${id}: sleep after ${idle} idle`, (log) =>
         this.change(app, { ...this.state.apps, [id]: { ...this.state.apps[id], idle } }, log),
       ),
+    };
+  }
+
+  // Gives an app the helpers it was set to sleep without.
+  include(id: string): { problem: string } | { job: Job } {
+    const busy = this.busyApp(id);
+    if (busy) return busy;
+    const app = this.state.apps[id];
+    const gone = this.folderGone(app);
+    if (gone) return { problem: gone };
+    const missing = this.groups().find((g) => g.app === id)?.missing ?? [];
+    if (missing.length === 0) return { problem: `${id} already sleeps with all its containers.` };
+    const byName = this.byName();
+    for (const n of missing) {
+      if (this.busy.has(n)) return { problem: `${n} already has a change waiting.` };
+      const locked = this.lockOf(byName.get(n)!);
+      if (locked) return { problem: `${n}: ${locked}` };
+    }
+    const added = missing.map((n) => ({ container: n, service: byName.get(n)!.service!, restartAlways: byName.get(n)!.restart === 'always' }));
+    return {
+      job: this.guarded([...app.members.map((m) => m.container), ...missing], `${missing.join(', ')}: sleep with ${id}`, (log) => {
+        const now = this.state.apps[id];
+        return this.change(app, { ...this.state.apps, [id]: { ...now, members: [...now.members, ...added] } }, log);
+      }),
     };
   }
 
@@ -675,6 +728,16 @@ export class Manager {
     const dir = path.join(this.deps.dataDir, 'caddy');
     writeAtomic(path.join(dir, 'names.caddy'), files.names);
     writeAtomic(path.join(dir, 'sites.caddy'), files.sites);
+  }
+
+  // What the dashboard and Uptime Kuma ask. For an app it answers for all its
+  // containers: Firefox running behind a dead front door is down.
+  appStatus(name: string): { code: number; text: string } {
+    for (const m of this.state.apps[name]?.members ?? []) {
+      const s = this.statusOf(m.container);
+      if (s.code !== 200) return { code: 503, text: m.container === name ? s.text : `${m.container}: ${s.text}` };
+    }
+    return this.statusOf(name);
   }
 
   // What the page shows for one container.

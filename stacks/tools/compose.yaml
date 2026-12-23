@@ -273,7 +273,9 @@ services:
 
   # A real Firefox on the mini, shown in a web page, so browsing from the
   # phone or the PC happens from the mini's own connection. Use
-  # https://firefox.home.almofleh.dev; the fallback is https://aboriis-mini:3011.
+  # https://firefox.home.almofleh.dev; the fallback is https://aboriis-mini:3011,
+  # which only answers while Firefox is awake: all three of its containers
+  # sleep together (stacks/idler).
   # Both go through firefox-web, below, which shows a sign-in page first.
   #
   # The profile in /config keeps every site signed in, so whoever gets past

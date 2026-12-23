@@ -38,6 +38,11 @@
 #      imports, and reloads home-proxy through its admin socket (nothing drops).
 # "Keep always on" undoes all three. The page's own data is apps.json there.
 #
+# An app and the helpers only it uses (its sign-in page, front door, database)
+# are one app on the page and sleep, wake and change together. app/src/groups.ts
+# reads them from the stack (depends_on, and names like firefox-web) and lists
+# the shared containers that never join one, such as the VPN.
+#
 # A container started by hand or by `docker compose up` is given a normal
 # session, so it sleeps after the idle time like any other.
 #
