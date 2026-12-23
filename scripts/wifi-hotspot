@@ -32,6 +32,7 @@ SCAN_WAIT=${SCAN_WAIT:-8}
 JOIN_WAIT=${JOIN_WAIT:-90}
 JOIN_DELAY=${JOIN_DELAY:-3}
 LOCK_WAIT=${LOCK_WAIT:-240}
+ADDR_WAIT=${ADDR_WAIT:-15}
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
 
 NET_FILE=$NET_DIR/05-wifi-hotspot.network
@@ -156,6 +157,26 @@ DNS=$ADDR
 EOF
 }
 
+# systemd-networkd re-reads its .network files and reconfigures every link
+# whose file is new, changed or removed (networkctl(1), "reload").
+# `systemctl reload` signals it (SIGHUP; the unit is Type=notify-reload)
+# instead of going through D-Bus like `networkctl reload`: on this mini the
+# bus came up after networkd at boot, networkd never took its bus name, and
+# every networkctl call failed, so the hotspot's address never appeared.
+reload_network() {
+  systemctl reload systemd-networkd
+}
+
+has_address() {
+  waited=0
+  while [ "$waited" -lt "$ADDR_WAIT" ]; do
+    ip -4 addr show dev "$IF" 2>/dev/null | grep -qF "inet $ADDR/" && return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
 start() {
   [ -e "$RUN_DIR/active" ] && { say "already running"; return 0; }
   write_ap_config || return 1
@@ -168,8 +189,14 @@ start() {
   touch "$RUN_DIR/active" || { say "cannot write $RUN_DIR"; return 1; }
   mark_firewall_stale
   systemctl stop "netplan-wpa-$IF.service"
-  networkctl reload
-  networkctl reconfigure "$IF"
+  reload_network
+  # Without its address the hotspot hands out nothing and the page cannot
+  # bind: a hotspot no phone can use. Checked, not assumed.
+  if ! has_address; then
+    say "the radio did not get $ADDR; going back to the saved networks"
+    stop
+    return 1
+  fi
   if ! systemctl start wifi-hotspot-ap.service; then
     say "the access point did not start; going back to the saved networks"
     stop
@@ -186,10 +213,9 @@ start() {
 stop() {
   systemctl stop wifi-hotspot-page.service wifi-hotspot-ap.service
   rm -f "$NET_FILE" "$RUN_DIR/ap.conf"
-  networkctl reload
+  reload_network
   ip -4 addr del "$ADDR/24" dev "$IF" 2>/dev/null
   systemctl start "netplan-wpa-$IF.service"
-  networkctl reconfigure "$IF"
   rm -f "$RUN_DIR/active"
   # The page's list of networks and its last error belong to this hotspot; a
   # later one scans afresh. join writes its own error after this.

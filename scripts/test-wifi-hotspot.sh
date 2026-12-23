@@ -19,7 +19,9 @@ setup() {
   stub ping       'echo "ping $*" >> "$LOG"; case "$*" in *1.1.1.1*) exit ${PING_INTERNET_RC:-${PING_RC:-1}} ;; esac; exit ${PING_RC:-1}'
   stub sleep      'exit 0'
   stub modprobe   'echo "modprobe $*" >> "$LOG"'
-  stub networkctl 'echo "networkctl $*" >> "$LOG"'
+  # As on the mini: networkd never took its D-Bus name, so every networkctl
+  # call fails. Only `systemctl reload systemd-networkd` (a signal) reloads.
+  stub networkctl 'echo "networkctl $*" >> "$LOG"; echo "Unit dbus-org.freedesktop.network1.service not found." >&2; exit 1'
   stub netplan    'echo "netplan $*" >> "$LOG"; exit ${NETPLAN_RC:-0}'
   stub systemctl  'echo "systemctl $*" >> "$LOG"
 case "$*" in
@@ -29,10 +31,19 @@ esac
 exit 0'
   stub iw         'case "$*" in *"station dump"*) i=0; while [ $i -lt ${STATIONS:-0} ]; do echo "Station aa:bb:cc:dd:ee:0$i (on wlan)"; i=$((i+1)); done ;; esac'
   stub ip         'echo "ip $*" >> "$LOG"
-case "$*" in *"route show default"*) gw=${DEFAULT_GW-192.168.70.1}; [ -n "$gw" ] && echo "default via $gw dev wlan proto dhcp" ;; esac
+case "$*" in
+  *"route show default"*) gw=${DEFAULT_GW-192.168.70.1}; [ -n "$gw" ] && echo "default via $gw dev wlan proto dhcp" ;;
+  *"addr show"*) [ -e "$T/addr" ] && echo "    inet 10.42.0.1/24 brd 10.42.0.255 scope global wlan" ;;
+esac
 exit 0'
+  # A networkd reload gives the radio the hotspot address while the hotspot's
+  # .network file is in place, and takes it away once it is gone.
   stub systemctl  'echo "systemctl $*" >> "$LOG"
 case "$*" in
+  "reload systemd-networkd")
+    [ -n "${NO_ADDR:-}" ] && exit 0
+    if [ -f "${NET_DIR:-/nonexistent}/05-wifi-hotspot.network" ]; then touch "$T/addr"; else rm -f "$T/addr"; fi
+    exit 0 ;;
   "start wifi-hotspot-ap.service") exit ${AP_RC:-0} ;;
   *"is-active wifi-hotspot-ap.service"*) exit ${AP_ACTIVE_RC:-0} ;;
   *is-enabled*) exit 0 ;;
@@ -44,12 +55,12 @@ exit 0'
 esac'
   # The hotspot as the watchdog sees it: logs, and answers known-visible.
   stub hotspot    'echo "hotspot $*" >> "$LOG"; [ "$1" = known-visible ] && exit ${KNOWN_RC:-1}; exit ${HOTSPOT_RC:-0}'
-  export PATH="$T/bin:$PATH"
+  export PATH="$T/bin:$PATH" T
   export RUN_DIR=$T/run STATE_DIR=$T/state HOTSPOT_DIR=$T/hs HOTSPOT=$T/bin/hotspot
   export IF=wlan SETTLE=0 SCAN_WAIT=0 JOIN_DELAY=0 NETPLAN_DIR=$T/netplan
   # Booted 100 s ago unless a test says otherwise, so no reboot is allowed.
   echo "100.00 200.00" > "$T/uptime"; export UPTIME_FILE=$T/uptime
-  unset GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
+  unset NO_ADDR GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
 }
 
 teardown() { rm -rf "$T"; }
@@ -359,8 +370,22 @@ check "start: config readable by root only" test "$(stat -c %a "$T/hs/ap.conf")"
 check "start: address and DHCP server" grep -qx 'DHCPServer=yes' "$T/net/05-wifi-hotspot.network"
 check "start: hands out itself as DNS" grep -qx 'DNS=10.42.0.1' "$T/net/05-wifi-hotspot.network"
 check "start: firewall marked for re-run once back home" test -e "$T/hs/firewall-stale"
+check "start, D-Bus broken as on the mini: the radio still gets 10.42.0.1" test -e "$T/addr"
 : > "$T/log"; hotspot start
 check "start twice: second does nothing" not_logged "systemctl stop netplan-wpa"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; NO_ADDR=1 ADDR_WAIT=2 hotspot start; rc=$?
+check "address never comes: start fails" test "$rc" -ne 0
+check "address never comes: no access point nobody could use" not_logged "systemctl start wifi-hotspot-ap.service"
+check "address never comes: back to the saved networks" logged "systemctl start netplan-wpa-wlan.service"
+check "address never comes: not left marked active" test ! -e "$T/hs/active"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; hotspot start; hotspot stop
+check "stop: the hotspot address goes with the hotspot's network file" test ! -e "$T/addr"
 teardown
 
 setup; hs_env
