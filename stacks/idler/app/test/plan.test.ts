@@ -177,3 +177,14 @@ test('review: every database the nightly backup dumps is locked, or its dump is 
 test('review: what feeds the dashboard\'s tiles is locked', () => {
   for (const name of ['glances', 'glances-cpu']) assert.match(lockReason(container({ name }), false)!, /dashboard/);
 });
+
+test('only the container people reach counts as use, not the app talking to itself', () => {
+  const m = (c: string) => ({ container: c, service: c, restartAlways: false });
+  const tracked = (app: App) => [...overrideYaml([app], {})!.matchAll(/^ {2}"([^"]+)":\n {4}labels:\n(?: {6}.*\n)*? {6}"sablier\.activity\.enable": "true"/gm)].map((x) => x[1]);
+  const web = { kind: 'name' as const, key: 'name:firefox', name: 'firefox', owner: 'firefox-web', port: 3012, upstreamHost: false };
+  const app: App = { ...STIRLING, id: 'firefox', members: [m('firefox'), m('firefox-login'), m('firefox-web')], addresses: [web] };
+  assert.deepEqual(tracked(app), ['firefox-web']);
+  assert.equal(overrideYaml([app], {})!.match(/"sablier\.group": "firefox"/g)!.length, 3, 'they still sleep together');
+  assert.deepEqual(tracked({ ...app, addresses: [] }), ['firefox'], 'with no address, the app itself');
+  assert.deepEqual(tracked({ ...app, members: [m('firefox')] }), ['firefox'], 'and when the one that serves it is not a member');
+});
