@@ -100,6 +100,7 @@ test('actions need the X-Idler header and a JSON object, and answer with a job o
     assert.equal(state.apps[0].pageOnly, true);
     assert.equal((await post('/api/sleep', { app: 'nope' })).status, 409);
     assert.equal((await post('/api/nothing', {})).status, 404);
+    assert.equal((await post('/api/include', { app: 'stirling-pdf' })).status, 409, 'it has no helpers to include');
     assert.equal((await call(`${s.base}/api/wake`, { method: 'PUT', headers: { cookie: 's=ok' } })).status, 405);
     await m.idle();
   } finally {

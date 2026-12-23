@@ -22,6 +22,7 @@ function container(over: Partial<Container> = {}): Container {
     startedAt: null,
     finishedAt: null,
     restartCount: 0,
+    dependsOn: [],
     ...over,
   };
 }

@@ -10,6 +10,7 @@ export type FakeContainer = {
   name: string;
   project?: string;
   service?: string;
+  dependsOn?: string[];
   workingDir?: string;
   configFiles?: string[];
   state?: string;
@@ -43,6 +44,7 @@ function inspectOf(c: FakeContainer): unknown {
   if (c.project) {
     labels['com.docker.compose.project'] = c.project;
     labels['com.docker.compose.service'] = c.service ?? c.name;
+    if (c.dependsOn) labels['com.docker.compose.depends_on'] = c.dependsOn.map((d) => `${d}:service_started:false`).join(',');
     labels['com.docker.compose.project.working_dir'] = c.workingDir ?? '';
     labels['com.docker.compose.project.config_files'] = (c.configFiles ?? []).join(',');
   }

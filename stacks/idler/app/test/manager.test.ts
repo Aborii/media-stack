@@ -786,3 +786,73 @@ test('page only: a proxy that refuses the files leaves the app as it was', async
   assert.ok(!m.state.apps['stirling-pdf'].pageOnly);
   assert.match(readFileSync(path.join(t.dataDir, 'caddy', 'names.caddy'), 'utf8'), /import wake/);
 });
+
+// ── an app and its helpers ─────────────────────────────────────────────────
+
+const FIREFOX: FakeContainer[] = [
+  { name: 'firefox', service: 'firefox', memory: 500 * 1024 ** 2 },
+  { name: 'firefox-login', service: 'firefox-login' },
+  { name: 'firefox-web', service: 'firefox-web', dependsOn: ['firefox-login'], ports: [{ hostIp: '127.0.0.1', hostPort: 3012, target: 80 }, { hostIp: '', hostPort: 3011, target: 443 }] },
+];
+const ALL = ['firefox', 'firefox-login', 'firefox-web'];
+
+test('group: letting any one of them sleep takes them all, and every action is for all', async () => {
+  const { docker, m } = setup(FIREFOX);
+  await m.refresh();
+  // Asked from a helper, with no other member named.
+  const r = m.enable({ container: 'firefox-login', members: [], addresses: ['name:firefox'], idle: '4h' });
+  assert.ok('job' in r, JSON.stringify(r));
+  await m.idle();
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  assert.deepEqual(m.apps().map((a) => [a.id, a.members.map((x) => x.container)]), [['firefox', ALL]]);
+  for (const c of ALL) assert.equal(docker.containers.get(c)!.labels!['sablier.group'], 'firefox', c);
+  m.sleepNow('firefox');
+  await m.idle();
+  for (const c of ALL) assert.equal(docker.containers.get(c)!.state, 'exited', c);
+  assert.equal(docker.containers.get('stirling-pdf')!.state ?? 'running', 'running', 'its neighbours in the stack stay');
+  m.disable('firefox');
+  await m.idle();
+  for (const c of ALL) assert.equal(docker.containers.get(c)!.labels!['sablier.group'], undefined, c);
+});
+
+test('group: the preview offers the whole app and its address, from any of its containers', async () => {
+  const { m } = setup(FIREFOX);
+  await m.refresh();
+  for (const c of ALL) {
+    const p = m.preview(c)!;
+    assert.equal(p.container, 'firefox');
+    assert.deepEqual(p.members, ALL);
+    assert.deepEqual(p.addresses.filter((a) => a.selected).map((a) => a.key), ['name:firefox']);
+  }
+});
+
+test('group: an app set to sleep before its helpers were known says which are left out, and includes them', async () => {
+  const { t, docker, m } = setup(FIREFOX);
+  await m.refresh();
+  m.enable({ container: 'firefox', members: [], addresses: ['name:firefox'], idle: '4h' });
+  await m.idle();
+  m.state.apps.firefox.members = m.state.apps.firefox.members.slice(0, 1);
+  m.state.apps.firefox.pageOnly = true;
+  assert.deepEqual(m.groupOf('firefox')!.missing, ['firefox-login', 'firefox-web']);
+  assert.deepEqual(m.groupOf('firefox-web')!.id, 'firefox', 'still shown with its app');
+  const r = m.include('firefox');
+  assert.ok('job' in r, JSON.stringify(r));
+  assert.ok('problem' in m.include('firefox'), 'held while the change waits');
+  await m.idle();
+  assert.equal(r.job.status, 'done', r.job.log.join('\n'));
+  assert.deepEqual(m.state.apps.firefox.members.map((x) => x.container), ALL);
+  assert.equal(m.state.apps.firefox.pageOnly, true, 'its other settings stay');
+  assert.equal(m.state.apps.firefox.idle, '4h');
+  assert.match(readFileSync(path.join(t.workingDir, 'compose.override.yaml'), 'utf8'), /"firefox-login":/);
+  assert.equal(docker.containers.get('firefox-web')!.labels!['sablier.group'], 'firefox');
+  assert.ok('problem' in m.include('firefox'), 'nothing left to include');
+  assert.ok('problem' in m.include('nope'));
+});
+
+test('group: one locked member locks the whole app', async () => {
+  const { m } = setup([{ name: 'opencloud', service: 'opencloud', dependsOn: ['euro-office'] }, { name: 'euro-office', service: 'euro-office' }]);
+  await m.refresh();
+  assert.match(m.groupOf('euro-office')!.locked!, /backup/);
+  const r = m.enable({ container: 'euro-office', members: [], addresses: [], idle: '1h' });
+  assert.ok('problem' in r && /backup/.test(r.problem));
+});

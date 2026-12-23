@@ -76,6 +76,7 @@ export function stateJson(deps: WebDeps): Record<string, unknown> {
     saving,
     idleChoices: IDLE_CHOICES,
     containers,
+    groups: m.groups(),
     apps: apps.map((a) => ({
       id: a.id,
       project: a.project,
@@ -179,6 +180,7 @@ export function makePageHandler(deps: WebDeps): (req: IncomingMessage, res: Serv
         return answer(res, m.wake(id, `${hours}h`));
       }
       if (p === '/api/sleep') return answer(res, m.sleepNow(id));
+      if (p === '/api/include') return answer(res, m.include(id));
       if (p === '/api/repair') return answer(res, m.repair(id));
       if (p === '/api/repair-stack') return answer(res, m.repairStack(String(body.container ?? '')));
       return sendJson(res, 404, { error: 'no such action' });
