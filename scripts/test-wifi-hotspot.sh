@@ -19,8 +19,8 @@ setup() {
   stub ping       'echo "ping $*" >> "$LOG"; case "$*" in *1.1.1.1*) exit ${PING_INTERNET_RC:-${PING_RC:-1}} ;; esac; exit ${PING_RC:-1}'
   stub sleep      'exit 0'
   stub modprobe   'echo "modprobe $*" >> "$LOG"'
-  # As on the mini: networkd never took its D-Bus name, so every networkctl
-  # call fails. Only `systemctl reload systemd-networkd` (a signal) reloads.
+  # As on the mini: networkd held no D-Bus name, so networkctl's reload and
+  # reconfigure fail. Only `systemctl reload systemd-networkd` (a signal) reloads.
   stub networkctl 'echo "networkctl $*" >> "$LOG"; echo "Unit dbus-org.freedesktop.network1.service not found." >&2; exit 1'
   stub netplan    'echo "netplan $*" >> "$LOG"; exit ${NETPLAN_RC:-0}'
   stub systemctl  'echo "systemctl $*" >> "$LOG"
@@ -40,10 +40,12 @@ exit 0'
   # .network file is in place, and takes it away once it is gone.
   stub systemctl  'echo "systemctl $*" >> "$LOG"
 case "$*" in
-  "reload systemd-networkd")
+  "reload systemd-networkd"|"restart systemd-networkd")
     [ -n "${NO_ADDR:-}" ] && exit 0
+    if [ "$1" = reload ] && [ -n "${RELOAD_FAILS:-}" ]; then exit 1; fi
     if [ -f "${NET_DIR:-/nonexistent}/05-wifi-hotspot.network" ]; then touch "$T/addr"; else rm -f "$T/addr"; fi
     exit 0 ;;
+  "restart media-stack-firewall.service") exit ${FW_RC:-0} ;;
   "start wifi-hotspot-ap.service") exit ${AP_RC:-0} ;;
   *"is-active wifi-hotspot-ap.service"*) exit ${AP_ACTIVE_RC:-0} ;;
   *is-enabled*) exit 0 ;;
@@ -60,7 +62,7 @@ esac'
   export IF=wlan SETTLE=0 SCAN_WAIT=0 JOIN_DELAY=0 NETPLAN_DIR=$T/netplan
   # Booted 100 s ago unless a test says otherwise, so no reboot is allowed.
   echo "100.00 200.00" > "$T/uptime"; export UPTIME_FILE=$T/uptime
-  unset NO_ADDR GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
+  unset NO_ADDR RELOAD_FAILS FW_RC GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
 }
 
 teardown() { rm -rf "$T"; }
@@ -386,6 +388,21 @@ teardown
 setup; hs_env
 printf 'longenough\n' > "$PASS_FILE"; hotspot start; hotspot stop
 check "stop: the hotspot address goes with the hotspot's network file" test ! -e "$T/addr"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; hotspot start; : > "$T/log"; RELOAD_FAILS=1 ADDR_WAIT=2 hotspot stop
+check "stop, reload does not take: networkd restarted" logged "systemctl restart systemd-networkd"
+check "stop, reload does not take: the hotspot settings are gone before the radio joins home" \
+  sh -c 'r=$(grep -n "restart systemd-networkd" "$1" | head -1 | cut -d: -f1); j=$(grep -n "start netplan-wpa-wlan" "$1" | head -1 | cut -d: -f1); [ -n "$r" ] && [ -n "$j" ] && [ "$r" -lt "$j" ]' _ "$T/log"
+check "stop, reload does not take: no hotspot address left" test ! -e "$T/addr"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; FW_RC=1 hotspot start; rc=$?
+check "firewall does not take the hotspot network: start fails" test "$rc" -ne 0
+check "firewall does not take the hotspot network: no page" not_logged "systemctl start wifi-hotspot-page.service"
+check "firewall does not take the hotspot network: back to the saved networks" test ! -e "$T/hs/active"
 teardown
 
 setup; hs_env

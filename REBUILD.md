@@ -240,11 +240,14 @@ with an uplink, so the Pi's finding does not apply.
   2.4 GHz channel 6; the card will not start an AP on 5 GHz under its
   regulatory rules) and a systemd-networkd file in `/run` that gives the radio
   `10.42.0.1/24` and a DHCP server. No hostapd or dnsmasq. networkd is told
-  with `systemctl reload systemd-networkd` (a signal), not `networkctl`,
-  which goes through D-Bus: when the bus comes up after networkd at boot,
-  networkd never takes its bus name and every `networkctl` call fails. The
-  hotspot checks that the radio really has `10.42.0.1` before it starts the
-  access point, and goes back to the saved networks if not.
+  with `systemctl reload systemd-networkd` (a signal), not `networkctl
+  reload`, which goes through D-Bus: after one boot networkd held no bus
+  name, and `networkctl`'s reload and reconfigure failed. The hotspot checks
+  that the radio really has `10.42.0.1` before it starts the access point,
+  and that the firewall took its network, and goes back to the saved
+  networks if not. Stopping checks the address is gone before the radio
+  joins home (restarting networkd if a reload did not take), so the
+  hotspot's DHCP server never comes back on the home network.
 - **What phones get.** `http://10.42.0.1:8099` lists every service by address
   and by name, and has a form to join a Wi-Fi. The names work too once the
   AdGuard rule below is in: Caddy's wildcard certificate is real, so browsers
