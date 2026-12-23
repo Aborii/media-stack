@@ -400,9 +400,9 @@ teardown
 
 setup; hs_env
 printf 'longenough\n' > "$PASS_FILE"; FW_RC=1 hotspot start; rc=$?
-check "firewall does not take the hotspot network: start fails" test "$rc" -ne 0
-check "firewall does not take the hotspot network: no page" not_logged "systemctl start wifi-hotspot-page.service"
-check "firewall does not take the hotspot network: back to the saved networks" test ! -e "$T/hs/active"
+check "firewall does not take the hotspot network: the hotspot stays up (ssh still gets in)" test -e "$T/hs/active"
+check "firewall does not take the hotspot network: says so" said "WARNING: the firewall did not take"
+check "firewall does not take the hotspot network: retried once a network answers" test -e "$T/hs/firewall-stale"
 teardown
 
 setup; hs_env

@@ -244,10 +244,11 @@ with an uplink, so the Pi's finding does not apply.
   reload`, which goes through D-Bus: after one boot networkd held no bus
   name, and `networkctl`'s reload and reconfigure failed. The hotspot checks
   that the radio really has `10.42.0.1` before it starts the access point,
-  and that the firewall took its network, and goes back to the saved
-  networks if not. Stopping checks the address is gone before the radio
-  joins home (restarting networkd if a reload did not take), so the
-  hotspot's DHCP server never comes back on the home network.
+  and goes back to the saved networks if not. A firewall that does not take
+  the hotspot's network only gets a warning: ssh still gets through, and
+  tearing the hotspot down would leave no way in. Stopping checks that
+  networkd dropped the hotspot's settings (restarting it if a reload did not
+  take), so the hotspot's DHCP server never comes back on the home network.
 - **What phones get.** `http://10.42.0.1:8099` lists every service by address
   and by name, and has a form to join a Wi-Fi. The names work too once the
   AdGuard rule below is in: Caddy's wildcard certificate is real, so browsers

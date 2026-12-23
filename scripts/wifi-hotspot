@@ -216,13 +216,12 @@ start() {
     stop
     return 1
   fi
-  # The firewall lets the hotspot in only once it has read 10.42.0.0/24 off
-  # the radio; without that, phones reach nothing, not even the page.
-  if ! reload_firewall; then
-    say "the firewall did not take the hotspot's network; going back to the saved networks"
-    stop
-    return 1
-  fi
+  # The firewall lets the page and the services in only once it has read
+  # 10.42.0.0/24 off the radio. If that fails the hotspot stays up anyway:
+  # DHCP and ssh still get through the old rules, and a hotspot that is torn
+  # down would leave no way in at all. firewall-stale stays set, so the
+  # watchdog runs the firewall again once a network answers.
+  reload_firewall || say "WARNING: the firewall did not take the hotspot's network; only ssh will get through"
   # The watchdog's 5-minute recheck counts from here, so a fresh hotspot stays
   # up long enough for a phone to find it.
   date +%s > "$RUN_DIR/last-recheck"
@@ -237,7 +236,8 @@ stop() {
   # home: if it kept them, joining would bring back 10.42.0.1 and a DHCP
   # server on the home network. A reload that did not take is followed by a
   # restart, which reads the files afresh (netplan apply falls back the same
-  # way).
+  # way); the client starts with that restart, which is safe because the
+  # restarted networkd no longer has the hotspot's file.
   if ! reload_network || ! lost_address; then
     say "networkd kept the hotspot settings; restarting it"
     systemctl restart systemd-networkd
