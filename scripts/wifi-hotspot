@@ -36,6 +36,7 @@ ADDR_WAIT=${ADDR_WAIT:-15}
 HOTSPOT_NET=${HOTSPOT_NET:-10.42.0.0/24}
 DNS_PORT=${HOTSPOT_DNS_PORT:-5300}
 PAGE_PORT=${HOTSPOT_PAGE_PORT:-8099}
+LISTEN_WAIT=${LISTEN_WAIT:-10}
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
 
 NET_FILE=$NET_DIR/05-wifi-hotspot.network
@@ -176,26 +177,48 @@ reload_network() {
 # sign-in check then opens the page by itself. Matched on the hotspot's
 # subnet as well as the radio, so a rule left behind by a crash touches no
 # home network, and it goes with the next stop or a reboot.
-portal_rules() {
+dns_rule() {
   iptables -t nat "$1" PREROUTING -i "$IF" -s "$HOTSPOT_NET" -p udp --dport 53 \
-    -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null &&
+    -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null
+}
+
+web_rule() {
   iptables -t nat "$1" PREROUTING -i "$IF" -s "$HOTSPOT_NET" -p tcp --dport 80 \
     -j REDIRECT --to-ports "$PAGE_PORT" 2>/dev/null
 }
 
 portal_off() {
   n=0
-  while portal_rules -D && [ "$n" -lt 10 ]; do n=$((n + 1)); done
-  # One of the pair may be left on its own: drop each one alone too.
-  while iptables -t nat -D PREROUTING -i "$IF" -s "$HOTSPOT_NET" -p udp --dport 53 \
-          -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null && [ "$n" -lt 20 ]; do n=$((n + 1)); done
-  while iptables -t nat -D PREROUTING -i "$IF" -s "$HOTSPOT_NET" -p tcp --dport 80 \
-          -j REDIRECT --to-ports "$PAGE_PORT" 2>/dev/null && [ "$n" -lt 30 ]; do n=$((n + 1)); done
+  while dns_rule -D && [ "$n" -lt 10 ]; do n=$((n + 1)); done
+  n=0
+  while web_rule -D && [ "$n" -lt 10 ]; do n=$((n + 1)); done
+}
+
+# The page is Type=simple, so `systemctl start` returns before it binds:
+# wait for the port itself. A redirect to a port nobody listens on would
+# black-hole every name (DNS) or every plain web page.
+listening() {
+  waited=0
+  while [ "$waited" -lt "$LISTEN_WAIT" ]; do
+    ss -H "-ln$1" "sport = :$2" 2>/dev/null | grep -qF "$ADDR:$2" && return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
 }
 
 portal_on() {
   portal_off
-  portal_rules -I || say "could not send the hotspot's DNS and web to the page; links by name may not work"
+  if listening u "$DNS_PORT"; then
+    dns_rule -I || say "could not send the hotspot's DNS to the page"
+  else
+    say "the page's DNS answerer is not listening; the hotspot's DNS stays with AdGuard"
+  fi
+  if listening t "$PAGE_PORT"; then
+    web_rule -I || say "could not send the hotspot's plain web to the page"
+  else
+    say "the page is not listening; plain web is not sent to it"
+  fi
 }
 
 address_is() {
@@ -257,7 +280,7 @@ start() {
   # up long enough for a phone to find it.
   date +%s > "$RUN_DIR/last-recheck"
   # The redirects send DNS and plain web to the page: without the page they
-  # would black-hole every name, so they go on only once it started.
+  # would black-hole every name, so each goes on only once its port listens.
   if systemctl start wifi-hotspot-page.service; then
     portal_on
   else

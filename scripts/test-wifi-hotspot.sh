@@ -23,6 +23,12 @@ setup() {
   # reconfigure fail. Only `systemctl reload systemd-networkd` (a signal) reloads.
   stub networkctl 'echo "networkctl $*" >> "$LOG"; echo "Unit dbus-org.freedesktop.network1.service not found." >&2; exit 1'
   stub netplan    'echo "netplan $*" >> "$LOG"; exit ${NETPLAN_RC:-0}'
+  # The page's listeners, unless a test says one is not up.
+  stub ss         'case "$*" in
+  *-lnu*) [ -z "${NO_DNS_LISTEN:-}" ] && echo "UNCONN 0 0 10.42.0.1:5300 0.0.0.0:*" ;;
+  *-lnt*) [ -z "${NO_WEB_LISTEN:-}" ] && echo "LISTEN 0 5 10.42.0.1:8099 0.0.0.0:*" ;;
+esac
+exit 0'
   # The nat rules as a list in $T/nat: -I adds one, -D removes one or fails.
   stub iptables   'echo "iptables $*" >> "$LOG"
 op=$3; shift 3; rule="$*"; touch "$T/nat"
@@ -71,7 +77,7 @@ esac'
   export IF=wlan SETTLE=0 SCAN_WAIT=0 JOIN_DELAY=0 NETPLAN_DIR=$T/netplan
   # Booted 100 s ago unless a test says otherwise, so no reboot is allowed.
   echo "100.00 200.00" > "$T/uptime"; export UPTIME_FILE=$T/uptime
-  unset NO_ADDR RELOAD_FAILS FW_RC PAGE_RC GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
+  unset NO_ADDR RELOAD_FAILS FW_RC PAGE_RC NO_DNS_LISTEN NO_WEB_LISTEN GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
 }
 
 teardown() { rm -rf "$T"; }
@@ -412,6 +418,20 @@ setup; hs_env
 printf 'longenough\n' > "$PASS_FILE"; PAGE_RC=1 hotspot start
 check "page did not start: no redirects, so DNS is not sent to a closed port" test ! -s "$T/nat"
 check "page did not start: the hotspot itself stays up" test -e "$T/hs/active"
+teardown
+
+# Type=simple: the start succeeds before the page binds. A port that never
+# listens gets no redirect.
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; NO_DNS_LISTEN=1 LISTEN_WAIT=1 hotspot start
+check "DNS answerer not listening: no DNS redirect" not_in_file '--dport 53' "$T/nat"
+check "DNS answerer not listening: plain web still goes to the page" grep -qF -- '--dport 80' "$T/nat"
+check "DNS answerer not listening: says so" said "DNS answerer is not listening"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; NO_WEB_LISTEN=1 LISTEN_WAIT=1 hotspot start
+check "page not listening: no web redirect" not_in_file '--dport 80' "$T/nat"
 teardown
 
 setup; hs_env
