@@ -66,6 +66,14 @@ services:
       - TZ=${TIMEZONE:?err}
     ports:
       - "${WEBUI_PORT_KAVITA:?err}:5000"
+    # Kavita sleeps when idle (stacks/idler). Without this, whoever wakes it
+    # is let in seconds before it can answer, and gets a 502.
+    healthcheck:
+      test: curl -fsS -m 3 -o /dev/null http://127.0.0.1:5000/api/health || exit 1
+      start_period: 120s
+      start_interval: 1s
+      timeout: 5s
+      interval: 30s
     networks:
       - mediastack
 
