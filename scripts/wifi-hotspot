@@ -308,9 +308,21 @@ join() {
 }
 
 mkdir -p "$RUN_DIR"
+# The watchdog holds the lock on fd 9 when it calls start or stop, and the
+# child inherits it. Run by hand (`sudo wifi-hotspot start`), take the lock
+# here: without it the watchdog's next minute saw the hotspot marked active
+# with no access point yet, took it for a drop, and stopped it under us.
+take_lock_unless_held() {
+  [ -e "/proc/$$/fd/9" ] && return 0
+  exec 9>"$RUN_DIR/lock"
+  flock -n 9 && return 0
+  say "waiting for the watchdog or a join to finish (up to $LOCK_WAIT s)"
+  flock -w "$LOCK_WAIT" 9 || { say "the watchdog or a join is busy; try again in a minute"; exit 1; }
+}
+
 case ${1:-} in
-  start) start ;;
-  stop) stop ;;
+  start) take_lock_unless_held; start ;;
+  stop) take_lock_unless_held; stop ;;
   join) join "${2:-}" ;;
   known-visible) known_visible ;;
   *) echo "usage: wifi-hotspot start|stop|join <file>|known-visible" >&2; exit 2 ;;
