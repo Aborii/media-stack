@@ -23,6 +23,14 @@ setup() {
   # reconfigure fail. Only `systemctl reload systemd-networkd` (a signal) reloads.
   stub networkctl 'echo "networkctl $*" >> "$LOG"; echo "Unit dbus-org.freedesktop.network1.service not found." >&2; exit 1'
   stub netplan    'echo "netplan $*" >> "$LOG"; exit ${NETPLAN_RC:-0}'
+  # The nat rules as a list in $T/nat: -I adds one, -D removes one or fails.
+  stub iptables   'echo "iptables $*" >> "$LOG"
+op=$3; shift 3; rule="$*"; touch "$T/nat"
+case $op in
+  -I) echo "$rule" >> "$T/nat" ;;
+  -D) n=$(grep -nxF -- "$rule" "$T/nat" | head -1 | cut -d: -f1); [ -n "$n" ] || exit 1; sed -i "${n}d" "$T/nat" ;;
+esac
+exit 0'
   stub systemctl  'echo "systemctl $*" >> "$LOG"
 case "$*" in
   "start wifi-hotspot-ap.service") exit ${AP_RC:-0} ;;
@@ -388,6 +396,29 @@ teardown
 setup; hs_env
 printf 'longenough\n' > "$PASS_FILE"; hotspot start; hotspot stop
 check "stop: the hotspot address goes with the hotspot's network file" test ! -e "$T/addr"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; hotspot start
+check "start: hotspot DNS goes to the page's answerer" \
+  grep -qxF -- 'PREROUTING -i wlan -s 10.42.0.0/24 -p udp --dport 53 -j REDIRECT --to-ports 5300' "$T/nat"
+check "start: hotspot plain web goes to the page" \
+  grep -qxF -- 'PREROUTING -i wlan -s 10.42.0.0/24 -p tcp --dport 80 -j REDIRECT --to-ports 8099' "$T/nat"
+check "start: each rule once" test "$(wc -l < "$T/nat")" = 2
+hotspot stop
+check "stop: both redirects gone" test ! -s "$T/nat"
+teardown
+
+setup; hs_env
+# Left behind twice over (a crash, then a start that added again): stop clears all.
+for i in 1 2; do
+  echo 'PREROUTING -i wlan -s 10.42.0.0/24 -p udp --dport 53 -j REDIRECT --to-ports 5300' >> "$T/nat"
+  echo 'PREROUTING -i wlan -s 10.42.0.0/24 -p tcp --dport 80 -j REDIRECT --to-ports 8099' >> "$T/nat"
+done
+echo 'PREROUTING -i wlan -s 10.42.0.0/24 -p udp --dport 53 -j REDIRECT --to-ports 5300' >> "$T/nat"
+echo 'PREROUTING -j DOCKER' >> "$T/nat"
+hotspot stop
+check "stop: every leftover redirect gone, other rules kept" test "$(cat "$T/nat")" = 'PREROUTING -j DOCKER'
 teardown
 
 # Run by hand while the watchdog (another process) holds the lock: wait, and

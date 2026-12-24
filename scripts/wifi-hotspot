@@ -33,6 +33,9 @@ JOIN_WAIT=${JOIN_WAIT:-90}
 JOIN_DELAY=${JOIN_DELAY:-3}
 LOCK_WAIT=${LOCK_WAIT:-240}
 ADDR_WAIT=${ADDR_WAIT:-15}
+HOTSPOT_NET=${HOTSPOT_NET:-10.42.0.0/24}
+DNS_PORT=${HOTSPOT_DNS_PORT:-5300}
+PAGE_PORT=${HOTSPOT_PAGE_PORT:-8099}
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
 
 NET_FILE=$NET_DIR/05-wifi-hotspot.network
@@ -167,6 +170,34 @@ reload_network() {
   systemctl reload systemd-networkd
 }
 
+# Hotspot phones' DNS goes to the page's own answerer (every name is $ADDR:
+# the home names reach Caddy, any other name lands on the page), and their
+# plain http to the page, which sends other hosts to itself: a phone's
+# sign-in check then opens the page by itself. Matched on the hotspot's
+# subnet as well as the radio, so a rule left behind by a crash touches no
+# home network, and it goes with the next stop or a reboot.
+portal_rules() {
+  iptables -t nat "$1" PREROUTING -i "$IF" -s "$HOTSPOT_NET" -p udp --dport 53 \
+    -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null &&
+  iptables -t nat "$1" PREROUTING -i "$IF" -s "$HOTSPOT_NET" -p tcp --dport 80 \
+    -j REDIRECT --to-ports "$PAGE_PORT" 2>/dev/null
+}
+
+portal_off() {
+  n=0
+  while portal_rules -D && [ "$n" -lt 10 ]; do n=$((n + 1)); done
+  # One of the pair may be left on its own: drop each one alone too.
+  while iptables -t nat -D PREROUTING -i "$IF" -s "$HOTSPOT_NET" -p udp --dport 53 \
+          -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null && [ "$n" -lt 20 ]; do n=$((n + 1)); done
+  while iptables -t nat -D PREROUTING -i "$IF" -s "$HOTSPOT_NET" -p tcp --dport 80 \
+          -j REDIRECT --to-ports "$PAGE_PORT" 2>/dev/null && [ "$n" -lt 30 ]; do n=$((n + 1)); done
+}
+
+portal_on() {
+  portal_off
+  portal_rules -I || say "could not send the hotspot's DNS and web to the page; links by name may not work"
+}
+
 address_is() {
   ip -4 addr show dev "$IF" 2>/dev/null | grep -qF "inet $ADDR/"
 }
@@ -226,10 +257,12 @@ start() {
   # up long enough for a phone to find it.
   date +%s > "$RUN_DIR/last-recheck"
   systemctl start wifi-hotspot-page.service || say "the setup page did not start"
+  portal_on
   say "running as $SSID at $ADDR"
 }
 
 stop() {
+  portal_off
   systemctl stop wifi-hotspot-page.service wifi-hotspot-ap.service
   rm -f "$NET_FILE" "$RUN_DIR/ap.conf"
   # networkd must really drop the hotspot's settings before the radio joins

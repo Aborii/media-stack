@@ -5,6 +5,8 @@
 
 import json
 import os
+import socket
+import struct
 import sys
 import tempfile
 import unittest
@@ -17,10 +19,17 @@ import yaml  # noqa: E402  (only the tests need it: the page never parses YAML)
 
 CADDY = """
 *.{$HOME_DOMAIN} {
+	# Sleeping apps' names, written by the idler page. First, so they win over
+	import /idler/names*.caddy
+
 	# Libraries
 	import app jellyfin 8096
+	# Automation and downloads
 	import app_upstream_host qbittorrent 8200
 	# import app old 1234 is a comment, not a service
+
+	# The dashboard's buttons call these from the browser (live.js).
+	import app backup 9101
 	reverse_proxy 127.0.0.1:80
 }
 """
@@ -33,11 +42,27 @@ LISTEN 0 4096 *:443 *:*
 
 
 class Services(unittest.TestCase):
-    def test_reads_every_app_line_and_glance(self):
+    def test_reads_every_app_line_and_glance_under_their_headings(self):
+        # A sentence of explanation is not a heading: backup stays under the
+        # heading before it.
         self.assertEqual(
             page.load_services(CADDY),
-            [("glance", 80), ("jellyfin", 8096), ("qbittorrent", 8200)],
+            [
+                ("Dashboard", "glance", 80),
+                ("Libraries", "jellyfin", 8096),
+                ("Automation and downloads", "qbittorrent", 8200),
+                ("Automation and downloads", "backup", 9101),
+            ],
         )
+
+    def test_real_caddyfile_every_service_has_a_heading(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stacks", "home-domain", "Caddyfile")
+        with open(path, encoding="utf-8") as f:
+            services = page.load_services(f.read())
+        names = [n for _, n, _ in services]
+        self.assertIn("jellyfin", names)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertNotIn("Other", {g for g, _, _ in services})
 
     def test_public_ports_skip_localhost_only(self):
         self.assertEqual(page.public_ports(SS), {8096, 80, 443})
@@ -131,18 +156,84 @@ class Render(unittest.TestCase):
         out = page.render_page([], set(), "d", [], "Could not join <b>x</b>")
         self.assertIn("Could not join &lt;b&gt;x&lt;/b&gt;", out)
 
-    def test_links_by_name_and_address(self):
-        out = page.render_page([("glance", 80), ("jellyfin", 8096), ("qbittorrent", 8200)],
-                               {80, 8096}, "home.example", [], "")
+    SERVICES = [("Dashboard", "glance", 80), ("Libraries", "jellyfin", 8096),
+                ("Automation", "qbittorrent", 8200)]
+
+    def test_links_by_name_first_and_address_when_open(self):
+        out = page.render_page(self.SERVICES, {80, 8096}, "home.example", [], "")
         self.assertIn('href="https://home.example/"', out)
         self.assertIn('href="https://jellyfin.home.example/"', out)
+        self.assertIn('href="https://qbittorrent.home.example/"', out)
         self.assertIn('href="http://10.42.0.1:8096/"', out)
-        self.assertIn('href="http://10.42.0.1/"', out)
         self.assertNotIn("10.42.0.1:8200", out)
-        self.assertIn("by name only", out)
+
+    def test_dashboard_never_by_address(self):
+        # Port 80 on the hotspot goes to the sign-in redirect, not to Glance.
+        out = page.render_page(self.SERVICES, {80, 8096}, "home.example", [], "")
+        self.assertNotIn('href="http://10.42.0.1/"', out)
+
+    def test_grouped_under_headings(self):
+        out = page.render_page(self.SERVICES, set(), "home.example", [], "")
+        self.assertLess(out.index(">Dashboard<"), out.index(">Libraries<"))
+        self.assertLess(out.index(">Libraries<"), out.index("jellyfin.home.example"))
+
+    def test_no_domain_address_links_only_for_open_ports(self):
+        out = page.render_page(self.SERVICES, {8096}, "", [], "")
+        self.assertIn('href="http://10.42.0.1:8096/"', out)
+        self.assertNotIn("qbittorrent", out)
+
+    def test_join_form_opens_when_there_is_an_error(self):
+        self.assertIn("<details class=\"card\" open>", page.render_page([], set(), "d", [], "Could not join X."))
+        self.assertIn("<details class=\"card\">", page.render_page([], set(), "d", [], ""))
 
     def test_read_scan_unique_sorted(self):
         self.assertEqual(page.read_scan("B\n\nA\nB\n  \n"), ["A", "B"])
+
+
+def dns_query(name, qtype=1, ident=0x1234, flags=0x0100):
+    q = struct.pack("!HHHHHH", ident, flags, 1, 0, 0, 0)
+    for label in name.split("."):
+        q += bytes([len(label)]) + label.encode()
+    return q + b"\x00" + struct.pack("!HH", qtype, 1)
+
+
+class Dns(unittest.TestCase):
+    def test_any_name_is_the_hotspot(self):
+        for name in ("jellyfin.home.almofleh.dev", "google.com", "connectivitycheck.gstatic.com"):
+            reply = page.dns_answer(dns_query(name))
+            ident, flags, qd, an = struct.unpack("!HHHH", reply[:8])
+            self.assertEqual((ident, qd, an), (0x1234, 1, 1), name)
+            self.assertTrue(flags & 0x8000)
+            self.assertEqual(flags & 0x000F, 0)
+            self.assertEqual(reply[-4:], socket.inet_aton("10.42.0.1"))
+
+    def test_question_echoed(self):
+        q = dns_query("google.com")
+        self.assertEqual(page.dns_answer(q)[12:len(q)], q[12:])
+
+    def test_ipv6_and_others_get_an_empty_success(self):
+        for qtype in (28, 65):
+            reply = page.dns_answer(dns_query("google.com", qtype))
+            _, flags, _, an = struct.unpack("!HHHH", reply[:8])
+            self.assertEqual((an, flags & 0x000F), (0, 0))
+
+    def test_garbage_is_ignored(self):
+        self.assertIsNone(page.dns_answer(b""))
+        self.assertIsNone(page.dns_answer(b"\x00" * 11))
+        self.assertIsNone(page.dns_answer(dns_query("a.b", flags=0x8000)))  # a reply, not a query
+        self.assertIsNone(page.dns_answer(dns_query("a.b")[:-3]))  # cut short
+        bad = struct.pack("!HHHHHH", 1, 0, 1, 0, 0, 0) + b"\xc0\x0c" + struct.pack("!HH", 1, 1)
+        self.assertIsNone(page.dns_answer(bad))  # a pointer in a question
+        endless = struct.pack("!HHHHHH", 1, 0, 1, 0, 0, 0) + b"\x3f" + b"a" * 20
+        self.assertIsNone(page.dns_answer(endless))
+
+
+class Redirect(unittest.TestCase):
+    def test_own_host(self):
+        self.assertTrue(page.own_host("10.42.0.1:8099"))
+        self.assertTrue(page.own_host("10.42.0.1"))
+        for other in ("connectivitycheck.gstatic.com", "google.com", "home.almofleh.dev", "", None):
+            self.assertFalse(page.own_host(other), other)
 
 
 class MayJoin(unittest.TestCase):
