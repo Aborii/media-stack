@@ -69,10 +69,5 @@ systemctl enable --now wifi-watchdog.timer
 note "watchdog installed and its timer enabled; the hotspot units are started by it only"
 
 echo
-echo "== by hand, once, in AdGuard (Filters -> Custom filtering rules) =="
-note "So the home names lead to the mini for phones on the hotspot only:"
-note "||${domain:-home.almofleh.dev}^\$dnsrewrite=NOERROR;A;10.42.0.1,client=10.42.0.0/24"
-
-echo
 echo "== state =="
 systemctl list-timers wifi-watchdog.timer --no-pager | head -2

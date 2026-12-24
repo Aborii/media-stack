@@ -249,11 +249,23 @@ with an uplink, so the Pi's finding does not apply.
   tearing the hotspot down would leave no way in. Stopping checks that
   networkd dropped the hotspot's settings (restarting it if a reload did not
   take), so the hotspot's DHCP server never comes back on the home network.
-- **What phones get.** `http://10.42.0.1:8099` lists every service by address
-  and by name, and has a form to join a Wi-Fi. The names work too once the
-  AdGuard rule below is in: Caddy's wildcard certificate is real, so browsers
-  trust it with no internet. Android sends traffic over mobile data when a
-  Wi-Fi has no internet: tap "stay connected" or turn mobile data off.
+- **What phones get.** `http://10.42.0.1:8099` lists every service by name,
+  grouped under the Caddyfile's own headings, with a search box and a form to
+  join a Wi-Fi; a service whose port is open to every address also gets a link
+  by address. The page answers the hotspot's DNS itself (port 53 from hotspot
+  phones is redirected to its port 5300; AdGuard keeps `*:53`): every name is
+  `10.42.0.1`. The home names reach Caddy, whose wildcard certificate is real,
+  so they work with no internet and wake sleeping apps. Any other name lands
+  on the page: port 80 is redirected to it too, and it sends other hosts to
+  itself, so Android's sign-in check opens the page by itself when a phone
+  joins. An `https://` address typed by hand for another site shows a
+  certificate warning instead; nothing can redirect those. The dashboard is
+  by name only, since port 80 goes to the page. Both redirects match the
+  hotspot's subnet as well as the radio, and go with each stop, and each goes
+  on only once its port on the page is listening. Android then treats the hotspot as a
+  sign-in network and may keep sending Chrome over mobile data: in the
+  sign-in window's menu choose "Use this network as is", or turn mobile data
+  off, or the home names may go out over mobile data and not reach the mini.
 - **Joining.** The form writes `/etc/netplan/70-joined-<id>.yaml` and runs
   `wifi-hotspot join`, which stops the hotspot and tries the network for 90
   seconds. If it cannot get online, the settings from before come back (a
@@ -291,13 +303,9 @@ Install, or reinstall after a change:
 sudo /home/aborii/media-stack/scripts/install-wifi-hotspot.sh
 ```
 
-It asks for the hotspot's password the first time. Then once, by hand, in
-AdGuard (Filters → Custom filtering rules), so the home names lead to the mini
-for phones on the hotspot and for nobody else:
-
-```text
-||home.almofleh.dev^$dnsrewrite=NOERROR;A;10.42.0.1,client=10.42.0.0/24
-```
+It asks for the hotspot's password the first time. No AdGuard rule is
+needed: the page answers the hotspot's DNS. One added earlier for
+`10.42.0.0/24` does no harm, and can be removed.
 
 Tests, with every system command stubbed (safe anywhere):
 

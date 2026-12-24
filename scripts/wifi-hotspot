@@ -33,6 +33,10 @@ JOIN_WAIT=${JOIN_WAIT:-90}
 JOIN_DELAY=${JOIN_DELAY:-3}
 LOCK_WAIT=${LOCK_WAIT:-240}
 ADDR_WAIT=${ADDR_WAIT:-15}
+HOTSPOT_NET=${HOTSPOT_NET:-10.42.0.0/24}
+DNS_PORT=${HOTSPOT_DNS_PORT:-5300}
+PAGE_PORT=${HOTSPOT_PAGE_PORT:-8099}
+LISTEN_WAIT=${LISTEN_WAIT:-10}
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
 
 NET_FILE=$NET_DIR/05-wifi-hotspot.network
@@ -167,6 +171,56 @@ reload_network() {
   systemctl reload systemd-networkd
 }
 
+# Hotspot phones' DNS goes to the page's own answerer (every name is $ADDR:
+# the home names reach Caddy, any other name lands on the page), and their
+# plain http to the page, which sends other hosts to itself: a phone's
+# sign-in check then opens the page by itself. Matched on the hotspot's
+# subnet as well as the radio, so a rule left behind by a crash touches no
+# home network, and it goes with the next stop or a reboot.
+dns_rule() {
+  iptables -t nat "$1" PREROUTING -i "$IF" -s "$HOTSPOT_NET" -p udp --dport 53 \
+    -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null
+}
+
+web_rule() {
+  iptables -t nat "$1" PREROUTING -i "$IF" -s "$HOTSPOT_NET" -p tcp --dport 80 \
+    -j REDIRECT --to-ports "$PAGE_PORT" 2>/dev/null
+}
+
+portal_off() {
+  n=0
+  while dns_rule -D && [ "$n" -lt 10 ]; do n=$((n + 1)); done
+  n=0
+  while web_rule -D && [ "$n" -lt 10 ]; do n=$((n + 1)); done
+}
+
+# The page is Type=simple, so `systemctl start` returns before it binds:
+# wait for the port itself. A redirect to a port nobody listens on would
+# black-hole every name (DNS) or every plain web page.
+listening() {
+  waited=0
+  while [ "$waited" -lt "$LISTEN_WAIT" ]; do
+    ss -H "-ln$1" "sport = :$2" 2>/dev/null | grep -qF "$ADDR:$2" && return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+portal_on() {
+  portal_off
+  if listening u "$DNS_PORT"; then
+    dns_rule -I || say "could not send the hotspot's DNS to the page"
+  else
+    say "the page's DNS answerer is not listening; the hotspot's DNS stays with AdGuard"
+  fi
+  if listening t "$PAGE_PORT"; then
+    web_rule -I || say "could not send the hotspot's plain web to the page"
+  else
+    say "the page is not listening; plain web is not sent to it"
+  fi
+}
+
 address_is() {
   ip -4 addr show dev "$IF" 2>/dev/null | grep -qF "inet $ADDR/"
 }
@@ -225,11 +279,18 @@ start() {
   # The watchdog's 5-minute recheck counts from here, so a fresh hotspot stays
   # up long enough for a phone to find it.
   date +%s > "$RUN_DIR/last-recheck"
-  systemctl start wifi-hotspot-page.service || say "the setup page did not start"
+  # The redirects send DNS and plain web to the page: without the page they
+  # would black-hole every name, so each goes on only once its port listens.
+  if systemctl start wifi-hotspot-page.service; then
+    portal_on
+  else
+    say "the setup page did not start; the hotspot's DNS stays with AdGuard"
+  fi
   say "running as $SSID at $ADDR"
 }
 
 stop() {
+  portal_off
   systemctl stop wifi-hotspot-page.service wifi-hotspot-ap.service
   rm -f "$NET_FILE" "$RUN_DIR/ap.conf"
   # networkd must really drop the hotspot's settings before the radio joins

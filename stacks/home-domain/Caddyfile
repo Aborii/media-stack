@@ -132,17 +132,20 @@
 	import app idler 3013
 	import app firefox 3012
 
+	# Passwords and files
 	# Each pins this name as its own address (VAULTWARDEN_DOMAIN, OpenCloud's
 	# OC_URL and the Euro-Office addresses), so the old ones stop signing in.
 	import app vault 8222
 	import app cloud 9200
 	import app office 8095
 
+	# Dashboard buttons
 	# The dashboard's buttons call these from the browser (live.js).
 	import app backup 9101
 	import app pcswitch 9102
 	import app vpnctl 9103
 
+	# Projects
 	# Projects on the mini that are not part of this repo.
 	#
 	# Coming Manager's page, opened over https, calls its API on its own origin
