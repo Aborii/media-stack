@@ -144,6 +144,14 @@ services:
       - ${FOLDER_FOR_DATA:?err}/searxng/config:/etc/searxng
       # Favicon cache only.
       - ${FOLDER_FOR_DATA:?err}/searxng/cache:/var/cache/searxng
+    # SearXNG sleeps when idle (stacks/idler). Without this, whoever wakes it
+    # is let in before it can answer, and gets a 502.
+    healthcheck:
+      test: wget -q -T 3 -O /dev/null http://127.0.0.1:8080/healthz || exit 1
+      start_period: 60s
+      start_interval: 1s
+      timeout: 5s
+      interval: 30s
     logging:
       driver: 'json-file'
       options:
