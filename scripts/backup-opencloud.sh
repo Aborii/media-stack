@@ -18,7 +18,8 @@
 # streams (nats/) are written separately; a copy taken while it runs can hold a
 # file whose metadata says something else, or a user database older than the
 # shares pointing into it. So: stop the one container, copy, check, start.
-# Euro-Office stays up; it only waits on OpenCloud for those seconds.
+# Euro-Office is left as it is, up or asleep; it only waits on OpenCloud for
+# those seconds.
 #
 # The search index is copied too. The docs say a restore without it has to be
 # re-indexed, and it is small.

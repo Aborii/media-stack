@@ -12,6 +12,7 @@ const manager = new Manager({
   dataDir: env('DATA_DIR', '/data'),
   homeCaddyfile: env('HOME_CADDYFILE', '/home/aborii/media-stack/stacks/home-domain/Caddyfile'),
   proxyContainer: env('PROXY_CONTAINER', 'home-proxy'),
+  homeDomain: env('HOME_DOMAIN', 'home.almofleh.dev'),
   sablierUrl: env('SABLIER_URL', 'http://sablier:10000').replace(/\/+$/, ''),
 });
 

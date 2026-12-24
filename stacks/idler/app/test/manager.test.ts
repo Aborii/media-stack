@@ -23,7 +23,7 @@ function setup(extra: FakeContainer[] = [], fetcher?: typeof fetch) {
     dataDir: t.dataDir,
     homeCaddyfile: t.caddyfile,
     proxyContainer: 'home-proxy',
-    sablierUrl: 'http://sablier:10000',
+    sablierUrl: 'http://sablier:10000', homeDomain: 'home.test',
     fetcher: fetcher ?? (async () => json({ ok: true })),
     now: () => (now += 1000),
     settleMs: 0,
@@ -268,7 +268,7 @@ test('review 1: two folders with the same project name stay apart', async () => 
     { name: 'scratch', project: 'tools', service: 'scratch', workingDir: wt, configFiles: [path.join(wt, 'compose.yaml')] },
     { name: 'home-proxy', networkMode: 'host' },
   ]);
-  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', fetcher: async () => new Response('OK'), settleMs: 0, sleep: async () => {} });
+  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', homeDomain: 'home.test', fetcher: async () => new Response('OK'), settleMs: 0, sleep: async () => {} });
   await m.refresh();
   m.enable(ENABLE);
   m.enable({ container: 'scratch', members: [], addresses: [], idle: '1h' });
@@ -415,7 +415,7 @@ test('review 10: a final reload that fails is retried, so the name follows the m
 test('review 11: a restart in the middle of a change is put right', async () => {
   const { t, docker, m } = setup();
   const restart = () =>
-    new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://sablier:10000', fetcher: async () => json({}), settleMs: 0, sleep: async () => {} });
+    new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://sablier:10000', homeDomain: 'home.test', fetcher: async () => json({}), settleMs: 0, sleep: async () => {} });
   await m.refresh();
   // Turning on, stopped after step 1: the proxy already names an app that was never saved.
   const planned = m.planEnable(ENABLE);
@@ -479,7 +479,7 @@ test('review 10: a proxy that refuses the files is asked again after a few minut
   const t = tempStack();
   const docker = fakeDocker([{ name: 'home-proxy', networkMode: 'host' }]);
   let now = 1_000_000;
-  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', fetcher: async () => json({}), now: () => now, settleMs: 0, sleep: async () => {} });
+  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', homeDomain: 'home.test', fetcher: async () => json({}), now: () => now, settleMs: 0, sleep: async () => {} });
   writeFileSync(path.join(t.dataDir, 'caddy', 'sites.caddy'), 'http://:9999 {\n}\n');
   docker.failReload = true;
   const syncs = () => m.jobs.filter((j) => j.title.startsWith('Proxy: brought back'));
@@ -513,7 +513,7 @@ function held() {
     }
     return docker.run(args, opts);
   };
-  const m = new Manager({ run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', fetcher: async () => json({}), settleMs: 0, sleep: async () => {} });
+  const m = new Manager({ run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', homeDomain: 'home.test', fetcher: async () => json({}), settleMs: 0, sleep: async () => {} });
   return { t, docker, m, holdNextCompose: (h: () => Promise<void>) => (hold = h) };
 }
 
@@ -591,7 +591,7 @@ test('review 16: an app whose folder was deleted gets no Repair that cannot work
     { name: 'scratch', project: 'tools', service: 'scratch', workingDir: wt, configFiles: [path.join(wt, 'compose.yaml')] },
     { name: 'home-proxy', networkMode: 'host' },
   ]);
-  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', fetcher: async () => json({}), settleMs: 0, sleep: async () => {} });
+  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', homeDomain: 'home.test', fetcher: async () => json({}), settleMs: 0, sleep: async () => {} });
   await m.refresh();
   m.enable({ container: 'scratch', members: [], addresses: [], idle: '1h' });
   await m.idle();
@@ -716,7 +716,7 @@ test('a proxy that keeps refusing its files is retried on the same job, not a ne
   const docker = fakeDocker([{ name: 'stirling-pdf', service: 'stirling-pdf', ...base, ports: [{ hostIp: '', hostPort: 8090, target: 8080 }] }, { name: 'home-proxy', networkMode: 'host' }]);
   docker.listening = [443, 8090];
   let clock = 1_000_000;
-  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', fetcher: async () => new Response('OK'), now: () => clock, settleMs: 0, sleep: async () => {} });
+  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://s', homeDomain: 'home.test', fetcher: async () => new Response('OK'), now: () => clock, settleMs: 0, sleep: async () => {} });
   await m.refresh();
   m.enable(ENABLE);
   await m.idle();
@@ -854,10 +854,10 @@ test('group: an app set to sleep before its helpers were known says which are le
 });
 
 test('group: one locked member locks the whole app', async () => {
-  const { m } = setup([{ name: 'opencloud', service: 'opencloud', dependsOn: ['euro-office'] }, { name: 'euro-office', service: 'euro-office' }]);
+  const { m } = setup([{ name: 'opencloud', service: 'opencloud', dependsOn: ['helper'] }, { name: 'helper', service: 'helper' }]);
   await m.refresh();
-  assert.match(m.groupOf('euro-office')!.locked!, /backup/);
-  const r = m.enable({ container: 'euro-office', members: [], addresses: [], idle: '1h' });
+  assert.match(m.groupOf('helper')!.locked!, /backup/);
+  const r = m.enable({ container: 'helper', members: [], addresses: [], idle: '1h' });
   assert.ok('problem' in r && /backup/.test(r.problem));
 });
 
@@ -878,10 +878,10 @@ test('review: the status of an app counts its helpers', async () => {
 });
 
 test('review: a locked helper is not offered to include', async () => {
-  const { m } = setup([{ name: 'opencloud', service: 'opencloud', dependsOn: ['euro-office'] }, { name: 'euro-office', service: 'euro-office' }]);
+  const { m } = setup([{ name: 'opencloud', service: 'opencloud', dependsOn: ['helper'] }, { name: 'helper', service: 'helper' }]);
   await m.refresh();
-  m.state.apps['euro-office'] = { id: 'euro-office', project: 'tools', workingDir: '/x', configFiles: [], members: [{ container: 'euro-office', service: 'euro-office', restartAlways: false }], idle: '1h', addresses: [], enabledAt: 0 };
-  assert.deepEqual(m.groupOf('euro-office')!.missing, []);
+  m.state.apps.helper = { id: 'helper', project: 'tools', workingDir: '/x', configFiles: [], members: [{ container: 'helper', service: 'helper', restartAlways: false }], idle: '1h', addresses: [], enabledAt: 0 };
+  assert.deepEqual(m.groupOf('helper')!.missing, []);
 });
 
 test('group: an include that fails puts everything back', async () => {

@@ -1,7 +1,7 @@
 // A fake docker CLI: containers in memory, compose that applies an override's
 // labels and ports to the services it recreates, and a log of every call in
 // order, so the tests can check what happened and in which order.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Run, RunResult } from '../src/run.ts';
@@ -33,6 +33,8 @@ export type FakeDocker = {
   exitAfterRecreate: string | null;
   restartAfterRecreate: string | null;
   listening: number[];
+  connected: number[]; // local ports home-proxy holds a connection to
+  failNetstat: boolean;
 };
 
 function ok(stdout = ''): RunResult {
@@ -103,6 +105,8 @@ export function fakeDocker(list: FakeContainer[]): FakeDocker {
     exitAfterRecreate: null,
     restartAfterRecreate: null,
     listening: [],
+    connected: [],
+    failNetstat: false,
     run: async (args) => {
       fake.calls.push(args.join(' '));
       if (args[0] === 'ps') return ok([...containers.keys()].join('\n'));
@@ -115,7 +119,10 @@ export function fakeDocker(list: FakeContainer[]): FakeDocker {
             .join('\n'),
         );
       }
-      if (args[0] === 'exec' && args[2] === 'netstat') return ok(fake.listening.map((p) => `tcp 0 0 0.0.0.0:${p} 0.0.0.0:* LISTEN`).join('\n'));
+      if (args[0] === 'exec' && args[2] === 'netstat') {
+        if (fake.failNetstat) return { code: 1, stdout: '', stderr: 'container home-proxy is not running' };
+        return ok([...fake.listening.map((p) => `tcp 0 0 0.0.0.0:${p} 0.0.0.0:* LISTEN`), ...fake.connected.map((p) => `tcp        0      0 127.0.0.1:54916         127.0.0.1:${p}          ESTABLISHED `)].join('\n'));
+      }
       if (args[0] === 'exec' && args[2] === 'caddy') return fake.failReload ? { code: 1, stdout: '', stderr: 'adapting config: bad' } : ok();
       if (args[0] === 'stop') {
         for (const n of args.slice(1)) {
@@ -164,8 +171,10 @@ export function fakeDocker(list: FakeContainer[]): FakeDocker {
   return fake;
 }
 
+process.setMaxListeners(0);
 export function tempStack(): { root: string; dataDir: string; workingDir: string; composeFile: string; caddyfile: string } {
   const root = mkdtempSync(path.join(tmpdir(), 'idler-test-'));
+  process.on('exit', () => rmSync(root, { recursive: true, force: true }));
   const workingDir = path.join(root, 'stacks', 'tools');
   mkdirSync(workingDir, { recursive: true });
   const composeFile = path.join(workingDir, 'compose.yaml');

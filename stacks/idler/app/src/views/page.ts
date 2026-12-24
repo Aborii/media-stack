@@ -277,7 +277,8 @@ function menuItems(g) {
     items.push(['Keep awake for 24 hours', () => act('/api/keep', { app: app.id, hours: 24 })]);
     items.push('-');
     items.push(['Change idle time…', () => idleDialog(app)]);
-    if (app.addresses.length) items.push(['Change what wakes it…', () => wakeDialog(app)]);
+    if (app.addresses.length && !app.editor) items.push(['Change what wakes it…', () => wakeDialog(app)]);
+    if (app.editor) items.push({ note: 'Opening a document wakes it, and it stays awake while one is open.' });
     for (const a of app.addresses) if (a.href) items.push(['Open ' + a.label, a.href]);
     items.push('-');
     items.push(['Keep always on…', () => offDialog(app), 'danger']);
@@ -369,7 +370,7 @@ async function enableDialog(name) {
     '<fieldset><legend>Sleep together</legend>' + members + '</fieldset>' +
     '<fieldset><legend>Wake it when someone opens</legend>' + addrs + '</fieldset>' +
     '<label class="opt" style="align-items:center">Sleep after ' + idleSelect(name === 'firefox' ? '4h' : p.idle) + ' with nothing happening</label>' +
-    '<ul class="notes"><li>The containers that change restart once.</li><li>While it sleeps, any port not ticked above does not answer.</li><li>The settings go in a <code>compose.override.yaml</code> beside the stack\\'s compose file, so a later <code>docker compose up</code> keeps them.</li></ul>' +
+    '<ul class="notes">' + (p.editor ? '<li><b>Close any open document first:</b> it restarts once, which loses edits that are not saved yet.</li>' : '') + '<li>The containers that change restart once.</li><li>While it sleeps, any port not ticked above does not answer.</li><li>The settings go in a <code>compose.override.yaml</code> beside the stack\\'s compose file, so a later <code>docker compose up</code> keeps them.</li></ul>' +
     '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Let it sleep</button></div>',
     async (d) => {
       const members = [...d.querySelectorAll('input[name=m]:checked')].map((i) => i.value);
@@ -406,6 +407,13 @@ function wakeDialog(app) {
     (d) => api('/api/page-only', { app: app.id, pageOnly: d.querySelector('input[name=w]:checked').value === 'page' }));
 }
 
+function repairStack(name) {
+  if (!S.containers.find((c) => c.name === name).editor) return act('/api/repair-stack', { container: name });
+  showDialog('<h3>Repair ' + esc(name) + '?</h3><p><b>Close any open document first.</b> It restarts once, which loses edits that are not saved yet.</p>' +
+    '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Repair</button></div>',
+    () => api('/api/repair-stack', { container: name, closed: true }));
+}
+
 function offDialog(app) {
   showDialog('<h3>Keep ' + esc(app.id) + ' always on?</h3><p>It stops sleeping, its addresses go back to how they were, and ' + esc(app.members.join(', ')) + ' restart once.</p>' +
     '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Keep always on</button></div>',
@@ -423,7 +431,7 @@ document.addEventListener('click', (e) => {
   if (t.closest('[data-f]')) { filter = t.closest('[data-f]').dataset.f; return render(); }
   if (t.closest('[data-include]')) return includeDialog(t.closest('[data-include]').dataset.include);
   if (t.closest('[data-repair]')) return act('/api/repair', { app: t.closest('[data-repair]').dataset.repair });
-  if (t.closest('[data-repair-stack]')) return act('/api/repair-stack', { container: t.closest('[data-repair-stack]').dataset.repairStack });
+  if (t.closest('[data-repair-stack]')) return repairStack(t.closest('[data-repair-stack]').dataset.repairStack);
   if (t.closest('[data-dismiss]')) { dismissed.add(isNaN(+t.closest('[data-dismiss]').dataset.dismiss) ? t.closest('[data-dismiss]').dataset.dismiss : +t.closest('[data-dismiss]').dataset.dismiss); return renderJobs(); }
   if (!t.closest('#menu')) closeMenu();
 });

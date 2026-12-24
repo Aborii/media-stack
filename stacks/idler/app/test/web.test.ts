@@ -13,7 +13,7 @@ function manager() {
     { name: 'crashed', project: 'tools', service: 'crashed', workingDir: t.workingDir, configFiles: [t.composeFile], state: 'exited', exitCode: 2 },
     { name: 'home-proxy', networkMode: 'host' },
   ]);
-  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://sablier:10000', fetcher: async () => new Response('OK'), settleMs: 0, sleep: async () => {} });
+  const m = new Manager({ run: docker.run, dataDir: t.dataDir, homeCaddyfile: t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://sablier:10000', homeDomain: 'home.test', fetcher: async () => new Response('OK'), settleMs: 0, sleep: async () => {} });
   return m;
 }
 

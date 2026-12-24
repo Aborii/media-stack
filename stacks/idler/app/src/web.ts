@@ -7,14 +7,20 @@
 // Glance and Uptime Kuma: /status/<container> answers 200 while a container
 // is awake or asleep on purpose, and 503 when it crashed; /status/sablier
 // answers 503 when Sablier is down, since then no sleeping app can wake.
+// home-proxy asks the same server about an editor (editors.ts): /ready/<app>
+// wakes it and says whether it is up, /opening/<app> is the page that waits
+// for it with the posted form, and /copy/<app>/<path> is what it last answered.
+import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Manager } from './manager.ts';
+import { EDITORS } from './editors.ts';
 import { IDLE_CHOICES } from './plan.ts';
+import { renderOpening } from './views/opening.ts';
 import { renderPage } from './views/page.ts';
 
 export type WebDeps = { manager: Manager; loginUrl: string; homeDomain: string; fetcher?: typeof fetch; meminfo?: () => { total: number; available: number } | null };
 
-function send(res: ServerResponse, status: number, body: string, headers: Record<string, string> = {}): void {
+function send(res: ServerResponse, status: number, body: string | Buffer, headers: Record<string, string> = {}): void {
   res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...headers });
   res.end(body);
 }
@@ -56,6 +62,7 @@ export function stateJson(deps: WebDeps): Record<string, unknown> {
       lastMemory: m.state.lastMemory[c.name] ?? null,
       app: app?.id ?? null,
       locked: app ? null : m.lockOf(c),
+      editor: c.name in EDITORS,
       since: c.state === 'running' ? c.startedAt : c.finishedAt,
     };
   });
@@ -82,6 +89,7 @@ export function stateJson(deps: WebDeps): Record<string, unknown> {
       project: a.project,
       idle: a.idle,
       pageOnly: a.pageOnly ?? false,
+      editor: a.id in EDITORS,
       members: a.members.map((x) => x.container),
       addresses: a.addresses.map((x) => (x.kind === 'name' ? { kind: 'name', label: `${x.name}.${deps.homeDomain}`, href: `https://${x.name}.${deps.homeDomain}/` } : { kind: 'port', label: `port ${x.port}`, href: null })),
       problems: m.problemsOf(a),
@@ -182,7 +190,7 @@ export function makePageHandler(deps: WebDeps): (req: IncomingMessage, res: Serv
       if (p === '/api/sleep') return answer(res, m.sleepNow(id));
       if (p === '/api/include') return answer(res, m.include(id));
       if (p === '/api/repair') return answer(res, m.repair(id));
-      if (p === '/api/repair-stack') return answer(res, m.repairStack(String(body.container ?? '')));
+      if (p === '/api/repair-stack') return answer(res, m.repairStack(String(body.container ?? ''), body.closed === true));
       return sendJson(res, 404, { error: 'no such action' });
     } catch (err) {
       return send(res, 500, `Something went wrong: ${(err as Error).message}\n`);
@@ -190,9 +198,33 @@ export function makePageHandler(deps: WebDeps): (req: IncomingMessage, res: Serv
   };
 }
 
+async function answerEditor(m: Manager, req: IncomingMessage, res: ServerResponse, what: string, id: string, rest: string): Promise<void> {
+  if (what === 'copy') {
+    const copy = m.copyOf(id, rest);
+    return copy ? send(res, 200, copy.body, { 'content-type': copy.type }) : send(res, 404, 'no copy of that\n');
+  }
+  if (what === 'ready') {
+    const r = await m.readyEditor(id);
+    return send(res, r.code, `${r.text}\n`);
+  }
+  if (req.method !== 'POST' || !String(req.headers['content-type']).startsWith('application/x-www-form-urlencoded')) return send(res, 400, 'a posted form is needed\n');
+  const nonce = randomBytes(16).toString('base64');
+  const fields = [...new URLSearchParams(await readBody(req, 65536))];
+  return send(res, 200, renderOpening(fields, nonce), {
+    'content-type': 'text/html; charset=utf-8',
+    'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self'; base-uri 'none'`,
+  });
+}
+
 export function makeStatusHandler(m: Manager): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   return async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://idler');
+    try {
+      const editor = /^\/(ready|opening|copy)\/([A-Za-z0-9_.-]+)(\/.*)?$/.exec(url.pathname);
+      if (editor) return await answerEditor(m, req, res, editor[1], editor[2], editor[3] ?? '');
+    } catch (err) {
+      return send(res, 500, `Something went wrong: ${(err as Error).message}\n`);
+    }
     const match = /^\/status\/([A-Za-z0-9_.-]+)$/.exec(url.pathname);
     if (url.pathname === '/healthz') return send(res, 200, 'ok\n');
     if (!match) return send(res, 404, 'use /status/<container> or /status/sablier\n');
