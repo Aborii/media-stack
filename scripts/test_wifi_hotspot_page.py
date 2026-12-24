@@ -238,8 +238,26 @@ class Render(unittest.TestCase):
     def test_read_scan_old_bare_names(self):
         self.assertEqual(page.read_scan("B\n\nA\nB\n  \n"), [("A", None, False), ("B", None, False)])
 
-    def test_read_scan_name_with_a_tab_kept_whole(self):
-        self.assertEqual(page.read_scan("-50\t[ESS]\ta\tb\n"), [("a\tb", -50, True)])
+    def test_read_scan_decodes_wpa_cli_escapes(self):
+        # wpa_cli writes non-printable bytes as \xNN, a quote as \" and a
+        # backslash as \\: the page shows and joins the real name.
+        text = ("-50\t[WPA2-PSK-CCMP][ESS]\tcaf\\xc3\\xa9\n"
+                "-60\t[WPA2-PSK-CCMP][ESS]\t\\xd9\\x85\\xd9\\x82\\xd9\\x87\\xd9\\x89\n"
+                "-70\t[ESS]\tq\\\"x\\\\y\n")
+        names = [n for n, _, _ in page.read_scan(text)]
+        self.assertEqual(names, ["café", "مقهى", 'q"x\\y'])
+
+    def test_read_scan_drops_hidden_and_broken_names(self):
+        text = ("-50\t[ESS]\t\\x00\\x00\\x00\n"
+                "-50\t[ESS]\t\\xff\\xfe\n"
+                "-50\t[ESS]\tbad\\x\n"
+                "-50\t[ESS]\tok\n")
+        self.assertEqual(page.read_scan(text), [("ok", -50, True)])
+
+    def test_decoded_name_joins_as_the_real_network(self):
+        (name, _, _), = page.read_scan("-50\t[WPA2-PSK-CCMP][ESS]\tcaf\\xc3\\xa9\n")
+        self.assertIsNone(page.validate(name, "longenough"))
+        self.assertIn('"café":', page.netplan_yaml("wlan", name, "longenough"))
 
     def test_signal_bars(self):
         self.assertEqual([page.signal_bars(x) for x in (-40, -60, -70, -80, -95, None)], [4, 3, 2, 1, 0, 0])

@@ -1,7 +1,7 @@
 """The page the mini serves on its own hotspot, at http://10.42.0.1:8099.
 
 Two things on one page:
-  - every service, as a link by name (https://jellyfin.home.almofleh.dev, which
+  - every service except APIs and the dashboard's button helpers, as a link by name (https://jellyfin.home.almofleh.dev, which
     reaches Caddy and its real certificate, and wakes a sleeping app) and, when
     the port is open to every address, by address (http://10.42.0.1:8096);
   - a form to join a Wi-Fi: it writes /etc/netplan/70-joined-<id>.yaml and hands
@@ -25,6 +25,7 @@ hotspot's address alone, and the firewall only lets that address in while the
 hotspot runs.
 """
 
+import codecs
 import hashlib
 import html
 import ipaddress
@@ -170,6 +171,22 @@ def public_ports(ss_output):
     return ports
 
 
+def decode_ssid(text):
+    """The real name behind wpa_cli's escaping: it writes non-printable bytes
+    as \\xNN, a quote as \\" and a backslash as \\\\, so "café" arrives as
+    caf\\xc3\\xa9. Shown and joined as is, that would be a network that does
+    not exist. None for a name that is empty, all zero bytes (a hidden
+    network), or not text."""
+    try:
+        raw = codecs.escape_decode(text.encode("ascii", "backslashreplace"))[0]
+        name = raw.decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not name.strip("\x00").strip():
+        return None
+    return name
+
+
 def read_scan(text):
     """The networks seen before the radio became an access point, strongest
     first: (ssid, signal dBm or None, open). One entry per name, at its best
@@ -187,7 +204,8 @@ def read_scan(text):
             is_open = not any(k in flags for k in ("WPA", "WEP", "SAE", "RSN"))
         else:
             ssid, level, is_open = line, None, False
-        if not ssid.strip():
+        ssid = decode_ssid(ssid)
+        if ssid is None:
             continue
         old = best.get(ssid)
         if old is None or (level is not None and (old[1] is None or level > old[1])):
