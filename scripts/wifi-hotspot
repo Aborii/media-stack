@@ -315,6 +315,8 @@ mkdir -p "$RUN_DIR"
 take_lock_unless_held() {
   [ -e "/proc/$$/fd/9" ] && return 0
   exec 9>"$RUN_DIR/lock"
+  flock -n 9 && return 0
+  say "waiting for the watchdog or a join to finish (up to $LOCK_WAIT s)"
   flock -w "$LOCK_WAIT" 9 || { say "the watchdog or a join is busy; try again in a minute"; exit 1; }
 }
 
