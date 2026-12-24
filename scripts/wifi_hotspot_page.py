@@ -36,7 +36,7 @@ import struct
 import subprocess
 import threading
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 IFACE = os.environ.get("IF", "wlp132s0f0")
 ADDR = os.environ.get("HOTSPOT_ADDR", "10.42.0.1")
@@ -131,10 +131,12 @@ def serve_dns(sock):
 
 
 def own_host(host_header):
-    """Whether a request was meant for this page, not for a site whose name the
-    hotspot's DNS pointed here."""
+    """Whether a request was meant for this page, at its one address, not for
+    a site whose name the hotspot's DNS pointed here. The bare address (port
+    80, redirected here) is sent on too: the join form only accepts posts from
+    http://ADDR:PORT, so the page must never be shown under another origin."""
     host = (host_header or "").strip().lower()
-    return host in (ADDR, f"{ADDR}:{PORT}")
+    return host == f"{ADDR}:{PORT}"
 
 
 def public_ports(ss_output):
@@ -353,18 +355,18 @@ def render_message(text):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "wifi-hotspot"
-    # One request at a time, so a phone that stalls mid-request must not hold
-    # the page for everyone else.
+    # A connection that stalls is closed rather than kept as a thread for ever.
     timeout = 10
 
-    def send_html(self, status, body):
+    def send_html(self, status, body, head=False):
         data = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(data)
+        if not head:
+            self.wfile.write(data)
 
     def send_to_page(self):
         """Any other site's request (its name pointed here by the hotspot's
@@ -377,14 +379,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_HEAD(self):
-        self.send_to_page()
+        self.do_GET(head=True)
 
-    def do_GET(self):
+    def do_GET(self, head=False):
         if not own_host(self.headers.get("Host")):
             self.send_to_page()
             return
         if self.path != "/":
-            self.send_html(404, render_message("Nothing here."))
+            self.send_html(404, render_message("Nothing here."), head)
             return
         page = render_page(
             load_services(read_text(CADDYFILE)),
@@ -393,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
             read_scan(read_text(os.path.join(RUN_DIR, "scan"))),
             read_text(os.path.join(RUN_DIR, "join-error")).strip(),
         )
-        self.send_html(200, page)
+        self.send_html(200, page, head)
 
     def do_POST(self):
         if not own_host(self.headers.get("Host")):
@@ -447,8 +449,18 @@ def may_join(client, origin, referer):
     return True
 
 
+JOIN_LOCK = threading.Lock()
+
+
 def handle_join(ssid, password):
-    """(HTTP status, message) for one join request."""
+    """(HTTP status, message) for one join request. One at a time: the check
+    for a running join and the file writes must not interleave between two
+    requests."""
+    with JOIN_LOCK:
+        return _handle_join(ssid, password)
+
+
+def _handle_join(ssid, password):
     error = validate(ssid, password)
     if error:
         return 400, error
@@ -480,11 +492,24 @@ def handle_join(ssid, password):
     )
 
 
-def main():
-    dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    dns.bind((ADDR, DNS_PORT))
+def start_dns():
+    """The DNS answerer, or a log line: the page and its join form matter
+    more, and must come up even if the port is taken."""
+    try:
+        dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        dns.bind((ADDR, DNS_PORT))
+    except OSError as e:
+        print(f"DNS answerer not started on {ADDR}:{DNS_PORT}: {e}", flush=True)
+        return False
     threading.Thread(target=serve_dns, args=(dns,), daemon=True).start()
-    HTTPServer((ADDR, PORT), Handler).serve_forever()
+    return True
+
+
+def main():
+    start_dns()
+    # One thread per connection: every app's plain http on the hotspot now
+    # lands here, and one idle connection must not stall the page.
+    ThreadingHTTPServer((ADDR, PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":

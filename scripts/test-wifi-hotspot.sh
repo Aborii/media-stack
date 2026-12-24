@@ -54,6 +54,7 @@ case "$*" in
     if [ -f "${NET_DIR:-/nonexistent}/05-wifi-hotspot.network" ]; then touch "$T/addr"; else rm -f "$T/addr"; fi
     exit 0 ;;
   "restart media-stack-firewall.service") exit ${FW_RC:-0} ;;
+  "start wifi-hotspot-page.service") exit ${PAGE_RC:-0} ;;
   "start wifi-hotspot-ap.service") exit ${AP_RC:-0} ;;
   *"is-active wifi-hotspot-ap.service"*) exit ${AP_ACTIVE_RC:-0} ;;
   *is-enabled*) exit 0 ;;
@@ -70,7 +71,7 @@ esac'
   export IF=wlan SETTLE=0 SCAN_WAIT=0 JOIN_DELAY=0 NETPLAN_DIR=$T/netplan
   # Booted 100 s ago unless a test says otherwise, so no reboot is allowed.
   echo "100.00 200.00" > "$T/uptime"; export UPTIME_FILE=$T/uptime
-  unset NO_ADDR RELOAD_FAILS FW_RC GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
+  unset NO_ADDR RELOAD_FAILS FW_RC PAGE_RC GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
 }
 
 teardown() { rm -rf "$T"; }
@@ -405,6 +406,16 @@ check "start: hotspot DNS goes to the page's answerer" \
 check "start: hotspot plain web goes to the page" \
   grep -qxF -- 'PREROUTING -i wlan -s 10.42.0.0/24 -p tcp --dport 80 -j REDIRECT --to-ports 8099' "$T/nat"
 check "start: each rule once" test "$(wc -l < "$T/nat")" = 2
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; PAGE_RC=1 hotspot start
+check "page did not start: no redirects, so DNS is not sent to a closed port" test ! -s "$T/nat"
+check "page did not start: the hotspot itself stays up" test -e "$T/hs/active"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; hotspot start
 hotspot stop
 check "stop: both redirects gone" test ! -s "$T/nat"
 teardown

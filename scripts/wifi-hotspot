@@ -256,8 +256,13 @@ start() {
   # The watchdog's 5-minute recheck counts from here, so a fresh hotspot stays
   # up long enough for a phone to find it.
   date +%s > "$RUN_DIR/last-recheck"
-  systemctl start wifi-hotspot-page.service || say "the setup page did not start"
-  portal_on
+  # The redirects send DNS and plain web to the page: without the page they
+  # would black-hole every name, so they go on only once it started.
+  if systemctl start wifi-hotspot-page.service; then
+    portal_on
+  else
+    say "the setup page did not start; the hotspot's DNS stays with AdGuard"
+  fi
   say "running as $SSID at $ADDR"
 }
 

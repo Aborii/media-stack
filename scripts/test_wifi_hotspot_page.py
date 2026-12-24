@@ -8,6 +8,7 @@ import os
 import socket
 import struct
 import sys
+import threading
 import tempfile
 import unittest
 from unittest import mock
@@ -63,6 +64,10 @@ class Services(unittest.TestCase):
         self.assertIn("jellyfin", names)
         self.assertEqual(len(names), len(set(names)))
         self.assertNotIn("Other", {g for g, _, _ in services})
+        group_of = {n: g for g, n, _ in services}
+        self.assertEqual(group_of["backup"], "Dashboard buttons")
+        self.assertEqual(group_of["code"], "Projects")
+        self.assertEqual(group_of["vault"], "Passwords and files")
 
     def test_public_ports_skip_localhost_only(self):
         self.assertEqual(page.public_ports(SS), {8096, 80, 443})
@@ -231,9 +236,75 @@ class Dns(unittest.TestCase):
 class Redirect(unittest.TestCase):
     def test_own_host(self):
         self.assertTrue(page.own_host("10.42.0.1:8099"))
-        self.assertTrue(page.own_host("10.42.0.1"))
         for other in ("connectivitycheck.gstatic.com", "google.com", "home.almofleh.dev", "", None):
             self.assertFalse(page.own_host(other), other)
+
+    def test_bare_address_is_sent_to_the_one_origin_the_join_form_accepts(self):
+        # http://10.42.0.1/ reaches the page through the port-80 redirect; shown
+        # there, its join form would post with Origin http://10.42.0.1 and be
+        # refused.
+        self.assertFalse(page.own_host("10.42.0.1"))
+        self.assertFalse(page.may_join("10.42.0.57", "http://10.42.0.1", None))
+
+
+class LiveServer(unittest.TestCase):
+    """The real handler on 127.0.0.1, an unused port."""
+
+    def setUp(self):
+        addr = mock.patch.object(page, "ADDR", "127.0.0.1")
+        addr.start()
+        self.addCleanup(addr.stop)
+        self.server = page.ThreadingHTTPServer(("127.0.0.1", 0), page.Handler)
+        self.addCleanup(self.server.server_close)
+        self.port = self.server.server_address[1]
+        port = mock.patch.object(page, "PORT", self.port)
+        port.start()
+        self.addCleanup(port.stop)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, method, host):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request(method, "/", headers={"Host": host})
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+        return r.status, r.getheader("Location"), body
+
+    def test_bare_address_redirects_to_the_page(self):
+        status, location, _ = self.request("GET", "127.0.0.1")
+        self.assertEqual((status, location), (302, f"http://127.0.0.1:{self.port}/"))
+
+    def test_other_site_redirects_to_the_page(self):
+        status, location, _ = self.request("GET", "connectivitycheck.gstatic.com")
+        self.assertEqual((status, location), (302, f"http://127.0.0.1:{self.port}/"))
+
+    def test_head_on_its_own_address_does_not_loop(self):
+        with mock.patch.object(page, "ss_listening", return_value=""):
+            status, location, body = self.request("HEAD", f"127.0.0.1:{self.port}")
+        self.assertEqual((status, location, body), (200, None, b""))
+
+    def test_an_idle_connection_does_not_stall_the_page(self):
+        idle = socket.create_connection(("127.0.0.1", self.port))
+        try:
+            with mock.patch.object(page, "ss_listening", return_value=""):
+                status, _, _ = self.request("GET", f"127.0.0.1:{self.port}")
+            self.assertEqual(status, 200)
+        finally:
+            idle.close()
+
+
+class DnsStart(unittest.TestCase):
+    def test_port_taken_keeps_the_page_going(self):
+        taken = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        taken.bind(("127.0.0.1", 0))
+        try:
+            with mock.patch.object(page, "ADDR", "127.0.0.1"), \
+                 mock.patch.object(page, "DNS_PORT", taken.getsockname()[1]):
+                self.assertFalse(page.start_dns())
+        finally:
+            taken.close()
 
 
 class MayJoin(unittest.TestCase):

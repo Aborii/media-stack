@@ -261,7 +261,11 @@ with an uplink, so the Pi's finding does not apply.
   joins. An `https://` address typed by hand for another site shows a
   certificate warning instead; nothing can redirect those. The dashboard is
   by name only, since port 80 goes to the page. Both redirects match the
-  hotspot's subnet as well as the radio, and go with each stop.
+  hotspot's subnet as well as the radio, and go with each stop, and they go
+  on only once the page has started. Android then treats the hotspot as a
+  sign-in network and may keep sending Chrome over mobile data: in the
+  sign-in window's menu choose "Use this network as is", or turn mobile data
+  off, or the home names may go out over mobile data and not reach the mini.
 - **Joining.** The form writes `/etc/netplan/70-joined-<id>.yaml` and runs
   `wifi-hotspot join`, which stops the hotspot and tries the network for 90
   seconds. If it cannot get online, the settings from before come back (a
