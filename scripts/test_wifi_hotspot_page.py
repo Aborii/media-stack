@@ -65,9 +65,24 @@ class Services(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         self.assertNotIn("Other", {g for g, _, _ in services})
         group_of = {n: g for g, n, _ in services}
-        self.assertEqual(group_of["backup"], "Dashboard buttons")
         self.assertEqual(group_of["code"], "Projects")
         self.assertEqual(group_of["vault"], "Passwords and files")
+
+    def test_real_caddyfile_apis_and_dashboard_helpers_are_off_the_page(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stacks", "home-domain", "Caddyfile")
+        with open(path, encoding="utf-8") as f:
+            names = {n for _, n, _ in page.load_services(f.read())}
+        for gone in ("coming-api", "aldafter-api", "backup", "pcswitch", "vpnctl"):
+            self.assertNotIn(gone, names)
+        for kept in ("aldafter", "jellyfin", "glance", "coming"):
+            self.assertIn(kept, names)
+
+    def test_hand_written_site_listed_by_name_only(self):
+        text = "\t# Projects\n\t@coming host coming.{$HOME_DOMAIN}\n\thandle @coming {\n"
+        self.assertEqual(page.load_services(text)[1:], [("Projects", "coming", 0)])
+        out = page.render_page([("Projects", "coming", 0)], {0, 80}, "home.example", [], "")
+        self.assertIn('href="https://coming.home.example/"', out)
+        self.assertNotIn("10.42.0.1:0", out)
 
     def test_public_ports_skip_localhost_only(self):
         self.assertEqual(page.public_ports(SS), {8096, 80, 443})
@@ -153,9 +168,30 @@ class Files(unittest.TestCase):
 
 class Render(unittest.TestCase):
     def test_scanned_names_are_escaped(self):
-        out = page.render_page([], set(), "home.example", ['<script>alert(1)</script>"'], "")
+        nets = [('<script>alert(1)</script>"', -50, False)]
+        out = page.render_page([], set(), "home.example", nets, "")
         self.assertNotIn("<script>alert", out)
         self.assertIn("&lt;script&gt;", out)
+        self.assertIn('data-ssid="&lt;script&gt;alert(1)&lt;/script&gt;&quot;"', out)
+
+    def test_networks_listed_as_buttons_to_tap(self):
+        nets = [("Home", -48, False), ("Cafe", -80, True)]
+        out = page.render_page([], set(), "d", nets, "")
+        self.assertIn('class="net" data-ssid="Home" data-open="0"', out)
+        self.assertIn('class="net" data-ssid="Cafe" data-open="1"', out)
+        self.assertLess(out.index('data-ssid="Home"'), out.index('data-ssid="Cafe"'))
+        self.assertIn('aria-label="signal 4 of 4"', out)
+        self.assertIn('aria-label="signal 1 of 4"', out)
+
+    def test_no_networks_says_type_the_name(self):
+        self.assertIn("Type the name below", page.render_page([], set(), "d", [], ""))
+
+    def test_offline_note_and_theme_switch(self):
+        out = page.render_page([], set(), "d", [], "")
+        self.assertIn("You're offline", out)
+        self.assertIn('id="theme"', out)
+        self.assertIn(":root[data-theme=dark]", out)
+        self.assertIn("localStorage.getItem('theme')", out.split("</head>")[0])
 
     def test_error_is_escaped(self):
         out = page.render_page([], set(), "d", [], "Could not join <b>x</b>")
@@ -191,8 +227,22 @@ class Render(unittest.TestCase):
         self.assertIn("<details class=\"card\" open>", page.render_page([], set(), "d", [], "Could not join X."))
         self.assertIn("<details class=\"card\">", page.render_page([], set(), "d", [], ""))
 
-    def test_read_scan_unique_sorted(self):
-        self.assertEqual(page.read_scan("B\n\nA\nB\n  \n"), ["A", "B"])
+    def test_read_scan_strongest_first_one_per_name(self):
+        text = ("-70\t[WPA2-PSK-CCMP][ESS]\tHome\n"
+                "-45\t[WPA2-PSK-CCMP][ESS]\tHome\n"
+                "-60\t[ESS]\tCafe\n"
+                "-80\t[WPA2-PSK-CCMP][ESS]\t\n"
+                "\n")
+        self.assertEqual(page.read_scan(text), [("Home", -45, False), ("Cafe", -60, True)])
+
+    def test_read_scan_old_bare_names(self):
+        self.assertEqual(page.read_scan("B\n\nA\nB\n  \n"), [("A", None, False), ("B", None, False)])
+
+    def test_read_scan_name_with_a_tab_kept_whole(self):
+        self.assertEqual(page.read_scan("-50\t[ESS]\ta\tb\n"), [("a\tb", -50, True)])
+
+    def test_signal_bars(self):
+        self.assertEqual([page.signal_bars(x) for x in (-40, -60, -70, -80, -95, None)], [4, 3, 2, 1, 0, 0])
 
 
 def dns_query(name, qtype=1, ident=0x1234, flags=0x0100):
