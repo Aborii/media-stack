@@ -390,6 +390,22 @@ printf 'longenough\n' > "$PASS_FILE"; hotspot start; hotspot stop
 check "stop: the hotspot address goes with the hotspot's network file" test ! -e "$T/addr"
 teardown
 
+# Run by hand while the watchdog (another process) holds the lock: wait, and
+# give up without touching the radio. On the mini, a hand start raced the
+# watchdog's next minute, which took the half-started hotspot for a drop.
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"
+( exec 8>"$T/hs/lock"; flock 8; LOCK_WAIT=1 sh "$HERE/wifi-hotspot" start 9>&- > "$T/out" 2>&1; echo $? > "$T/rc" )
+check "start by hand while the watchdog runs: gives up" test "$(cat "$T/rc")" -ne 0
+check "start by hand while the watchdog runs: radio untouched" not_logged "systemctl stop netplan-wpa"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"
+( exec 9>"$T/hs/lock"; flock 9; hotspot start )
+check "start from the watchdog (lock passed down on fd 9): runs" test -e "$T/hs/active"
+teardown
+
 setup; hs_env
 printf 'longenough\n' > "$PASS_FILE"; hotspot start; : > "$T/log"; RELOAD_FAILS=1 ADDR_WAIT=2 hotspot stop
 check "stop, reload does not take: networkd restarted" logged "systemctl restart systemd-networkd"

@@ -308,7 +308,10 @@ python3 -I scripts/test_wifi_hotspot_page.py
 
 To try it without leaving: `sudo wifi-hotspot start`, then `sudo wifi-hotspot
 stop` from the hotspot or a screen (the mini has no other way in while it
-runs, unless the cable to the PC is plugged in).
+runs, unless the cable to the PC is plugged in). Run by hand, start and stop
+take the watchdog's lock, so its every-minute check cannot stop a hotspot
+that is still coming up. With no phone on it, the watchdog takes the mini
+home again about 5 minutes after the start.
 
 ## Phase 2 — the stack
 
