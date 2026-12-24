@@ -11,6 +11,7 @@
 //     for the old ports.
 import type { Binding, Container } from './docker.ts';
 import type { HomeName } from './caddyfile.ts';
+import { editorLines, EDITORS } from './editors.ts';
 
 export type Member = { container: string; service: string; restartAlways: boolean };
 
@@ -201,9 +202,10 @@ function displayOf(app: App): string {
 // Asks Sablier to wake the app. Page only is the page half of the Caddyfile's
 // `wake`, written out here because a snippet of its own would need home-proxy
 // restarted to load; without the other half, a background request goes
-// straight to the app and fails while it sleeps.
+// straight to the app and fails while it sleeps. An editor (editors.ts) is
+// always page only, besides its own way of opening a document.
 function wakeLines(key: string, app: App, display: string): string[] {
-  if (!app.pageOnly) return [`\timport wake ${key} ${app.id} ${display} ${app.idle}`];
+  if (!app.pageOnly && !EDITORS[app.id]) return [`\timport wake ${key} ${app.id} ${display} ${app.idle}`];
   return [
     `\t@${key}_page header Accept *text/html*`,
     `\tsablier @${key}_page http://127.0.0.1:10000 {`,
@@ -242,10 +244,12 @@ export function caddyFiles(apps: App[], skipPorts: Set<number> = new Set()): { n
         names.push(
           `@${key} host ${a.name}.{$HOME_DOMAIN}`,
           `handle @${key} {`,
+          ...(EDITORS[app.id] ? editorLines(key, app, proxy).map((l) => `\t${l}`) : []),
           ...wakeLines(key, app, display),
           ...proxy.map((l) => `\t${l}`),
           '}',
-          'handle_errors 500 {',
+          // An editor also leans on this page, which gives a 502 when it is down.
+          `handle_errors 500${EDITORS[app.id] ? ' 502' : ''} {`,
           `\t@${key}_down host ${a.name}.{$HOME_DOMAIN}`,
           `\thandle @${key}_down {`,
           ...proxy.map((l) => `\t\t${l}`),

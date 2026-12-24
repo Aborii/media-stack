@@ -81,6 +81,11 @@ export async function listContainers(run: Run): Promise<Container[]> {
   return (JSON.parse(out) as Inspect[]).map(parseInspect).sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// A few containers as they are this moment, without reading all the others.
+export async function readContainers(run: Run, names: string[]): Promise<Container[]> {
+  return (JSON.parse(await must(run, ['inspect', ...names])) as Inspect[]).map(parseInspect);
+}
+
 const UNITS: Record<string, number> = { B: 1, KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3, kB: 1000, MB: 1000 ** 2, GB: 1000 ** 3 };
 
 export function parseSize(text: string): number | null {

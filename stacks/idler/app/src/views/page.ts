@@ -277,7 +277,8 @@ function menuItems(g) {
     items.push(['Keep awake for 24 hours', () => act('/api/keep', { app: app.id, hours: 24 })]);
     items.push('-');
     items.push(['Change idle time…', () => idleDialog(app)]);
-    if (app.addresses.length) items.push(['Change what wakes it…', () => wakeDialog(app)]);
+    if (app.addresses.length && !app.editor) items.push(['Change what wakes it…', () => wakeDialog(app)]);
+    if (app.editor) items.push({ note: 'Opening a document wakes it, and it stays awake while one is open.' });
     for (const a of app.addresses) if (a.href) items.push(['Open ' + a.label, a.href]);
     items.push('-');
     items.push(['Keep always on…', () => offDialog(app), 'danger']);
@@ -369,7 +370,7 @@ async function enableDialog(name) {
     '<fieldset><legend>Sleep together</legend>' + members + '</fieldset>' +
     '<fieldset><legend>Wake it when someone opens</legend>' + addrs + '</fieldset>' +
     '<label class="opt" style="align-items:center">Sleep after ' + idleSelect(name === 'firefox' ? '4h' : p.idle) + ' with nothing happening</label>' +
-    '<ul class="notes"><li>The containers that change restart once.</li><li>While it sleeps, any port not ticked above does not answer.</li><li>The settings go in a <code>compose.override.yaml</code> beside the stack\\'s compose file, so a later <code>docker compose up</code> keeps them.</li></ul>' +
+    '<ul class="notes">' + (p.editor ? '<li><b>Close any open document first:</b> it restarts once, which loses edits that are not saved yet.</li>' : '') + '<li>The containers that change restart once.</li><li>While it sleeps, any port not ticked above does not answer.</li><li>The settings go in a <code>compose.override.yaml</code> beside the stack\\'s compose file, so a later <code>docker compose up</code> keeps them.</li></ul>' +
     '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Let it sleep</button></div>',
     async (d) => {
       const members = [...d.querySelectorAll('input[name=m]:checked')].map((i) => i.value);

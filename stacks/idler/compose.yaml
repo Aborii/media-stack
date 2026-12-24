@@ -23,6 +23,15 @@
 # (Firefox) keeps it awake. Small pollers like Glance's status check stay under
 # the 64 KB per 20 s it needs to count.
 #
+# DOCUMENT EDITORS
+#
+# Euro-Office is not visited: OpenCloud opens documents in it, by a form it
+# posts into a frame. The idler page's helper server (127.0.0.1:3014) covers
+# what that needs (app/src/editors.ts says why): a waiting page that keeps the
+# form and sends it on, a copy of the editor's list of file types for OpenCloud
+# to read while the editor sleeps, and keeping it awake, never stopped or
+# recreated from the page, while a document is open.
+#
 # PUTTING AN APP TO SLEEP
 #
 # On the page: an app's menu (its ⋯ button, or right-click) → "Let it sleep
@@ -171,6 +180,9 @@ services:
       HOME_CADDYFILE: ${STACK_HOME:-/home/aborii}/media-stack/stacks/home-domain/Caddyfile
     ports:
       - '${IDLER_PORT:-3013}:8080'
+      # For home-proxy, which is on the host network, about a sleeping
+      # document editor (app/src/editors.ts, which names this port too).
+      - '127.0.0.1:3014:8081'
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # Every stack's folder at the path compose recorded on its containers,

@@ -17,6 +17,8 @@ const SHARED = new Set([
   'registry',
   // Started and stopped by a script of its own, not with Paperless.
   'paperless-gpt',
+  // OpenCloud only opens documents in it, and works without it until then.
+  'euro-office',
 ]);
 
 // Watches the VPN's port for qBittorrent, but depends only on the VPN.

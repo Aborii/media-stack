@@ -14,8 +14,9 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseHomeNames, type HomeName } from './caddyfile.ts';
+import { EDITORS } from './editors.ts';
 import { groupContainers } from './groups.ts';
-import { listContainers, memoryUse, stopContainers, type Container } from './docker.ts';
+import { listContainers, memoryUse, readContainers, stopContainers, type Container } from './docker.ts';
 import {
   addressesOf,
   caddyFiles,
@@ -42,6 +43,7 @@ export type Deps = {
   homeCaddyfile: string;
   proxyContainer: string;
   sablierUrl: string;
+  homeDomain: string;
   fetcher?: typeof fetch;
   now?: () => number;
   // How long to wait for a recreated container before calling it failed.
@@ -57,6 +59,7 @@ export type Preview = {
   addresses: (Address & { selected: boolean })[];
   members: string[];
   idle: string;
+  editor: boolean; // documents are edited in it (editors.ts)
 };
 
 // A stack is its folder, with the compose project and files it was started from.
@@ -67,6 +70,15 @@ export type AppGroup = { id: string; members: string[]; app: string | null; miss
 export type EnableRequest = { container: string; members: string[]; addresses: string[]; idle: string };
 
 const RETRY_REFUSED_MS = 5 * 60_000;
+// How often an editor in use has its idle timer restarted, and how often the
+// page that waits for one may ask Sablier to wake it.
+const KEEP_AWAKE_MS = 60_000;
+const WAKE_AGAIN_MS = 10_000;
+// An editor saves a document only once it is closed, a few seconds after.
+const SAVING_MS = 2 * 60_000;
+
+// What an editor answered when it last started (editors.ts).
+type Copies = { startedAt: number | null; items: Record<string, { type: string; body: string }> };
 
 export class Manager {
   state: State = { apps: {}, originalPorts: {}, lastMemory: {} };
@@ -74,6 +86,8 @@ export class Manager {
   memory: Record<string, number> = {};
   homeNames: HomeName[] = [];
   listening = new Set<number>();
+  // Ports on this machine something is connected to right now.
+  connected = new Set<number>();
   sablierOk: boolean | null = null;
   refreshedAt: number | null = null;
   refreshError: string | null = null;
@@ -90,6 +104,10 @@ export class Manager {
   // Proxy files a check last failed to load, and when, so a config the proxy
   // refuses is tried again every few minutes rather than on every refresh.
   private refusedCaddy: { files: string; at: number; job: Job } | null = null;
+  // When each editor was last kept awake or woken.
+  private poked: Record<string, number> = {};
+  // When each editor was last seen in use.
+  private seenOpen: Record<string, number> = {};
   private queue: Promise<void> = Promise.resolve();
   private nextJob = 1;
   private readonly deps: Deps;
@@ -161,7 +179,7 @@ export class Manager {
       this.containers = await listContainers(this.deps.run);
       this.homeNames = existsSync(this.deps.homeCaddyfile) ? parseHomeNames(readFileSync(this.deps.homeCaddyfile, 'utf8')) : [];
       this.memory = await memoryUse(this.deps.run).catch(() => this.memory);
-      this.listening = await this.listeningPorts().catch(() => this.listening);
+      await this.readPorts().catch(() => {});
       this.sablierOk = await this.sablierHealthy();
       let changed = false;
       for (const app of Object.values(this.state.apps)) {
@@ -177,21 +195,117 @@ export class Manager {
       if (changed) this.save();
       this.refreshedAt = this.now();
       this.refreshError = null;
+      await this.tendEditors();
       await this.guardPorts();
     } catch (err) {
       this.refreshError = (err as Error).message;
     }
   }
 
-  // Ports in use on the host, as home-proxy (host network) sees them.
-  private async listeningPorts(): Promise<Set<number>> {
-    const out = await must(this.deps.run, ['exec', this.deps.proxyContainer, 'netstat', '-ltn'], { timeoutMs: 10_000 });
-    const ports = new Set<number>();
+  // Ports in use on the host, as home-proxy (host network) sees them, and
+  // the local ones it or anything else there is connected to. Both stay as
+  // they were when the reading fails, so an editor in use still counts as in
+  // use.
+  private async readPorts(): Promise<void> {
+    const out = await must(this.deps.run, ['exec', this.deps.proxyContainer, 'netstat', '-tan'], { timeoutMs: 10_000 });
+    const listening = new Set<number>();
+    const connected = new Set<number>();
     for (const line of out.split('\n')) {
-      const m = /:(\d+)\s+\S+\s+LISTEN/.exec(line);
-      if (m) ports.add(Number(m[1]));
+      const l = /:(\d+)\s+\S+\s+LISTEN/.exec(line);
+      if (l) listening.add(Number(l[1]));
+      const c = /\s\S*127\.0\.0\.1:(\d+)\s+ESTABLISHED/.exec(line);
+      if (c) connected.add(Number(c[1]));
     }
-    return ports;
+    this.listening = listening;
+    this.connected = connected;
+  }
+
+  // ── editors (editors.ts) ─────────────────────────────────────────────────
+
+  // Whether a document may be open in it: home-proxy holds a connection to it.
+  inUse(app: App): boolean {
+    if (!EDITORS[app.id]) return false;
+    const backend = new Map(app.addresses.flatMap((a) => (a.kind === 'port' ? [[a.port, a.backend] as const] : [])));
+    const open = app.addresses.some((a) => this.connected.has(backend.get(a.port) ?? a.port));
+    if (open) this.seenOpen[app.id] = this.now();
+    return open;
+  }
+
+  // Stopping or recreating an editor with a document open loses the edits, so
+  // this looks again first, and an answer it cannot get counts as open. So
+  // does one closed a moment ago, which may still be saving.
+  private async refuseWhileOpen(apps: App[]): Promise<void> {
+    if (!apps.some((a) => EDITORS[a.id])) return;
+    await this.readPorts();
+    const open = apps.find((a) => this.inUse(a) || this.now() - (this.seenOpen[a.id] ?? -Infinity) < SAVING_MS);
+    if (open) throw new Error(`A document may be open in ${open.id}, and stopping it now would lose the edits. Close it, wait two minutes and try again.`);
+  }
+
+  private async tendEditors(): Promise<void> {
+    for (const app of this.apps()) {
+      const c = EDITORS[app.id] && this.byName().get(app.id);
+      if (!c || c.state !== 'running') continue;
+      // A failure to do either is tried again on the next refresh.
+      if (this.inUse(app) && this.now() - (this.poked[app.id] ?? 0) >= KEEP_AWAKE_MS) await this.poke(app.id, app.idle).catch(() => {});
+      if ((c.health === null || c.health === 'healthy') && this.copies(app.id)?.startedAt !== c.startedAt) await this.takeCopies(app, c).catch(() => {});
+    }
+  }
+
+  private async poke(id: string, span: string): Promise<void> {
+    const url = `${this.deps.sablierUrl}/api/strategies/poke?group=${encodeURIComponent(id)}&session_duration=${encodeURIComponent(span)}`;
+    const r = await this.fetcher(url, { signal: AbortSignal.timeout(15_000) });
+    if (!r.ok) throw new Error(`Sablier answered ${r.status}: ${(await r.text()).slice(0, 300)}`);
+    this.poked[id] = this.now();
+  }
+
+  private copiesPath(id: string): string {
+    return path.join(this.deps.dataDir, 'copies', `${id}.json`);
+  }
+
+  private copies(id: string): Copies | null {
+    const text = readOr(this.copiesPath(id));
+    return text ? (JSON.parse(text) as Copies) : null;
+  }
+
+  // All or nothing: a copy that cannot be read whole leaves the last one.
+  private async takeCopies(app: App, c: Container): Promise<void> {
+    const address = app.addresses.find((a) => a.kind === 'name');
+    const target = address && c.bindings.find((b) => b.hostPort === address.port)?.target;
+    if (!address || address.kind !== 'name' || !target) throw new Error(`${app.id} has no home name to be opened at.`);
+    const items: Copies['items'] = {};
+    for (const p of EDITORS[app.id].copies) {
+      const r = await this.fetcher(`http://${c.name}:${target}${p}`, {
+        // It writes the address it was asked at into its answers.
+        headers: { 'x-forwarded-host': `${address.name}.${this.deps.homeDomain}`, 'x-forwarded-proto': 'https' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
+      });
+      const moved = r.headers.get('location');
+      const last = moved ? await this.fetcher(`http://${c.name}:${target}${new URL(moved, 'http://x').pathname}`, { signal: AbortSignal.timeout(10_000) }) : r;
+      const body = Buffer.from(await last.arrayBuffer());
+      if (last.status !== 200 || body.length === 0) throw new Error(`${app.id} answered ${last.status} for ${p}.`);
+      items[p] = { type: last.headers.get('content-type') ?? 'application/octet-stream', body: body.toString('base64') };
+    }
+    mkdirSync(path.dirname(this.copiesPath(app.id)), { recursive: true });
+    writeAtomic(this.copiesPath(app.id), JSON.stringify({ startedAt: c.startedAt, items } satisfies Copies));
+  }
+
+  copyOf(id: string, p: string): { type: string; body: Buffer } | null {
+    const item = this.state.apps[id] && EDITORS[id] ? this.copies(id)?.items[p] : undefined;
+    return item ? { type: item.type, body: Buffer.from(item.body, 'base64') } : null;
+  }
+
+  // Asked when a document is being opened, and by the page that waits for the
+  // editor. It wakes the editor, and restarts its idle timer if it is up, so
+  // it cannot fall asleep between this answer and the document.
+  async readyEditor(id: string): Promise<{ code: number; text: string }> {
+    const app = this.state.apps[id];
+    if (!app || !EDITORS[id]) return { code: 404, text: `${id} is not an editor that sleeps.` };
+    let problem = '';
+    if (this.now() - (this.poked[id] ?? 0) >= WAKE_AGAIN_MS) await this.poke(id, app.idle).catch((err) => (problem = (err as Error).message));
+    const [c] = await readContainers(this.deps.run, [id]);
+    if (c.state === 'running' && c.health !== 'starting') return { code: 200, text: 'ready' };
+    return { code: 503, text: problem ? `It cannot be woken: ${problem}` : 'It is starting.' };
   }
 
   async sablierHealthy(): Promise<boolean> {
@@ -343,6 +457,7 @@ export class Manager {
       addresses,
       members: group.members,
       idle: DEFAULT_IDLE,
+      editor: c.name in EDITORS,
     };
   }
 
@@ -427,7 +542,17 @@ export class Manager {
     // Its addresses are held too, so a second app queued meanwhile cannot
     // claim the same name or port.
     const keys = [...app.members.map((m) => m.container), ...app.addresses.map((a) => `addr:${a.key}`)];
-    return { job: this.guarded(keys, `Let ${app.id} sleep after ${app.idle} idle`, (log) => this.change(app, { ...this.state.apps, [app.id]: app }, log)) };
+    return {
+      job: this.guarded(keys, `Let ${app.id} sleep after ${app.idle} idle`, async (log) => {
+        // Without the copies, the other app loses its editor the first time
+        // this one sleeps.
+        if (EDITORS[app.id]) {
+          await this.takeCopies(app, this.byName().get(app.id)!);
+          log('Copied its list of file types.');
+        }
+        await this.change(app, { ...this.state.apps, [app.id]: app }, log);
+      }),
+    };
   }
 
   // A job that holds its containers until it ends, so no second change to
@@ -506,6 +631,7 @@ export class Manager {
   setPageOnly(id: string, pageOnly: boolean): { problem: string } | { job: Job } {
     const busy = this.busyApp(id);
     if (busy) return busy;
+    if (EDITORS[id]) return { problem: `Opening a document is what wakes ${id}.` };
     const app = this.state.apps[id];
     return {
       job: this.guarded(app.members.map((m) => m.container), pageOnly ? `${id}: only page visits wake it` : `${id}: any request wakes it`, async (log) => {
@@ -565,9 +691,7 @@ export class Manager {
     return {
       job: this.enqueue(duration ? `Keep ${id} awake for ${duration}` : `Wake ${id}`, async (log) => {
         if (!this.state.apps[id]) throw new Error(`${id} no longer sleeps, so it was left as it is.`);
-        const url = `${this.deps.sablierUrl}/api/strategies/poke?group=${encodeURIComponent(id)}&session_duration=${encodeURIComponent(span)}`;
-        const r = await this.fetcher(url, { signal: AbortSignal.timeout(15_000) });
-        if (!r.ok) throw new Error(`Sablier answered ${r.status}: ${(await r.text()).slice(0, 300)}`);
+        await this.poke(id, span);
         log(`Sablier is starting it; it stays up at least ${span}.`);
       }),
     };
@@ -580,6 +704,7 @@ export class Manager {
       job: this.enqueue(`Put ${id} to sleep`, async (log) => {
         const app = this.state.apps[id];
         if (!app) throw new Error(`${id} no longer sleeps, so it was left running.`);
+        await this.refuseWhileOpen([app]);
         await stopContainers(this.deps.run, app.members.map((m) => m.container));
         log('Stopped. The next visit wakes it.');
       }),
@@ -632,6 +757,10 @@ export class Manager {
     );
     const services = [...wanted].filter((s) => present.has(s));
     const elsewhere = this.containers.filter((c) => c.project === stack.project && c.service && wanted.has(c.service) && !present.has(c.service));
+
+    // Only the ones that slept already: until then OpenCloud's own reading
+    // keeps a connection to the editor at all times.
+    if (wanted.size) await this.refuseWhileOpen(stackBefore.filter((a) => a.members.some((m) => services.includes(m.service))));
 
     const oldNames = readOr(path.join(this.deps.dataDir, 'caddy', 'names.caddy'));
     const oldSites = readOr(path.join(this.deps.dataDir, 'caddy', 'sites.caddy'));
