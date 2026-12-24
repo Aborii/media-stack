@@ -32,6 +32,7 @@ SCAN_WAIT=${SCAN_WAIT:-8}
 JOIN_WAIT=${JOIN_WAIT:-90}
 JOIN_DELAY=${JOIN_DELAY:-3}
 LOCK_WAIT=${LOCK_WAIT:-240}
+ADDR_WAIT=${ADDR_WAIT:-15}
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
 
 NET_FILE=$NET_DIR/05-wifi-hotspot.network
@@ -156,6 +157,40 @@ DNS=$ADDR
 EOF
 }
 
+# systemd-networkd re-reads its .network files and reconfigures every link
+# whose file is new, changed or removed (networkctl(1), "reload").
+# `systemctl reload` signals it (SIGHUP; the unit is Type=notify-reload)
+# instead of going through D-Bus like `networkctl reload`: on this mini,
+# after one boot, networkd held no bus name and networkctl's reload and
+# reconfigure failed, so the hotspot's address never appeared.
+reload_network() {
+  systemctl reload systemd-networkd
+}
+
+address_is() {
+  ip -4 addr show dev "$IF" 2>/dev/null | grep -qF "inet $ADDR/"
+}
+
+has_address() {
+  waited=0
+  while [ "$waited" -lt "$ADDR_WAIT" ]; do
+    address_is && return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+lost_address() {
+  waited=0
+  while [ "$waited" -lt "$ADDR_WAIT" ]; do
+    address_is || return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
 start() {
   [ -e "$RUN_DIR/active" ] && { say "already running"; return 0; }
   write_ap_config || return 1
@@ -168,14 +203,25 @@ start() {
   touch "$RUN_DIR/active" || { say "cannot write $RUN_DIR"; return 1; }
   mark_firewall_stale
   systemctl stop "netplan-wpa-$IF.service"
-  networkctl reload
-  networkctl reconfigure "$IF"
+  reload_network
+  # Without its address the hotspot hands out nothing and the page cannot
+  # bind: a hotspot no phone can use. Checked, not assumed.
+  if ! has_address; then
+    say "the radio did not get $ADDR; going back to the saved networks"
+    stop
+    return 1
+  fi
   if ! systemctl start wifi-hotspot-ap.service; then
     say "the access point did not start; going back to the saved networks"
     stop
     return 1
   fi
-  reload_firewall
+  # The firewall lets the page and the services in only once it has read
+  # 10.42.0.0/24 off the radio. If that fails the hotspot stays up anyway:
+  # DHCP and ssh still get through the old rules, and a hotspot that is torn
+  # down would leave no way in at all. firewall-stale stays set, so the
+  # watchdog runs the firewall again once a network answers.
+  reload_firewall || say "WARNING: the firewall did not take the hotspot's network; only ssh will get through"
   # The watchdog's 5-minute recheck counts from here, so a fresh hotspot stays
   # up long enough for a phone to find it.
   date +%s > "$RUN_DIR/last-recheck"
@@ -186,10 +232,19 @@ start() {
 stop() {
   systemctl stop wifi-hotspot-page.service wifi-hotspot-ap.service
   rm -f "$NET_FILE" "$RUN_DIR/ap.conf"
-  networkctl reload
+  # networkd must really drop the hotspot's settings before the radio joins
+  # home: if it kept them, joining would bring back 10.42.0.1 and a DHCP
+  # server on the home network. A reload that did not take is followed by a
+  # restart, which reads the files afresh (netplan apply falls back the same
+  # way); the client starts with that restart, which is safe because the
+  # restarted networkd no longer has the hotspot's file.
+  if ! reload_network || ! lost_address; then
+    say "networkd kept the hotspot settings; restarting it"
+    systemctl restart systemd-networkd
+    lost_address || say "the radio still has $ADDR after a networkd restart"
+  fi
   ip -4 addr del "$ADDR/24" dev "$IF" 2>/dev/null
   systemctl start "netplan-wpa-$IF.service"
-  networkctl reconfigure "$IF"
   rm -f "$RUN_DIR/active"
   # The page's list of networks and its last error belong to this hotspot; a
   # later one scans afresh. join writes its own error after this.
