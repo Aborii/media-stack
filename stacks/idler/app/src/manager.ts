@@ -195,8 +195,8 @@ export class Manager {
       if (changed) this.save();
       this.refreshedAt = this.now();
       this.refreshError = null;
-      await this.tendEditors();
       await this.guardPorts();
+      await this.tendEditors();
     } catch (err) {
       this.refreshError = (err as Error).message;
     }
@@ -263,8 +263,12 @@ export class Manager {
   }
 
   private copies(id: string): Copies | null {
-    const text = readOr(this.copiesPath(id));
-    return text ? (JSON.parse(text) as Copies) : null;
+    // A damaged file counts as none, so the next refresh takes a new copy.
+    try {
+      return JSON.parse(readOr(this.copiesPath(id))) as Copies;
+    } catch {
+      return null;
+    }
   }
 
   // All or nothing: a copy that cannot be read whole leaves the last one.
@@ -290,8 +294,10 @@ export class Manager {
     writeAtomic(this.copiesPath(app.id), JSON.stringify({ startedAt: c.startedAt, items } satisfies Copies));
   }
 
+  // This and readyEditor also answer for an editor that is not saved as an
+  // app: while it is being set to sleep, the proxy asks before it is.
   copyOf(id: string, p: string): { type: string; body: Buffer } | null {
-    const item = this.state.apps[id] && EDITORS[id] ? this.copies(id)?.items[p] : undefined;
+    const item = EDITORS[id] ? this.copies(id)?.items[p] : undefined;
     return item ? { type: item.type, body: Buffer.from(item.body, 'base64') } : null;
   }
 
@@ -299,12 +305,13 @@ export class Manager {
   // editor. It wakes the editor, and restarts its idle timer if it is up, so
   // it cannot fall asleep between this answer and the document.
   async readyEditor(id: string): Promise<{ code: number; text: string }> {
+    if (!EDITORS[id]) return { code: 404, text: `${id} is not a document editor.` };
     const app = this.state.apps[id];
-    if (!app || !EDITORS[id]) return { code: 404, text: `${id} is not an editor that sleeps.` };
     let problem = '';
-    if (this.now() - (this.poked[id] ?? 0) >= WAKE_AGAIN_MS) await this.poke(id, app.idle).catch((err) => (problem = (err as Error).message));
-    const [c] = await readContainers(this.deps.run, [id]);
-    if (c.state === 'running' && c.health !== 'starting') return { code: 200, text: 'ready' };
+    if (app && this.now() - (this.poked[id] ?? 0) >= WAKE_AGAIN_MS) await this.poke(id, app.idle).catch((err) => (problem = (err as Error).message));
+    // Missing for a moment while it is recreated: the page asks again.
+    const [c] = await readContainers(this.deps.run, [id]).catch(() => []);
+    if (c?.state === 'running' && c.health !== 'starting') return { code: 200, text: 'ready' };
     return { code: 503, text: problem ? `It cannot be woken: ${problem}` : 'It is starting.' };
   }
 
@@ -672,9 +679,13 @@ export class Manager {
   }
 
   // Rewrites an orphan's stack from the saved apps, which drops its labels.
-  repairStack(container: string): { problem: string } | { job: Job } {
+  // An open document in an editor cannot be seen here: without its proxy
+  // lines, OpenCloud's own reading is always connected to it. So the owner has
+  // to say that none is.
+  repairStack(container: string, closed = false): { problem: string } | { job: Job } {
     const o = this.orphans().find((x) => x.container === container);
     if (!o) return { problem: `${container} needs no repair.` };
+    if (EDITORS[container] && !closed) return { problem: `Close any document open in ${container} first: a repair restarts it, which loses unsaved edits.` };
     if (this.busy.has(container)) return { problem: `${container} already has a change waiting.` };
     const stack = { project: o.project, workingDir: o.workingDir, configFiles: o.configFiles };
     const services = this.orphans().filter((x) => x.workingDir === o.workingDir).map((x) => x.service);

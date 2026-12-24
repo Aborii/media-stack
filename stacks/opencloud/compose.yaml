@@ -15,7 +15,8 @@
 # ties every token to the one address in OC_URL; a second address would show
 # the sign-in page and then fail. So both containers publish to 127.0.0.1 only,
 # and cloud. and office. under HOME_DOMAIN are the way in. tls-proxy's 19200
-# and 18095 still answer, but signing in there fails for that reason.
+# and 18095 still answer (18095 only while Euro-Office is awake), but signing in
+# there fails for that reason.
 #
 # Signing in. OpenCloud has its own accounts (its built-in IdP). The first
 # start creates "admin" with OPENCLOUD_ADMIN_PASSWORD; make your own account in

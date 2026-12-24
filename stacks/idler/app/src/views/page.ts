@@ -407,6 +407,13 @@ function wakeDialog(app) {
     (d) => api('/api/page-only', { app: app.id, pageOnly: d.querySelector('input[name=w]:checked').value === 'page' }));
 }
 
+function repairStack(name) {
+  if (!S.containers.find((c) => c.name === name).editor) return act('/api/repair-stack', { container: name });
+  showDialog('<h3>Repair ' + esc(name) + '?</h3><p><b>Close any open document first.</b> It restarts once, which loses edits that are not saved yet.</p>' +
+    '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Repair</button></div>',
+    () => api('/api/repair-stack', { container: name, closed: true }));
+}
+
 function offDialog(app) {
   showDialog('<h3>Keep ' + esc(app.id) + ' always on?</h3><p>It stops sleeping, its addresses go back to how they were, and ' + esc(app.members.join(', ')) + ' restart once.</p>' +
     '<div class="actions"><button class="btn" data-cancel>Cancel</button><button class="btn primary">Keep always on</button></div>',
@@ -424,7 +431,7 @@ document.addEventListener('click', (e) => {
   if (t.closest('[data-f]')) { filter = t.closest('[data-f]').dataset.f; return render(); }
   if (t.closest('[data-include]')) return includeDialog(t.closest('[data-include]').dataset.include);
   if (t.closest('[data-repair]')) return act('/api/repair', { app: t.closest('[data-repair]').dataset.repair });
-  if (t.closest('[data-repair-stack]')) return act('/api/repair-stack', { container: t.closest('[data-repair-stack]').dataset.repairStack });
+  if (t.closest('[data-repair-stack]')) return repairStack(t.closest('[data-repair-stack]').dataset.repairStack);
   if (t.closest('[data-dismiss]')) { dismissed.add(isNaN(+t.closest('[data-dismiss]').dataset.dismiss) ? t.closest('[data-dismiss]').dataset.dismiss : +t.closest('[data-dismiss]').dataset.dismiss); return renderJobs(); }
   if (!t.closest('#menu')) closeMenu();
 });

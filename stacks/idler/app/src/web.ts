@@ -62,6 +62,7 @@ export function stateJson(deps: WebDeps): Record<string, unknown> {
       lastMemory: m.state.lastMemory[c.name] ?? null,
       app: app?.id ?? null,
       locked: app ? null : m.lockOf(c),
+      editor: c.name in EDITORS,
       since: c.state === 'running' ? c.startedAt : c.finishedAt,
     };
   });
@@ -189,7 +190,7 @@ export function makePageHandler(deps: WebDeps): (req: IncomingMessage, res: Serv
       if (p === '/api/sleep') return answer(res, m.sleepNow(id));
       if (p === '/api/include') return answer(res, m.include(id));
       if (p === '/api/repair') return answer(res, m.repair(id));
-      if (p === '/api/repair-stack') return answer(res, m.repairStack(String(body.container ?? '')));
+      if (p === '/api/repair-stack') return answer(res, m.repairStack(String(body.container ?? ''), body.closed === true));
       return sendJson(res, 404, { error: 'no such action' });
     } catch (err) {
       return send(res, 500, `Something went wrong: ${(err as Error).message}\n`);

@@ -174,6 +174,55 @@ test('asking whether it is ready wakes it, and answers from the container as it 
   assert.equal((await m.readyEditor('opencloud')).code, 404);
 });
 
+test('review: while it is being set to sleep, the proxy already gets its answers', async () => {
+  const s = setup();
+  await s.m.refresh();
+  const seen: unknown[] = [];
+  const run = s.docker.run;
+  const m = new Manager({ run: async (a, o) => {
+    if (a[0] === 'compose') {
+      s.docker.containers.get('euro-office')!.health = 'starting';
+      seen.push(m.apps().length, m.copyOf('euro-office', '/hosting/discovery')?.body.toString(), await m.readyEditor('euro-office'));
+    }
+    return run(a, o);
+  }, dataDir: s.t.dataDir, homeCaddyfile: s.t.caddyfile, proxyContainer: 'home-proxy', sablierUrl: 'http://sablier:10000', homeDomain: 'home.test', fetcher: async (u) => new Response(String(u).endsWith('discovery') ? LIST : 'x'), settleMs: 0, sleep: async () => {} });
+  await m.refresh();
+  m.enable(ENABLE);
+  await m.idle();
+  assert.deepEqual(seen, [0, LIST, { code: 503, text: 'It is starting.' }]);
+});
+
+test('review: a damaged copy is taken again, and never stops the port guard', async () => {
+  const { t, m } = await enabled();
+  const file = path.join(t.dataDir, 'copies', 'euro-office.json');
+  writeFileSync(file, '{"startedAt": 17');
+  assert.equal(m.copyOf('euro-office', '/hosting/discovery'), null);
+  await m.refresh();
+  assert.equal(m.refreshError, null);
+  assert.equal(m.copyOf('euro-office', '/hosting/discovery')!.body.toString(), LIST);
+});
+
+test('review: a container missing for a moment is a wait, not an error', async () => {
+  const { m, docker } = await enabled();
+  docker.containers.delete('euro-office');
+  assert.equal((await m.readyEditor('euro-office')).code, 503);
+});
+
+test('review: repairing an editor no app owns needs a yes, since an open document cannot be seen', async () => {
+  const { t, m, docker } = await enabled();
+  m.state.apps = {};
+  await m.refresh();
+  await m.idle();
+  assert.deepEqual(m.orphans().map((o) => o.container), ['euro-office']);
+  const before = docker.calls.filter((c) => c.startsWith('compose')).length;
+  const r = m.repairStack('euro-office');
+  assert.ok('problem' in r && /Close any document/.test(r.problem));
+  assert.equal(docker.calls.filter((c) => c.startsWith('compose')).length, before);
+  const yes = m.repairStack('euro-office', true);
+  await m.idle();
+  assert.ok('job' in yes && yes.job.status === 'done', t.root);
+});
+
 test('what wakes it cannot be changed', async () => {
   const { m } = await enabled();
   const r = m.setPageOnly('euro-office', false);

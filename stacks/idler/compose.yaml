@@ -30,7 +30,9 @@
 # what that needs (app/src/editors.ts says why): a waiting page that keeps the
 # form and sends it on, a copy of the editor's list of file types for OpenCloud
 # to read while the editor sleeps, and keeping it awake, never stopped or
-# recreated from the page, while a document is open.
+# recreated from the page, while a document is open. While this page itself is
+# down, an editor that is awake works as before; one that is asleep is missing
+# from OpenCloud until the page is back, plus up to 30 seconds.
 #
 # PUTTING AN APP TO SLEEP
 #

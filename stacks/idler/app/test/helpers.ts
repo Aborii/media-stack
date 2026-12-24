@@ -1,7 +1,7 @@
 // A fake docker CLI: containers in memory, compose that applies an override's
 // labels and ports to the services it recreates, and a log of every call in
 // order, so the tests can check what happened and in which order.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Run, RunResult } from '../src/run.ts';
@@ -171,8 +171,10 @@ export function fakeDocker(list: FakeContainer[]): FakeDocker {
   return fake;
 }
 
+process.setMaxListeners(0);
 export function tempStack(): { root: string; dataDir: string; workingDir: string; composeFile: string; caddyfile: string } {
   const root = mkdtempSync(path.join(tmpdir(), 'idler-test-'));
+  process.on('exit', () => rmSync(root, { recursive: true, force: true }));
   const workingDir = path.join(root, 'stacks', 'tools');
   mkdirSync(workingDir, { recursive: true });
   const composeFile = path.join(workingDir, 'compose.yaml');
