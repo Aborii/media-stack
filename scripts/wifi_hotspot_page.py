@@ -1,7 +1,7 @@
 """The page the mini serves on its own hotspot, at http://10.42.0.1:8099.
 
 Two things on one page:
-  - every service, as a link by name (https://jellyfin.home.almofleh.dev, which
+  - every service except APIs and the dashboard's button helpers, as a link by name (https://jellyfin.home.almofleh.dev, which
     reaches Caddy and its real certificate, and wakes a sleeping app) and, when
     the port is open to every address, by address (http://10.42.0.1:8096);
   - a form to join a Wi-Fi: it writes /etc/netplan/70-joined-<id>.yaml and hands
@@ -25,6 +25,7 @@ hotspot's address alone, and the firewall only lets that address in while the
 hotspot runs.
 """
 
+import codecs
 import hashlib
 import html
 import ipaddress
@@ -59,9 +60,19 @@ JOIN_UNIT = "wifi-hotspot-join"
 MAX_BODY = 4096
 
 APP_LINE = re.compile(r"^\s*import\s+app(?:_upstream_host)?\s+(\S+)\s+(\d+)\s*$")
+HOST_LINE = re.compile(r"^\s*@([a-z0-9-]+)\s+host\s+([a-z0-9-]+)\.\{\$HOME_DOMAIN\}\s*$")
 # A section heading in the Caddyfile: a short comment of its own ("# Libraries"),
 # not a sentence of explanation.
 GROUP_LINE = re.compile(r"^\s*#\s*([A-Za-z][A-Za-z &]{1,30})\s*$")
+
+
+# Names a person never opens: an app's API (coming-api, aldafter-api) and the
+# helpers the dashboard's buttons call. They stay in the Caddyfile, off the page.
+HIDDEN_GROUPS = {"Dashboard buttons"}
+
+
+def hidden_service(group, name):
+    return name.endswith("-api") or group in HIDDEN_GROUPS
 
 
 def load_services(caddyfile_text):
@@ -79,8 +90,14 @@ def load_services(caddyfile_text):
             group = g.group(1).strip()
             continue
         m = APP_LINE.match(line)
-        if m:
+        if m and not hidden_service(group, m.group(1)):
             services.append((group, m.group(1), int(m.group(2))))
+            continue
+        # A site written out by hand (Coming Manager's, with its /_api path):
+        # by name only, as there is no single port to link by address.
+        h = HOST_LINE.match(line)
+        if h and h.group(1) == h.group(2) and not hidden_service(group, h.group(1)):
+            services.append((group, h.group(1), 0))
     return services
 
 
@@ -154,10 +171,56 @@ def public_ports(ss_output):
     return ports
 
 
+def decode_ssid(text):
+    """The real name behind wpa_cli's escaping: it writes non-printable bytes
+    as \\xNN, a quote as \\" and a backslash as \\\\, so "café" arrives as
+    caf\\xc3\\xa9. Shown and joined as is, that would be a network that does
+    not exist. None for a name that is empty, all zero bytes (a hidden
+    network), or not text."""
+    try:
+        raw = codecs.escape_decode(text.encode("ascii", "backslashreplace"))[0]
+        name = raw.decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not name.strip("\x00").strip():
+        return None
+    return name
+
+
 def read_scan(text):
-    """The networks seen before the radio became an access point: unique,
-    non-empty, sorted."""
-    return sorted({line for line in text.splitlines() if line.strip()})
+    """The networks seen before the radio became an access point, strongest
+    first: (ssid, signal dBm or None, open). One entry per name, at its best
+    signal. Lines are "signal<TAB>flags<TAB>ssid" (wifi-hotspot); a line with
+    no tab is a bare name."""
+    best = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            signal, flags, ssid = parts[0], parts[1], "\t".join(parts[2:])
+            try:
+                level = int(signal)
+            except ValueError:
+                level = None
+            is_open = not any(k in flags for k in ("WPA", "WEP", "SAE", "RSN"))
+        else:
+            ssid, level, is_open = line, None, False
+        ssid = decode_ssid(ssid)
+        if ssid is None:
+            continue
+        old = best.get(ssid)
+        if old is None or (level is not None and (old[1] is None or level > old[1])):
+            best[ssid] = (ssid, level, is_open)
+    return sorted(best.values(), key=lambda n: (n[1] is None, -(n[1] or 0), n[0].lower()))
+
+
+def signal_bars(level):
+    """0 to 4 bars for a signal in dBm."""
+    if level is None:
+        return 0
+    for bars, floor in ((4, -55), (3, -67), (2, -75), (1, -85)):
+        if level >= floor:
+            return bars
+    return 0
 
 
 def validate(ssid, password):
@@ -246,10 +309,28 @@ def ss_listening():
     return r.stdout
 
 
+DARK_VARS = "--bg:#111316;--card:#1b1e23;--text:#e8eaed;--muted:#9aa1ab;--line:#2c3037;--accent:#6ea0ff;--bad:#ffb4a9;--badbg:#3a1d1a;--warn:#ffd58a;--warnbg:#3a2e12"
+
+# Light by default; dark when the phone is dark (auto) or when chosen on the
+# page (data-theme, kept in localStorage by THEME_JS).
 STYLE = """
-:root{--bg:#f5f6f8;--card:#fff;--text:#1b1d21;--muted:#646a73;--line:#e3e6ea;--accent:#2563eb;--bad:#b42318;--badbg:#fef3f2}
-@media (prefers-color-scheme:dark){:root{--bg:#111316;--card:#1b1e23;--text:#e8eaed;--muted:#9aa1ab;--line:#2c3037;--accent:#6ea0ff;--bad:#ffb4a9;--badbg:#3a1d1a}}
+:root{--bg:#f5f6f8;--card:#fff;--text:#1b1d21;--muted:#646a73;--line:#e3e6ea;--accent:#2563eb;--bad:#b42318;--badbg:#fef3f2;--warn:#7a4b00;--warnbg:#fff4d6}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){""" + DARK_VARS + """}}
+:root[data-theme=dark]{""" + DARK_VARS + """}
 *{box-sizing:border-box}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:1rem}
+#theme{margin:0;padding:.45rem .8rem;font-size:.85rem;background:var(--card);color:var(--text);border:1px solid var(--line);white-space:nowrap}
+.offline{background:var(--warnbg);color:var(--warn);border-radius:.7rem;padding:.8rem 1rem;margin:1rem 0}
+.offline strong{display:block;font-size:1.05rem}
+.nets{display:grid;gap:.4rem;margin:.6rem 0}
+.net{display:flex;align-items:center;justify-content:space-between;gap:.6rem;margin:0;padding:.6rem .8rem;text-align:left;font-weight:500;background:var(--bg);color:var(--text);border:1px solid var(--line)}
+.net.picked{border-color:var(--accent);outline:2px solid var(--accent)}
+.net .ssid{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.net .meta{display:flex;align-items:center;gap:.5rem;font-size:.78rem;color:var(--muted)}
+.bars{display:inline-flex;align-items:flex-end;gap:2px;height:14px}
+.bars i{display:block;width:4px;background:var(--line);border-radius:1px}
+.bars i:nth-child(1){height:4px}.bars i:nth-child(2){height:7px}.bars i:nth-child(3){height:10px}.bars i:nth-child(4){height:14px}
+.bars i.on{background:var(--accent)}
 [hidden]{display:none!important}
 body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}
 main{max-width:64rem;margin:0 auto;padding:1.25rem 1rem 3rem}
@@ -277,7 +358,12 @@ h2{font-size:.85rem;text-transform:uppercase;letter-spacing:.06em;color:var(--mu
 .msg a{color:var(--accent)}
 """
 
-FILTER_JS = """
+# In <head>, before the page paints, so a chosen theme never flashes.
+THEME_HEAD_JS = """
+try{var t=localStorage.getItem('theme');if(t==='dark'||t==='light')document.documentElement.dataset.theme=t;}catch(e){}
+"""
+
+PAGE_JS = """
 document.getElementById('find').addEventListener('input',function(e){
   var q=e.target.value.trim().toLowerCase();
   document.querySelectorAll('section.group').forEach(function(s){
@@ -288,14 +374,57 @@ document.getElementById('find').addEventListener('input',function(e){
     s.hidden=shown===0;
   });
 });
+(function(){
+  var b=document.getElementById('theme'),root=document.documentElement;
+  var names={auto:'Theme: auto',dark:'Theme: dark',light:'Theme: light'};
+  function now(){return root.dataset.theme||'auto';}
+  function show(){b.textContent=names[now()];}
+  b.addEventListener('click',function(){
+    var next={auto:'dark',dark:'light',light:'auto'}[now()];
+    if(next==='auto'){delete root.dataset.theme;}else{root.dataset.theme=next;}
+    try{if(next==='auto')localStorage.removeItem('theme');else localStorage.setItem('theme',next);}catch(e){}
+    show();
+  });
+  show();
+})();
+document.querySelectorAll('.net').forEach(function(n){
+  n.addEventListener('click',function(){
+    document.querySelectorAll('.net').forEach(function(o){o.classList.remove('picked');});
+    n.classList.add('picked');
+    var ssid=document.getElementById('ssid'),pw=document.getElementById('password');
+    ssid.value=n.dataset.ssid;
+    pw.placeholder=n.dataset.open==='1'?'Open network: leave empty':'';
+    (n.dataset.open==='1'?ssid:pw).focus();
+  });
+});
 """
+
+
+def render_networks(networks):
+    esc = html.escape
+    if not networks:
+        return ('<p class="empty">No networks were seen before the hotspot started. '
+                'Type the name below.</p>')
+    items = []
+    for ssid, level, is_open in networks:
+        bars = signal_bars(level)
+        lit = "".join(f'<i class="{"on" if i < bars else ""}"></i>' for i in range(4))
+        tag = "open" if is_open else ""
+        items.append(
+            f'<button type="button" class="net" data-ssid="{esc(ssid)}" data-open="{1 if is_open else 0}">'
+            f'<span class="ssid">{esc(ssid)}</span>'
+            f'<span class="meta">{tag}<span class="bars" aria-label="signal {bars} of 4">{lit}</span></span>'
+            f'</button>'
+        )
+    return f'<div class="nets">{"".join(items)}</div>'
 
 
 def render_page(services, ports, domain, networks, error):
     esc = html.escape
     # Port 80 on the hotspot is sent to this page (the sign-in redirect), so
-    # the dashboard is reached by name only.
-    ports = set(ports) - {80}
+    # the dashboard is reached by name only; port 0 marks a site with no single
+    # port (by name only too).
+    ports = set(ports) - {80, 0}
     groups = {}
     for group, name, port in services:
         host = domain if name == "glance" else f"{name}.{domain}"
@@ -318,29 +447,31 @@ def render_page(services, ports, domain, networks, error):
         f'<section class="group"><h2>{esc(g)}</h2><div class="grid">{"".join(cards)}</div></section>'
         for g, cards in groups.items()
     ) or '<p class="empty">No services found.</p>'
-    options = "".join(f'<option value="{esc(n)}">' for n in networks)
     note = f'<p class="note">{esc(error)}</p>' if error else ""
     open_join = " open" if error else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>aboriis-mini</title><style>{STYLE}</style></head><body><main>
-<header><h1>aboriis-mini</h1>
-<p>You are on the mini's own Wi-Fi. There is no internet here, only the mini's services.</p></header>
+<title>aboriis-mini</title><script>{THEME_HEAD_JS}</script><style>{STYLE}</style></head><body><main>
+<header><h1>aboriis-mini</h1><button type="button" id="theme">Theme: auto</button></header>
+<div class="offline"><strong>You're offline</strong>
+This is the mini's own Wi-Fi. There is no internet here: only the mini's apps
+below work. To get back online, join a Wi-Fi.</div>
 {note}
 <details class="card"{open_join}><summary>Join a Wi-Fi</summary>
-<p>The hotspot turns off while the mini tries the network. If it cannot join
-within about two minutes, the hotspot comes back and this page says why.</p>
+<p>Tap a network the mini saw before the hotspot started, or type its name.
+The hotspot turns off while the mini tries it. If it cannot join within about
+two minutes, the hotspot comes back and this page says why.</p>
+{render_networks(networks)}
 <form method="post" action="/join">
-<label>Network name<input name="ssid" list="networks" required maxlength="32" autocomplete="off"></label>
-<datalist id="networks">{options}</datalist>
-<label>Password (empty for an open network)<input name="password" type="password" maxlength="64" autocomplete="off"></label>
+<label>Network name<input id="ssid" name="ssid" required maxlength="32" autocomplete="off"></label>
+<label>Password (empty for an open network)<input id="password" name="password" type="password" maxlength="64" autocomplete="off"></label>
 <button type="submit">Join</button>
 </form></details>
 <input id="find" type="search" placeholder="Find a service" autocomplete="off" aria-label="Find a service">
 {sections}
-</main><script>{FILTER_JS}</script></body></html>"""
+</main><script>{PAGE_JS}</script></body></html>"""
 
 
 def render_message(text):
@@ -348,7 +479,7 @@ def render_message(text):
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>aboriis-mini</title><style>{STYLE}</style></head><body><main class="msg">
+<title>aboriis-mini</title><script>{THEME_HEAD_JS}</script><style>{STYLE}</style></head><body><main class="msg">
 <header><h1>aboriis-mini</h1></header>
 <p>{html.escape(text)}</p><p><a href="/">Back to the hotspot page</a></p></main></body></html>"""
 

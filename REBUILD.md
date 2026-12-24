@@ -249,10 +249,15 @@ with an uplink, so the Pi's finding does not apply.
   tearing the hotspot down would leave no way in. Stopping checks that
   networkd dropped the hotspot's settings (restarting it if a reload did not
   take), so the hotspot's DHCP server never comes back on the home network.
-- **What phones get.** `http://10.42.0.1:8099` lists every service by name,
-  grouped under the Caddyfile's own headings, with a search box and a form to
-  join a Wi-Fi; a service whose port is open to every address also gets a link
-  by address. The page answers the hotspot's DNS itself (port 53 from hotspot
+- **What phones get.** `http://10.42.0.1:8099` says plainly that the phone is
+  offline, lists every service by name grouped under the Caddyfile's own
+  headings (hand-written sites like Coming Manager's too; `*-api` names and
+  the dashboard's button helpers are left off), with a search box, a theme
+  switch (auto, dark, light, kept on the phone) and a form to join a Wi-Fi.
+  The networks the radio saw just before the hotspot started are listed
+  strongest first, with signal bars and "open" marked, to tap instead of
+  typing; a hidden network can still be typed. A service whose port is open
+  to every address also gets a link by address. The page answers the hotspot's DNS itself (port 53 from hotspot
   phones is redirected to its port 5300; AdGuard keeps `*:53`): every name is
   `10.42.0.1`. The home names reach Caddy, whose wildcard certificate is real,
   so they work with no internet and wake sleeping apps. Any other name lands

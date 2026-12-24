@@ -513,6 +513,8 @@ teardown
 setup; hs_env
 printf 'aa\tbb\tcc\tdd\tHome Net\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
 check "known-visible: saved network in the scan → 0" test "$rc" = 0
+check "known-visible: the page's list keeps signal, flags and name" \
+  test "$(cat "$T/hs/scan")" = "$(printf 'cc\tdd\tHome Net')"
 printf 'aa\tbb\tcc\tdd\tCafe\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
 check "known-visible: only strangers → 1 (an empty saved ssid matches nothing)" test "$rc" = 1
 printf 'aa\tbb\tcc\tdd\tHome Net Guest\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
