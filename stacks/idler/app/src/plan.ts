@@ -218,6 +218,15 @@ function wakeLines(key: string, app: App, display: string): string[] {
   ];
 }
 
+// Sablier calls an app with no health check ready as soon as its container
+// runs, which can be seconds before it answers. So home-proxy keeps trying for
+// a while instead of giving a 502. It sends a request again only if the app
+// never took it, or if it is a GET (Caddy's own rule), so nothing is saved
+// twice. Not for an app only a page visit wakes: its background requests are
+// meant to fail at once while it sleeps, not to wait here.
+const WAIT_FOR_START = '\tlb_try_duration 15s';
+const waits = (app: App) => !app.pageOnly && !EDITORS[app.id];
+
 // What home-proxy imports. When Sablier does not answer, its handler ends the
 // request with a 500 before it reaches the app; handle_errors then sends it
 // there anyway, so an app that is up keeps working without Sablier. Ports in
@@ -241,12 +250,13 @@ export function caddyFiles(apps: App[], skipPorts: Set<number> = new Set()): { n
           '\theader_down Location "^http://(.*)$" "https://$1"',
           '}',
         ];
+        const first = waits(app) ? [...proxy.slice(0, -1), WAIT_FOR_START, '}'] : proxy;
         names.push(
           `@${key} host ${a.name}.{$HOME_DOMAIN}`,
           `handle @${key} {`,
           ...(EDITORS[app.id] ? editorLines(key, app, proxy).map((l) => `\t${l}`) : []),
           ...wakeLines(key, app, display),
-          ...proxy.map((l) => `\t${l}`),
+          ...first.map((l) => `\t${l}`),
           '}',
           // An editor also leans on this page, which gives a 502 when it is down.
           `handle_errors 500${EDITORS[app.id] ? ' 502' : ''} {`,
@@ -259,7 +269,8 @@ export function caddyFiles(apps: App[], skipPorts: Set<number> = new Set()): { n
       } else if (!skipPorts.has(a.port)) {
         const key = `idler_p${a.port}`;
         const proxy = `reverse_proxy 127.0.0.1:${a.backend}`;
-        sites.push(`http://:${a.port} {`, ...wakeLines(key, app, display), `\t${proxy}`, '\thandle_errors 500 {', `\t\t${proxy}`, '\t}', '}');
+        const first = waits(app) ? [`${proxy} {`, WAIT_FOR_START, '}'] : [proxy];
+        sites.push(`http://:${a.port} {`, ...wakeLines(key, app, display), ...first.map((l) => `\t${l}`), '\thandle_errors 500 {', `\t\t${proxy}`, '\t}', '}');
       }
     }
   }

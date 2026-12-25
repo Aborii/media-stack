@@ -85,7 +85,7 @@ test('the proxy files send the name to the moved port and serve the old one', ()
   assert.match(f.names, /@idler_n0 host stirling\.\{\$HOME_DOMAIN\}/);
   assert.match(f.names, /import wake idler_n0 stirling-pdf stirling 1h/);
   assert.match(f.names, /reverse_proxy 127\.0\.0\.1:28090/);
-  assert.match(f.sites, /http:\/\/:8090 \{\n\timport wake idler_p8090 stirling-pdf stirling 1h\n\treverse_proxy 127\.0\.0\.1:28090\n/);
+  assert.match(f.sites, /http:\/\/:8090 \{\n\timport wake idler_p8090 stirling-pdf stirling 1h\n\treverse_proxy 127\.0\.0\.1:28090 \{\n\t\tlb_try_duration 15s\n\t\}\n/);
   const skipped = caddyFiles([STIRLING], new Set([8090]));
   assert.doesNotMatch(skipped.sites, /:8090/);
   assert.match(skipped.names, /reverse_proxy 127\.0\.0\.1:8090/, 'with the port given back, the name goes to it again');
@@ -156,6 +156,23 @@ test('page only: a page visit wakes the app, a background request does not', () 
     assert.ok(text.includes(`@${key}_page header Accept *text/html*`));
     assert.match(text, new RegExp(`sablier @${key}_page http://127\\.0\\.0\\.1:10000 \\{\\s+group stirling-pdf\\s+session_duration 1h\\s+dynamic \\{\\s+display_name stirling\\s+\\}\\s+\\}`));
     assert.match(text, /reverse_proxy 127\.0\.0\.1:28090/);
+  }
+});
+
+test('an app that is still starting is waited for, on its name and its old port', () => {
+  const f = caddyFiles([STIRLING]);
+  const parts = (text: string) => text.split('handle_errors 500');
+  for (const text of [f.names, f.sites]) {
+    assert.match(parts(text)[0], /reverse_proxy 127\.0\.0\.1:28090 \{[^}]*lb_try_duration 15s\n\s*\}/);
+    assert.doesNotMatch(parts(text)[1], /lb_try/, 'with Sablier down nothing is starting it, so there is nothing to wait for');
+    assert.doesNotMatch(text, /lb_retry_match/, 'only GETs are sent again');
+  }
+});
+
+test('an app only a page visit wakes, and an editor, still fail at once while asleep', () => {
+  for (const app of [{ ...STIRLING, pageOnly: true }, { ...STIRLING, id: 'euro-office' }]) {
+    const f = caddyFiles([app]);
+    assert.doesNotMatch(f.names + f.sites, /lb_try/);
   }
 });
 
