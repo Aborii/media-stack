@@ -221,8 +221,9 @@ with an uplink, so the Pi's finding does not apply.
 
 - **How it starts.** `wifi-watchdog` (every minute) counts failed checks: a
   check passes when the router answers, or the internet (1.1.1.1) does through
-  the radio, so a router that ignores ping is left alone. From the third
-  failure, it asks `wifi-hotspot known-visible`: if no saved network is in the
+  the radio, so a router that ignores ping is left alone. Its first run is 30
+  seconds after boot. From the second failure (about a minute and a half
+  after a boot with no Wi-Fi), it asks `wifi-hotspot known-visible`: if no saved network is in the
   scan, it runs `wifi-hotspot start` instead of the usual restart, driver
   reload and reboot. A saved network that is in range but failing gets the
   usual healing first, and the hotspot from the 10th failed check anyway (a
@@ -279,10 +280,13 @@ with an uplink, so the Pi's finding does not apply.
   settings), and the hotspot comes back with the reason on the page. Only a phone with a hotspot address may
   post the form: containers, LXD guests and the cable to the PC can route to
   10.42.0.1 too.
-- **Getting back.** Every 5 minutes with nobody on the hotspot, the watchdog
-  stops it for about a minute and looks for a saved network. If none is in
-  range, or one is but nothing answers on it once the radio has had a minute
-  to join, the hotspot is back at the next check. A phone on it is not cut off
+- **Getting back.** Every minute with nobody on the hotspot, the watchdog
+  stops it and looks for a saved network: with none in range the hotspot is
+  back within about 20 seconds. If one is in range but nothing answers on it
+  once the radio has had 30 seconds to join, the hotspot is back at the next
+  check. With a phone on the hotspot, the page's "Try my saved Wi-Fi again"
+  button does the same at once (`wifi-hotspot retry`): the saved networks get
+  90 seconds, then the hotspot comes back with a note on the page. A phone on it is not cut off
   for 3 hours (a film); after that the check runs anyway, so a phone left
   connected cannot keep the mini off its home network. If the access point
   goes down on its own (a networkd restart stops it), the next check looks for
@@ -300,7 +304,59 @@ with an uplink, so the Pi's finding does not apply.
   starts, and the watchdog re-runs it once a router answers again. It also lets
   in DHCP requests (UDP 68 → 67) at all times: they come from `0.0.0.0`, before
   a phone has a hotspot address, and nothing listens on 67 while the mini is a
-  client.
+  client. The hotspot and the watchdog run the script itself with a 30-second
+  limit, never `media-stack-firewall.service`: that unit is ordered after
+  Docker, and on 2026-12-30 (storage disk missing, so Docker down) a restart
+  of it waited until the watchdog's own limit killed the hotspot half-started,
+  with no page and no redirects. The page and its redirects also start before
+  the firewall step. Runs of the script take a lock, one at a time.
+- **Following a move (`home-net-sync`).** Every minute, outside Docker, it
+  reads the network the Wi-Fi is on and, for each part not yet done for that
+  network: Tailscale advertises that subnet in place of the one it advertised
+  before, the `home-mini` tunnel's route moves the same way (routes set by
+  hand, on either, stay; the cloudflared step runs as aborii, never root),
+  `home.<domain>` and `*.home.<domain>` point at the mini's address (the same
+  token as home-dns), and the firewall re-reads the subnet (once per boot as
+  well, even with its unit disabled, since that leaves its rules loaded). On
+  its first run it keeps routes it did not add, so a route left from a move
+  done by hand before install (an old `192.168.x.0/24`) is removed by hand
+  once, in Tailscale's route settings or `cloudflared tunnel route ip delete`.
+  A part that fails is
+  tried the next minute; a crash still saves what was done. Nothing runs while
+  the hotspot is up. A new Tailscale range still needs approving in the admin
+  page, unless an `autoApprovers` rule covers the mini's ranges.
+- **The storage disk (`home-net-sync` too).** Docker and every app need
+  `/srv/storage`. When it is missing, or still mounted from a disk pulled out
+  (the kernel marks it `shutdown`; on 2026-12-30 it sat like that, Docker down,
+  until it was unmounted by hand), it posts a Telegram message (topic
+  backups). As soon as the disk's `UUID=` device from `/etc/fstab` is there
+  again, it detaches the dead mount (`umount -l`), starts `srv-storage.mount`,
+  then starts every enabled unit that needs the disk (Docker, `smbd`, `nmbd`,
+  and restarts `media-stack-backup-trigger.path` so it watches the new mount).
+  Samba and the watcher fail at boot without the disk and nothing else
+  restarts them; Docker comes back by itself only when something connects to
+  its socket. It posts once more when Docker is running, if it had posted
+  that the disk was gone. Around that:
+  - With nothing mounted, a mount still queued or running (fsck of a 10 TB
+    disk can take hours) is waited for, with no "unplug it" message, and one
+    message after ten minutes. A disk that is plugged in but won't mount gets
+    its own message, pointing at `journalctl -u srv-storage.mount`. A dead
+    mount that won't clear gets one message and is tried again every minute;
+    no mount is tried over it, and nothing counts as a remount.
+  - This job undoes nothing done by hand: a Docker stopped with the disk
+    mounted stays stopped, and a disk unmounted while still plugged in is
+    left unmounted (one message says so). Systemd itself still mounts it
+    again, and starts Docker, when something connects to Docker's socket.
+  - A disk that drops out again after it was remounted gets a message each
+    time; after two good remounts it is left unmounted (each drop cuts the
+    apps' databases off mid-write) until a reboot. Mounted by hand meanwhile,
+    a later drop is reported again but still not remounted. The count starts
+    again once the disk has stayed mounted for an hour, so drops more than an
+    hour apart are always remounted.
+  - Docker that still won't start after three tries gets one message, and is
+    left to `journalctl -u docker`.
+  State in
+  `/var/lib/home-net-sync/state.json`; log `journalctl -u home-net-sync`.
 
 Install, or reinstall after a change:
 
@@ -317,6 +373,7 @@ Tests, with every system command stubbed (safe anywhere):
 ```bash
 scripts/test-wifi-hotspot.sh
 python3 -I scripts/test_wifi_hotspot_page.py
+python3 -I scripts/test_home_net_sync.py
 ```
 
 To try it without leaving: `sudo wifi-hotspot start`, then `sudo wifi-hotspot
@@ -324,7 +381,7 @@ stop` from the hotspot or a screen (the mini has no other way in while it
 runs, unless the cable to the PC is plugged in). Run by hand, start and stop
 take the watchdog's lock, so its every-minute check cannot stop a hotspot
 that is still coming up. With no phone on it, the watchdog takes the mini
-home again about 5 minutes after the start.
+home again a minute or two after the start.
 
 ## Phase 2 — the stack
 

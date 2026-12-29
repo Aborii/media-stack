@@ -38,6 +38,8 @@ DNS_PORT=${HOTSPOT_DNS_PORT:-5300}
 PAGE_PORT=${HOTSPOT_PAGE_PORT:-8099}
 LISTEN_WAIT=${LISTEN_WAIT:-10}
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
+FIREWALL=${FIREWALL:-/home/aborii/media-stack/scripts/host-firewall.sh}
+FIREWALL_WAIT=${FIREWALL_WAIT:-30}
 
 NET_FILE=$NET_DIR/05-wifi-hotspot.network
 
@@ -50,9 +52,17 @@ say() { echo "wifi-hotspot: $*"; }
 # ends sh half-way.
 mark_firewall_stale() { touch "$RUN_DIR/firewall-stale"; }
 
+# The firewall script itself, with a time limit, never its unit: the unit is
+# ordered after docker.service, and when Docker cannot start (its disk
+# missing at boot, 2026-12-30) a restart waited for it until the watchdog's
+# own time limit killed the hotspot half-started, with no page and no
+# redirects. The script only needs iptables.
 reload_firewall() {
-  systemctl -q is-enabled media-stack-firewall.service 2>/dev/null || return 0
-  systemctl restart media-stack-firewall.service
+  # Always re-run, even when its unit is disabled: disabling the unit does not
+  # take the rules out (oneshot, no ExecStop), and rules left with the old
+  # home subnet would lock the hotspot's phones out of the page and DNS.
+  [ -x "$FIREWALL" ] || return 0
+  timeout "$FIREWALL_WAIT" env WAN_IF="$IF" "$FIREWALL"
 }
 
 # The saved networks, one SSID per line, read from the file netplan generated
@@ -85,7 +95,10 @@ known_visible() {
     grep -q 'network={' "$WPA_CONF" 2>/dev/null && return 2
     return 1
   fi
-  scan=$(visible_scan) || return 2
+  # Right after the client service starts, wpa_supplicant can still be busy
+  # with its own first scan: one more try before "cannot tell", which keeps
+  # the hotspot down for a minute and more.
+  scan=$(visible_scan) || { sleep 5; scan=$(visible_scan); } || return 2
   printf '%s\n' "$scan" > "$RUN_DIR/scan"
   visible=$(printf '%s\n' "$scan" | cut -f3)
   # netplan escapes non-ASCII as octal (caf\303\251), wpa_cli as hex
@@ -274,22 +287,26 @@ start() {
     stop
     return 1
   fi
-  # The firewall lets the page and the services in only once it has read
-  # 10.42.0.0/24 off the radio. If that fails the hotspot stays up anyway:
-  # DHCP and ssh still get through the old rules, and a hotspot that is torn
-  # down would leave no way in at all. firewall-stale stays set, so the
-  # watchdog runs the firewall again once a network answers.
-  reload_firewall || say "WARNING: the firewall did not take the hotspot's network; only ssh will get through"
-  # The watchdog's 5-minute recheck counts from here, so a fresh hotspot stays
-  # up long enough for a phone to find it.
+  # The watchdog's recheck counts from here, so a fresh hotspot stays up long
+  # enough for a phone to find it.
   date +%s > "$RUN_DIR/last-recheck"
-  # The redirects send DNS and plain web to the page: without the page they
-  # would black-hole every name, so each goes on only once its port listens.
+  # The page and its redirects first: they are what a phone needs, and
+  # nothing below may hold them back. The redirects send DNS and plain web to
+  # the page: without the page they would black-hole every name, so each goes
+  # on only once its port listens.
   if systemctl start wifi-hotspot-page.service; then
     portal_on
   else
     say "the setup page did not start; the hotspot's DNS stays with AdGuard"
   fi
+  # The firewall lets the page and the services in only once it has read
+  # 10.42.0.0/24 off the radio. If that fails the hotspot stays up anyway:
+  # DHCP and ssh still get through the old rules, and a hotspot that is torn
+  # down would leave no way in at all. firewall-stale stays set, so the
+  # watchdog runs the firewall again once a network answers. A run that
+  # never left the firewall in place (no rules at all, as after a failed
+  # boot run) lets the hotspot in too: HOST-IN drops nothing it does not have.
+  reload_firewall || say "WARNING: the firewall did not take the hotspot's network; only ssh will get through"
   say "running as $SSID at $ADDR"
 }
 
@@ -311,9 +328,11 @@ stop() {
   ip -4 addr del "$ADDR/24" dev "$IF" 2>/dev/null
   systemctl start "netplan-wpa-$IF.service"
   rm -f "$RUN_DIR/active"
-  # The page's list of networks and its last error belong to this hotspot; a
-  # later one scans afresh. join writes its own error after this.
-  rm -f "$RUN_DIR/scan" "$RUN_DIR/join-error"
+  # The page's list of networks belongs to this hotspot; a later one scans
+  # afresh. Its last error stays, so a phone that comes back after a minute's
+  # recheck still reads why a join failed: join and retry clear it when they
+  # start, and the watchdog once a network works.
+  rm -f "$RUN_DIR/scan"
   say "stopped; back to the saved networks"
 }
 
@@ -372,6 +391,32 @@ join() {
   return 1
 }
 
+# The page's "try my Wi-Fi again": the hotspot off, the saved networks tried
+# for JOIN_WAIT, and the hotspot back if none answers. Like join, without a
+# new network; for when a phone is on the hotspot and the watchdog's own
+# retries wait for it to leave.
+retry() {
+  exec 9>"$RUN_DIR/lock"
+  if ! flock -w "$LOCK_WAIT" 9; then
+    printf 'The mini was busy and did not try. Try again in a minute.\n' > "$RUN_DIR/join-error"
+    say "the watchdog held the lock too long"
+    return 1
+  fi
+  rm -f "$RUN_DIR/join-error"
+  sleep "$JOIN_DELAY"
+  stop
+  waited=0
+  while [ "$waited" -lt "$JOIN_WAIT" ]; do
+    if online; then say "back on a saved network"; return 0; fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+  rm -f "$RUN_DIR/scan"
+  printf 'No saved Wi-Fi answered. Pick a network below, or try again later.\n' > "$RUN_DIR/join-error"
+  if start; then say "no saved network answered; hotspot back"; else say "no saved network answered, and the hotspot did not come back"; fi
+  return 1
+}
+
 mkdir -p "$RUN_DIR"
 # The watchdog holds the lock on fd 9 when it calls start or stop, and the
 # child inherits it. Run by hand (`sudo wifi-hotspot start`), take the lock
@@ -389,6 +434,7 @@ case ${1:-} in
   start) take_lock_unless_held; start ;;
   stop) take_lock_unless_held; stop ;;
   join) join "${2:-}" ;;
+  retry) retry ;;
   known-visible) known_visible ;;
-  *) echo "usage: wifi-hotspot start|stop|join <file>|known-visible" >&2; exit 2 ;;
+  *) echo "usage: wifi-hotspot start|stop|join <file>|retry|known-visible" >&2; exit 2 ;;
 esac

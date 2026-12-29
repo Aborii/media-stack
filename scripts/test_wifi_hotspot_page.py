@@ -398,6 +398,68 @@ class MayJoin(unittest.TestCase):
         self.assertFalse(page.may_join("not-an-ip", None, None))
 
 
+class Retry(unittest.TestCase):
+    def test_button_on_the_page(self):
+        out = page.render_page([], set(), "d", [], "")
+        self.assertIn('<form method="post" action="/retry"', out)
+        self.assertIn("Try my saved Wi-Fi again", out)
+
+    def test_retry_starts_in_the_join_unit(self):
+        with mock.patch.object(page, "join_running", return_value=False), \
+             mock.patch.object(page.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            status, _ = page.handle_retry()
+        self.assertEqual(status, 202)
+        args = run.call_args[0][0]
+        self.assertEqual(args[:2], ["systemd-run", f"--unit={page.JOIN_UNIT}"])
+        self.assertEqual(args[-2:], [page.HOTSPOT, "retry"])
+
+    def test_retry_refused_while_a_join_runs(self):
+        with mock.patch.object(page, "join_running", return_value=True), \
+             mock.patch.object(page, "run_hotspot") as run:
+            status, _ = page.handle_retry()
+        self.assertEqual(status, 409)
+        run.assert_not_called()
+
+    def test_retry_that_cannot_start(self):
+        with mock.patch.object(page, "join_running", return_value=False), \
+             mock.patch.object(page, "run_hotspot", return_value=False):
+            self.assertEqual(page.handle_retry()[0], 500)
+
+
+class RetryLive(unittest.TestCase):
+    """The /retry form through the real handler: only from a hotspot phone."""
+
+    def setUp(self):
+        addr = mock.patch.object(page, "ADDR", "127.0.0.1")
+        addr.start()
+        self.addCleanup(addr.stop)
+        self.server = page.ThreadingHTTPServer(("127.0.0.1", 0), page.Handler)
+        self.addCleanup(self.server.server_close)
+        self.port = self.server.server_address[1]
+        port = mock.patch.object(page, "PORT", self.port)
+        port.start()
+        self.addCleanup(port.stop)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+
+    def post(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request("POST", "/retry", body="", headers={"Host": f"127.0.0.1:{self.port}", "Content-Length": "0"})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status
+
+    def test_not_from_the_hotspot_is_refused(self):
+        # 127.0.0.1 is not a hotspot lease (the hotspot net is ADDR/24 with ADDR
+        # itself refused), so this is the container or cable case.
+        with mock.patch.object(page, "run_hotspot") as run:
+            self.assertEqual(self.post(), 403)
+        run.assert_not_called()
+
+
 class Join(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

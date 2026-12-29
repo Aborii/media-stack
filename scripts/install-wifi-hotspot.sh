@@ -24,11 +24,14 @@ echo "== scripts =="
 install -m 755 "$REPO/scripts/wifi-hotspot" /usr/local/sbin/wifi-hotspot
 install -d -m 755 /usr/local/lib/wifi-hotspot
 install -m 644 "$REPO/scripts/wifi_hotspot_page.py" /usr/local/lib/wifi-hotspot/page.py
-note "installed into /usr/local/sbin and /usr/local/lib/wifi-hotspot (the watchdog comes last)"
+install -d -m 755 /usr/local/lib/home-net-sync
+install -m 644 "$REPO/scripts/home_net_sync.py" /usr/local/lib/home-net-sync/home_net_sync.py
+note "installed into /usr/local/sbin and /usr/local/lib (the watchdog comes last)"
 
 echo
 echo "== units =="
-for unit in wifi-watchdog.service wifi-watchdog.timer wifi-hotspot-ap.service wifi-hotspot-page.service; do
+for unit in wifi-watchdog.service wifi-watchdog.timer wifi-hotspot-ap.service wifi-hotspot-page.service \
+            home-net-sync.service home-net-sync.timer; do
   install -m 644 "$REPO/systemd/$unit" "$UNITS/$unit"
 done
 systemctl daemon-reload
@@ -60,14 +63,25 @@ echo
 echo "== watchdog =="
 # Last, once the password is in: the firewall needs the DHCP rule for phones
 # on the hotspot, and the watchdog must not reach a hotspot it cannot start.
-if systemctl -q is-enabled media-stack-firewall.service 2>/dev/null; then
-  systemctl restart media-stack-firewall.service
+# The firewall script itself with a time limit, not its unit, which waits for
+# Docker (and Docker for the storage disk).
+if timeout 30 env WAN_IF=wlp132s0f0 "$REPO/scripts/host-firewall.sh" >/dev/null 2>&1; then
   note "firewall re-applied (DHCP for the hotspot)"
+else
+  note "firewall not re-applied now; it runs again at the next boot or network change"
 fi
 install -m 755 "$REPO/scripts/wifi-watchdog" /usr/local/sbin/wifi-watchdog
 systemctl enable --now wifi-watchdog.timer
 note "watchdog installed and its timer enabled; the hotspot units are started by it only"
 
 echo
+echo "== network follower =="
+# Moves Tailscale's route, the tunnel's route, the DNS and the firewall to
+# whatever network the mini is on, within a minute of a change; and warns on
+# Telegram when the storage disk is missing.
+systemctl enable --now home-net-sync.timer
+note "home-net-sync enabled; it runs every minute (journalctl -u home-net-sync)"
+
+echo
 echo "== state =="
-systemctl list-timers wifi-watchdog.timer --no-pager | head -2
+systemctl list-timers wifi-watchdog.timer home-net-sync.timer --no-pager | head -3
