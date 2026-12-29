@@ -424,6 +424,10 @@ def handle_storage(state, env_text):
         return
     state["disk_recovering"] = True
     state.pop("disk_starts", None)
+    # Dead means it was mounted from a device now gone: a pending remount did
+    # happen, even if it dropped before any pass saw it mounted.
+    if status == "dead" and state.pop("disk_remount_pending", None):
+        state["disk_remounts"] = state.get("disk_remounts", 0) + 1
     remounts = state.get("disk_remounts", 0)
     # Only with nothing mounted: over a dead mount, a queued start is one
     # waiting for the old device, which never comes (2026-12-30).

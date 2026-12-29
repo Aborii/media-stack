@@ -710,6 +710,47 @@ class Storage(unittest.TestCase):
             starts = sum(c[:3] == ["systemctl", "start", "--no-block"] for c in f.calls)
             self.assertEqual(starts, hns.MAX_STARTS)
 
+    def test_a_slow_remount_that_drops_before_a_pass_sees_it_still_counts(self):
+        with Fake(disk="dead", device=True, docker=True) as f:
+            real = f.run
+
+            def run(cmd, timeout=None):
+                if cmd[:3] == ["systemctl", "start", "srv-storage.mount"]:
+                    f.calls.append(cmd)
+                    f.jobs = "12 srv-storage.mount start running"
+                    f.disk = "missing"
+                    return 124, ""
+                return real(cmd, timeout)
+            state = {"disk_boot": "boot-1", "disk_remounts": 1}
+            with mock.patch.object(hns, "run", run):
+                state = hns.sync(state, ENV)   # slow start: pending, waiting
+                f.jobs, f.disk = "", "dead"    # mounted, then dropped in the minute
+                state = hns.sync(state, ENV)
+                state = hns.sync(state, ENV)
+            mounts = sum(c[:3] == ["systemctl", "start", "srv-storage.mount"] for c in f.calls)
+            self.assertEqual(mounts, 1)
+            self.assertEqual(state["disk_remounts"], 2)
+            self.assertIn("no longer remounted", texts()[-1])
+
+    def test_a_new_boot_drops_a_pending_remount(self):
+        with Fake(disk="ok", docker=True):
+            state = hns.sync({"disk_boot": "old", "disk_remount_pending": True,
+                              "disk_remounts": 1}, ENV)
+        self.assertNotIn("disk_remounts", state)
+        self.assertNotIn("disk_remount_pending", state)
+
+    def test_an_hour_mounted_by_hand_releases_the_hold(self):
+        clock = [1000.0]
+        with Fake(disk="ok", docker=True) as f, \
+                mock.patch.object(hns.time, "monotonic", lambda: clock[0]):
+            state = hns.sync({"disk_boot": "boot-1", "disk_remounts": 2, "disk_flaky": True}, ENV)
+            clock[0] += 3601
+            state = hns.sync(state, ENV)
+            f.disk = "dead"
+            state = hns.sync(state, ENV)
+            self.assertTrue(f.ran("umount", "-l"))
+            self.assertEqual(f.disk, "ok")
+
     def test_device_read_from_fstab(self):
         with Fake():
             self.assertEqual(hns.storage_device(), os.path.join(hns.BY_UUID, "11e8"))
