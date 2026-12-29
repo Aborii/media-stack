@@ -63,12 +63,12 @@ case "$*" in
   "start wifi-hotspot-page.service") exit ${PAGE_RC:-0} ;;
   "start wifi-hotspot-ap.service") exit ${AP_RC:-0} ;;
   *"is-active wifi-hotspot-ap.service"*) exit ${AP_ACTIVE_RC:-0} ;;
-  *is-enabled*) exit 0 ;;
+  *is-enabled*) [ -n "${FW_OFF:-}" ] && exit 1; exit 0 ;;
 esac
 exit 0'
   stub wpa_cli    'case "$*" in
   *scan_results*) printf "bssid / frequency / signal level / flags / ssid\n"; [ -f "${SCAN_FILE:-/nonexistent}" ] && cat "$SCAN_FILE"; exit 0 ;;
-  *scan*) exit ${SCAN_RC:-0} ;;
+  *scan*) if [ -n "${SCAN_FAIL_ONCE:-}" ] && [ ! -e "$T/scanned-once" ]; then touch "$T/scanned-once"; exit 1; fi; exit ${SCAN_RC:-0} ;;
 esac'
   # The hotspot as the watchdog sees it: logs, and answers known-visible.
   stub hotspot    'echo "hotspot $*" >> "$LOG"; [ "$1" = known-visible ] && exit ${KNOWN_RC:-1}; exit ${HOTSPOT_RC:-0}'
@@ -80,7 +80,7 @@ esac'
   export FIREWALL=$T/bin/firewall
   # Booted 100 s ago unless a test says otherwise, so no reboot is allowed.
   echo "100.00 200.00" > "$T/uptime"; export UPTIME_FILE=$T/uptime
-  unset NO_ADDR RELOAD_FAILS FW_RC PAGE_RC NO_DNS_LISTEN NO_WEB_LISTEN GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
+  unset FW_OFF SCAN_FAIL_ONCE NO_ADDR RELOAD_FAILS FW_RC PAGE_RC NO_DNS_LISTEN NO_WEB_LISTEN GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
 }
 
 teardown() { rm -rf "$T"; }
@@ -514,7 +514,7 @@ teardown
 setup; hs_env
 printf 'Old Cafe\n' > "$T/hs/scan"; printf 'Could not join X.\n' > "$T/hs/join-error"; hotspot stop
 check "stop: the page's old network list goes" test ! -e "$T/hs/scan"
-check "stop: the page's old error goes" test ! -e "$T/hs/join-error"
+check "stop: the page's last error stays, so a phone back after a recheck still reads it" test -e "$T/hs/join-error"
 teardown
 
 setup; hs_env
@@ -534,6 +534,15 @@ printf 'aa\tbb\tcc\tdd\tHome Net Guest\n' > "$T/scanres"; SCAN_FILE=$T/scanres h
 check "known-visible: a longer name is not a match" test "$rc" = 1
 SCAN_RC=1 hotspot known-visible; rc=$?
 check "known-visible: scan failed → 2" test "$rc" = 2
+printf 'aa\tbb\tcc\tdd\tHome Net\n' > "$T/scanres"; rm -f "$T/scanned-once"
+SCAN_FAIL_ONCE=1 SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: a scan busy right after the client starts is tried once more" test "$rc" = 0
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; FW_OFF=1 hotspot start
+check "firewall switched off by hand: the hotspot leaves it off" not_logged "firewall WAN_IF"
+check "... and still starts" test -e "$T/hs/active"
 teardown
 
 setup; hs_env

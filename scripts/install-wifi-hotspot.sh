@@ -68,7 +68,7 @@ echo "== watchdog =="
 if timeout 30 env WAN_IF=wlp132s0f0 "$REPO/scripts/host-firewall.sh" >/dev/null 2>&1; then
   note "firewall re-applied (DHCP for the hotspot)"
 else
-  note "firewall not re-applied now; home-net-sync runs it again within a minute"
+  note "firewall not re-applied now; it runs again at the next boot or network change"
 fi
 install -m 755 "$REPO/scripts/wifi-watchdog" /usr/local/sbin/wifi-watchdog
 systemctl enable --now wifi-watchdog.timer

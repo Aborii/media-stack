@@ -114,6 +114,7 @@ stop_hotspot() { "$HOTSPOT" stop; }
 # time limit, never its unit, which waits for Docker (see wifi-hotspot).
 reload_firewall() {
   [ -x "$FIREWALL" ] || return 0
+  systemctl -q is-enabled media-stack-firewall.service 2>/dev/null || return 0
   timeout "$FIREWALL_WAIT" env WAN_IF="$IF" "$FIREWALL"
 }
 
@@ -201,7 +202,8 @@ if connected; then
   [ "$DRY_RUN" = 1 ] || rm -f "$NETPLAN_DIR"/70-joined-*.yaml.bak
   # A network works again: the next trouble may reboot before the hotspot
   # once more, and the hotspot may be tried again.
-  rm -f "$STATE_DIR/rebooted-before-hotspot" "$HOTSPOT_DIR/broken" "$HOTSPOT_DIR/ap-drops"
+  rm -f "$STATE_DIR/rebooted-before-hotspot" "$HOTSPOT_DIR/broken" "$HOTSPOT_DIR/ap-drops" \
+        "$HOTSPOT_DIR/join-error"
   exit 0
 fi
 
@@ -212,7 +214,7 @@ echo "router ${GW:-(none)} unreachable on $IF ($fails checks in a row)"
 # Nothing saved in range: restarting the radio or the box will not find one.
 # After HOTSPOT_ANYWAY failures the hotspot starts whatever the scan says: a
 # saved network can be in range and still unusable (too weak from the garden,
-# its password changed). The 5-minute recheck tries it again, and comes
+# its password changed). The every-minute recheck tries it again, and comes
 # straight back to the hotspot if nothing answers on it. One exception: with
 # a saved network in range (or a scan that fails) and a reboot allowed, one
 # reboot comes first, so a

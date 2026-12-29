@@ -36,6 +36,8 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+# By name: this module's own http() below would hide the http package.
+from http.client import HTTPException
 
 IF = os.environ.get("IF", "wlp132s0f0")
 ENV_FILE = os.environ.get("ENV_FILE", "/home/aborii/media-stack/docker-compose.env")
@@ -43,6 +45,7 @@ STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/home-net-sync/state.json")
 HOTSPOT_ACTIVE = os.environ.get("HOTSPOT_ACTIVE", "/run/wifi-hotspot/active")
 CLOUDFLARED = os.environ.get("CLOUDFLARED", "/home/aborii/.local/bin/cloudflared")
 CF_CERT = os.environ.get("CF_CERT", "/home/aborii/.cloudflared/cert.pem")
+CF_USER = os.environ.get("CF_USER", "aborii")
 TUNNEL = os.environ.get("TUNNEL", "home-mini")
 FIREWALL = os.environ.get("FIREWALL", "/home/aborii/media-stack/scripts/host-firewall.sh")
 STORAGE = os.environ.get("STORAGE", "/srv/storage")
@@ -79,9 +82,9 @@ def http(method, url, token, body=None):
     except urllib.error.HTTPError as e:
         try:
             return e.code, json.loads(e.read() or b"null")
-        except ValueError:
+        except (ValueError, OSError, HTTPException):
             return e.code, None
-    except (OSError, ValueError):
+    except (OSError, ValueError, HTTPException):
         return 0, None
 
 
@@ -113,20 +116,29 @@ def home_network(addr_output, route_output):
     return str(iface.ip), str(iface.network)
 
 
-def sync_tailscale(subnet):
+def sync_tailscale(subnet, previous):
+    """Advertise the home subnet in place of the one this job advertised
+    before (previous); any other route, set by hand, stays."""
     code, out = run(["tailscale", "debug", "prefs"])
-    if code == 0:
-        try:
-            if json.loads(out).get("AdvertiseRoutes") == [subnet]:
-                return True
-        except ValueError:
-            pass
-    code, _ = run(["tailscale", "set", f"--advertise-routes={subnet}"])
+    if code != 0:
+        return False
+    try:
+        current = json.loads(out).get("AdvertiseRoutes") or []
+    except ValueError:
+        return False
+    wanted = [r for r in current if r != previous and r != subnet] + [subnet]
+    if sorted(wanted) == sorted(current):
+        return True
+    code, _ = run(["tailscale", "set", f"--advertise-routes={','.join(wanted)}"])
     return code == 0
 
 
-def sync_tunnel(subnet):
-    base = [CLOUDFLARED, "--origincert", CF_CERT, "tunnel"]
+def sync_tunnel(subnet, previous):
+    """The tunnel's route to the home subnet, in place of the one this job
+    added before (previous); any other route of the tunnel stays. Run as the
+    tunnel's owner, with its own certificate: root never runs a file that a
+    normal user can replace."""
+    base = ["runuser", "-u", CF_USER, "--", CLOUDFLARED, "--origincert", CF_CERT, "tunnel"]
     code, out = run(base + ["route", "ip", "show", "--output", "json"])
     if code != 0:
         return False
@@ -139,18 +151,10 @@ def sync_tunnel(subnet):
         code, _ = run(base + ["route", "ip", "add", subnet, TUNNEL])
         if code != 0:
             return False
-    ok = True
-    for net in nets - {subnet}:
-        # Only private ranges this job could have added: never a route set by
-        # hand for something else.
-        try:
-            private = ipaddress.ip_network(net).is_private
-        except ValueError:
-            private = False
-        if private:
-            code, _ = run(base + ["route", "ip", "delete", net])
-            ok = ok and code == 0
-    return ok
+    if previous and previous != subnet and previous in nets:
+        code, _ = run(base + ["route", "ip", "delete", previous])
+        return code == 0
+    return True
 
 
 def sync_dns(address, env_text):
@@ -190,7 +194,12 @@ def sync_dns(address, env_text):
 
 
 def sync_firewall():
+    """The firewall script itself, never its unit (ordered after Docker); not
+    at all when the unit was switched off, as to get out of a lockout."""
     if not os.access(FIREWALL, os.X_OK):
+        return True
+    code, _ = run(["systemctl", "-q", "is-enabled", "media-stack-firewall.service"], timeout=10)
+    if code != 0:
         return True
     code, _ = run(["env", f"WAN_IF={IF}", FIREWALL], timeout=30)
     return code == 0
@@ -217,13 +226,13 @@ def telegram(env_text, text):
     try:
         with urllib.request.urlopen(req, timeout=HTTP_WAIT) as r:
             return r.status == 200
-    except (OSError, ValueError):
+    except (OSError, ValueError, HTTPException):
         return False
 
 
 def read(path):
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             return f.read()
     except OSError:
         return ""
@@ -270,11 +279,15 @@ def sync(state, env_text):
         return state
     address, subnet = net
     done = state.setdefault("done", {})
+    # The firewall's rules go with every reboot (its unit can fail at boot,
+    # before the Wi-Fi has an address), so it is due once per boot as well as
+    # per network.
+    boot = read(BOOT_ID_FILE).strip()
     steps = {
-        "tailscale": (subnet, lambda: sync_tailscale(subnet)),
-        "tunnel": (subnet, lambda: sync_tunnel(subnet)),
+        "tailscale": (subnet, lambda: sync_tailscale(subnet, done.get("tailscale"))),
+        "tunnel": (subnet, lambda: sync_tunnel(subnet, done.get("tunnel"))),
         "dns": (address, lambda: sync_dns(address, env_text)),
-        "firewall": (subnet, sync_firewall),
+        "firewall": (f"{boot}:{subnet}", sync_firewall),
     }
     for name, (key, step) in steps.items():
         if done.get(name) == key:
@@ -288,8 +301,13 @@ def sync(state, env_text):
 
 
 def main():
-    state = sync(load_state(), read(ENV_FILE))
-    save_state(state)
+    # Saved whatever happens: an alert already sent, or a step already done,
+    # must not be repeated next minute because a later step crashed.
+    state = load_state()
+    try:
+        sync(state, read(ENV_FILE))
+    finally:
+        save_state(state)
 
 
 if __name__ == "__main__":

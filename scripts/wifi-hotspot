@@ -59,6 +59,9 @@ mark_firewall_stale() { touch "$RUN_DIR/firewall-stale"; }
 # redirects. The script only needs iptables.
 reload_firewall() {
   [ -x "$FIREWALL" ] || return 0
+  # Switched off by hand (say, to get out of a lockout): left off.
+  # is-enabled reads the unit file and waits on no job.
+  systemctl -q is-enabled media-stack-firewall.service 2>/dev/null || return 0
   timeout "$FIREWALL_WAIT" env WAN_IF="$IF" "$FIREWALL"
 }
 
@@ -92,7 +95,10 @@ known_visible() {
     grep -q 'network={' "$WPA_CONF" 2>/dev/null && return 2
     return 1
   fi
-  scan=$(visible_scan) || return 2
+  # Right after the client service starts, wpa_supplicant can still be busy
+  # with its own first scan: one more try before "cannot tell", which keeps
+  # the hotspot down for a minute and more.
+  scan=$(visible_scan) || { sleep 5; scan=$(visible_scan); } || return 2
   printf '%s\n' "$scan" > "$RUN_DIR/scan"
   visible=$(printf '%s\n' "$scan" | cut -f3)
   # netplan escapes non-ASCII as octal (caf\303\251), wpa_cli as hex
@@ -322,9 +328,11 @@ stop() {
   ip -4 addr del "$ADDR/24" dev "$IF" 2>/dev/null
   systemctl start "netplan-wpa-$IF.service"
   rm -f "$RUN_DIR/active"
-  # The page's list of networks and its last error belong to this hotspot; a
-  # later one scans afresh. join writes its own error after this.
-  rm -f "$RUN_DIR/scan" "$RUN_DIR/join-error"
+  # The page's list of networks belongs to this hotspot; a later one scans
+  # afresh. Its last error stays, so a phone that comes back after a minute's
+  # recheck still reads why a join failed: join and retry clear it when they
+  # start, and the watchdog once a network works.
+  rm -f "$RUN_DIR/scan"
   say "stopped; back to the saved networks"
 }
 

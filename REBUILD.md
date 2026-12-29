@@ -312,11 +312,13 @@ with an uplink, so the Pi's finding does not apply.
   the firewall step. Runs of the script take a lock, one at a time.
 - **Following a move (`home-net-sync`).** Every minute, outside Docker, it
   reads the network the Wi-Fi is on and, for each part not yet done for that
-  network: Tailscale advertises that subnet (and only it), the `home-mini`
-  tunnel's private route moves to it (other private routes of that tunnel are
-  dropped, public ones kept), `home.<domain>` and `*.home.<domain>` point at
-  the mini's address (the same token as home-dns), and the firewall re-reads
-  the subnet. A part that fails is tried the next minute. Nothing runs while
+  network: Tailscale advertises that subnet in place of the one it advertised
+  before, the `home-mini` tunnel's route moves the same way (routes set by
+  hand, on either, stay; the cloudflared step runs as aborii, never root),
+  `home.<domain>` and `*.home.<domain>` point at the mini's address (the same
+  token as home-dns), and the firewall re-reads the subnet (once per boot as
+  well, and never when its unit was switched off). A part that fails is
+  tried the next minute; a crash still saves what was done. Nothing runs while
   the hotspot is up. A new Tailscale range still needs approving in the admin
   page, unless an `autoApprovers` rule covers the mini's ranges. When
   `/srv/storage` is missing it posts one Telegram message per boot (topic
@@ -346,7 +348,7 @@ stop` from the hotspot or a screen (the mini has no other way in while it
 runs, unless the cable to the PC is plugged in). Run by hand, start and stop
 take the watchdog's lock, so its every-minute check cannot stop a hotspot
 that is still coming up. With no phone on it, the watchdog takes the mini
-home again about 5 minutes after the start.
+home again a minute or two after the start.
 
 ## Phase 2 — the stack
 

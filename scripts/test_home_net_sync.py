@@ -22,8 +22,9 @@ class Fake:
     """Stands in for every command and HTTP call; records what ran."""
 
     def __init__(self, ts_routes=None, tunnel_routes=None, dns_content="192.168.70.240",
-                 mounted=True, fail=()):
+                 mounted=True, fail=(), firewall_off=False):
         self.calls = []
+        self.firewall_off = firewall_off
         self.ts_routes = ts_routes or ["192.168.70.0/24"]
         self.tunnel = tunnel_routes if tunnel_routes is not None else ["192.168.70.0/24"]
         self.dns = {"home.example.dev": dns_content, "*.home.example.dev": dns_content}
@@ -44,8 +45,10 @@ class Fake:
         if cmd[:3] == ["tailscale", "debug", "prefs"]:
             return 0, json.dumps({"AdvertiseRoutes": self.ts_routes})
         if cmd[:2] == ["tailscale", "set"]:
-            self.ts_routes = [cmd[2].split("=", 1)[1]]
+            self.ts_routes = cmd[2].split("=", 1)[1].split(",")
             return 0, ""
+        if "is-enabled" in cmd:
+            return (1 if self.firewall_off else 0), ""
         if "show" in cmd and "route" in cmd:
             return 0, json.dumps([{"network": n, "tunnel_name": "home-mini"} for n in self.tunnel])
         if "add" in cmd and "route" in cmd:
@@ -131,15 +134,58 @@ class EnvValue(unittest.TestCase):
 class Move(unittest.TestCase):
     """The mini lands on 192.168.71.0/24; everything still points at .70."""
 
+    # The last move, as this job recorded it.
+    LAST = {"done": {"tailscale": "192.168.70.0/24", "tunnel": "192.168.70.0/24",
+                     "dns": "192.168.70.240", "firewall": "boot-1:192.168.70.0/24"}}
+
+    def last(self):
+        return json.loads(json.dumps(self.LAST))
+
     def test_everything_follows_the_new_network(self):
         with Fake() as f:
-            state = hns.sync({}, ENV)
+            state = hns.sync(self.last(), ENV)
         self.assertEqual(f.ts_routes, ["192.168.71.0/24"])
         self.assertEqual(f.tunnel, ["192.168.71.0/24"])
         self.assertEqual(set(f.dns.values()), {"192.168.71.182"})
         self.assertTrue(f.ran("env", "WAN_IF=wlp132s0f0"))
         self.assertEqual(state["done"], {"tailscale": "192.168.71.0/24", "tunnel": "192.168.71.0/24",
-                                         "dns": "192.168.71.182", "firewall": "192.168.71.0/24"})
+                                         "dns": "192.168.71.182", "firewall": "boot-1:192.168.71.0/24"})
+
+    def test_first_run_keeps_routes_it_did_not_add(self):
+        # No record yet: the routes already there may be set by hand.
+        with Fake() as f:
+            hns.sync({}, ENV)
+        self.assertEqual(sorted(f.ts_routes), ["192.168.70.0/24", "192.168.71.0/24"])
+        self.assertEqual(sorted(f.tunnel), ["192.168.70.0/24", "192.168.71.0/24"])
+
+    def test_routes_set_by_hand_survive_a_move(self):
+        with Fake(ts_routes=["192.168.70.0/24", "172.28.0.0/16"],
+                  tunnel_routes=["192.168.70.0/24", "172.28.0.0/16"]) as f:
+            hns.sync(self.last(), ENV)
+        self.assertEqual(sorted(f.ts_routes), ["172.28.0.0/16", "192.168.71.0/24"])
+        self.assertEqual(sorted(f.tunnel), ["172.28.0.0/16", "192.168.71.0/24"])
+
+    def test_tunnel_step_runs_as_the_user_not_root(self):
+        with Fake() as f:
+            hns.sync(self.last(), ENV)
+        tunnel_calls = [c for c in f.calls if "tunnel" in c and "route" in c]
+        self.assertTrue(tunnel_calls)
+        self.assertTrue(all(c[:4] == ["runuser", "-u", "aborii", "--"] for c in tunnel_calls))
+
+    def test_firewall_switched_off_by_hand_is_left_off(self):
+        with Fake(firewall_off=True) as f:
+            hns.sync(self.last(), ENV)
+        self.assertFalse(f.ran("env", "WAN_IF"))
+
+    def test_firewall_again_after_a_reboot_on_the_same_network(self):
+        state = self.last()
+        state["done"].update({"tailscale": "192.168.71.0/24", "tunnel": "192.168.71.0/24",
+                              "dns": "192.168.71.182", "firewall": "boot-0:192.168.71.0/24"})
+        with Fake(ts_routes=["192.168.71.0/24"], tunnel_routes=["192.168.71.0/24"],
+                  dns_content="192.168.71.182") as f:
+            state = hns.sync(state, ENV)
+        self.assertTrue(f.ran("env", "WAN_IF=wlp132s0f0"))
+        self.assertEqual(state["done"]["firewall"], "boot-1:192.168.71.0/24")
 
     def test_second_run_does_nothing(self):
         with Fake() as f:
@@ -153,8 +199,8 @@ class Move(unittest.TestCase):
 
     def test_a_failed_step_is_retried_and_the_rest_still_run(self):
         with Fake(fail=("cloudflared",)) as f:
-            state = hns.sync({}, ENV)
-        self.assertNotIn("tunnel", state["done"])
+            state = hns.sync(self.last(), ENV)
+        self.assertEqual(state["done"]["tunnel"], "192.168.70.0/24")
         self.assertEqual(f.ts_routes, ["192.168.71.0/24"])
         self.assertEqual(set(f.dns.values()), {"192.168.71.182"})
         with Fake() as f:
@@ -167,11 +213,24 @@ class Move(unittest.TestCase):
             state = hns.sync({}, ENV)
         self.assertNotIn("dns", state["done"])
 
-    def test_a_route_set_by_hand_for_something_public_is_kept(self):
-        with Fake(tunnel_routes=["192.168.70.0/24", "8.8.8.0/24"]) as f:
-            hns.sync({}, ENV)
-        self.assertIn("8.8.8.0/24", f.tunnel)
-        self.assertNotIn("192.168.70.0/24", f.tunnel)
+    def test_a_crash_after_the_alert_still_saves_it(self):
+        with tempfile.TemporaryDirectory() as d, Fake(mounted=False) as f, \
+                mock.patch.object(hns, "STATE_FILE", os.path.join(d, "s.json")), \
+                mock.patch.object(hns, "ENV_FILE", os.path.join(d, "env")), \
+                mock.patch.object(hns, "sync_dns", side_effect=RuntimeError("boom")):
+            with open(hns.ENV_FILE, "w") as e:
+                e.write(ENV)
+            with self.assertRaises(RuntimeError):
+                hns.main()
+            self.assertEqual(hns.load_state().get("disk_alerted"), "boot-1")
+            self.assertEqual(hns.load_state()["done"]["tailscale"], "192.168.71.0/24")
+
+    def test_http_protocol_errors_are_failures_not_crashes(self):
+        import http.client
+        with mock.patch.object(hns.urllib.request, "urlopen",
+                               side_effect=http.client.IncompleteRead(b"")):
+            self.assertEqual(hns.http("GET", "https://x", "t"), (0, None))
+            self.assertFalse(hns.telegram("TELEGRAM_BOT_TOKEN=a\nTELEGRAM_CHAT_ID=b\n", "hi"))
 
     def test_already_right_changes_nothing(self):
         with Fake(ts_routes=["192.168.71.0/24"], tunnel_routes=["192.168.71.0/24"],
