@@ -29,7 +29,7 @@ enabled units that need it (Docker, Samba, the backup button's watcher)
 started, with a note once Docker runs. A mount still running (fsck) is waited
 for, with a note after ten minutes; a disk unmounted by hand while plugged in
 is left alone; a disk that keeps dropping out is left unmounted after two good
-remounts (an hour mounted wipes the count).
+remounts, until a reboot or an hour mounted.
 
 Standard library only. Installed to /usr/local/lib/home-net-sync/home_net_sync.py.
 """
@@ -358,10 +358,15 @@ def tell(state, env_text, key, boot, text):
     return False
 
 
-def forget_drops(state):
-    state.pop("disk_remounts", None)
+def forget_told_drops(state):
     for key in [k for k in state if k.startswith("disk_drop") or k == "disk_flaky_told"]:
         state.pop(key)
+
+
+def forget_drops(state):
+    for key in ("disk_remounts", "disk_remount_pending", "disk_flaky"):
+        state.pop(key, None)
+    forget_told_drops(state)
 
 
 def handle_storage(state, env_text):
@@ -371,7 +376,7 @@ def handle_storage(state, env_text):
     unmounted while still plugged in, or a Docker stopped with the disk
     mounted, is left alone by this job. A disk that dropped out again after
     MAX_REMOUNTS good remounts is left unmounted, since each drop cuts the
-    apps' databases off mid-write; an hour mounted wipes that count."""
+    apps' databases off mid-write, until a reboot or an hour mounted."""
     boot = read(BOOT_ID_FILE).strip()
     if state.get("disk_boot") != boot:
         # A reboot starts every unit itself, so a recovery does not carry over.
@@ -389,10 +394,16 @@ def handle_storage(state, env_text):
         for key in ("disk_alerted", "disk_held", "disk_wait_since", "disk_checking_told"):
             state.pop(key, None)
         ok_since = state.setdefault("disk_ok_since", now)
-        # Held after too many drops, yet mounted: by hand (or systemd, for
-        # something that wanted Docker), so watched afresh.
-        if now - ok_since >= DISK_OK_RESET or state.get("disk_remounts", 0) >= MAX_REMOUNTS:
+        # A remount counts once it worked, however long its mount took.
+        if state.pop("disk_remount_pending", None):
+            state["disk_remounts"] = state.get("disk_remounts", 0) + 1
+        if now - ok_since >= DISK_OK_RESET:
             forget_drops(state)
+        elif state.get("disk_flaky"):
+            # Mounted again while held (by hand, or by systemd for something
+            # that wanted Docker): a later drop is news, but still not
+            # remounted by this job until an hour mounted.
+            forget_told_drops(state)
         if state.get("disk_recovering"):
             finish_recovery(state, env_text, boot)
         return
@@ -422,6 +433,7 @@ def handle_storage(state, env_text):
     state.pop("disk_wait_since", None)
     if present:
         if remounts >= MAX_REMOUNTS:
+            state["disk_flaky"] = True
             tell(state, env_text, "disk_flaky_told", boot,
                  f"the storage disk dropped out again after {remounts} remounts, so it is "
                  f"no longer remounted by itself: each drop cuts the apps off mid-write. "
@@ -435,10 +447,14 @@ def handle_storage(state, env_text):
         log(f"storage: the disk is back ({status} mount); mounting it")
         if status == "dead":
             run(["umount", "-l", STORAGE], timeout=30)
+        # Counted on the first pass that finds it mounted, here or later (a
+        # disk check can outlast this start's time limit).
+        state["disk_remount_pending"] = True
         run(["systemctl", "start", MOUNT_UNIT], timeout=60)
         status = storage_state()
         state["disk_last"] = status
         if status == "ok":
+            state.pop("disk_remount_pending", None)
             state["disk_remounts"] = remounts + 1
             finish_recovery(state, env_text, boot)
             return

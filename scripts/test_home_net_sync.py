@@ -612,15 +612,53 @@ class Storage(unittest.TestCase):
             self.assertIn("reboot", texts()[0])
             self.assertNotIn("by itself within a minute", texts()[0])
 
-    def test_held_after_drops_then_mounted_by_hand_is_watched_afresh(self):
+    def test_held_after_drops_then_mounted_by_hand_tells_but_does_not_remount(self):
         with Fake(disk="ok", docker=True) as f:
-            state = hns.sync({"disk_boot": "boot-1", "disk_remounts": 2,
+            state = hns.sync({"disk_boot": "boot-1", "disk_remounts": 2, "disk_flaky": True,
                               "disk_flaky_told": "boot-1", "disk_drop1_told": "boot-1"}, ENV)
-            self.assertNotIn("disk_remounts", state)
+            self.assertEqual(state["disk_remounts"], 2)
             self.assertNotIn("disk_flaky_told", state)
             f.disk = "dead"
             state = hns.sync(state, ENV)
-            self.assertEqual(f.disk, "ok")
+            self.assertEqual(f.disk, "dead")
+            self.assertFalse(f.ran("umount"))
+            self.assertIn("no longer remounted", texts()[-1])
+
+    def test_ok_passes_between_drops_still_stop_at_two_remounts(self):
+        with Fake(disk="dead", device=True, docker=True) as f:
+            state = {}
+            for _ in range(5):
+                state = hns.sync(state, ENV)   # dropped: remounted, or held
+                state = hns.sync(state, ENV)   # a normal minute
+                if f.disk == "ok":
+                    f.disk = "dead"
+            mounts = sum(c[:3] == ["systemctl", "start", "srv-storage.mount"] for c in f.calls)
+            self.assertEqual(mounts, 2)
+            self.assertEqual(f.disk, "dead")
+            self.assertIn("no longer remounted", texts()[-1])
+
+    def test_slow_remounts_count_too(self):
+        with Fake(disk="dead", device=True, docker=True) as f:
+            real = f.run
+
+            def run(cmd, timeout=None):
+                if cmd[:3] == ["systemctl", "start", "srv-storage.mount"]:
+                    f.calls.append(cmd)
+                    f.jobs = "12 srv-storage.mount start running"
+                    f.disk = "missing"
+                    return 124, ""
+                return real(cmd, timeout)
+            state = {}
+            with mock.patch.object(hns, "run", run):
+                for _ in range(5):
+                    state = hns.sync(state, ENV)   # timed out into a disk check
+                    f.jobs, f.disk = "", "ok"      # the check finished
+                    state = hns.sync(state, ENV)
+                    f.disk = "dead"                # and it dropped again
+                state = hns.sync(state, ENV)
+            mounts = sum(c[:3] == ["systemctl", "start", "srv-storage.mount"] for c in f.calls)
+            self.assertEqual(mounts, 2)
+            self.assertIn("no longer remounted", texts()[-1])
 
     def test_systemd_not_answering_keeps_the_recovery_open(self):
         with Fake(disk="ok", docker=False, fail=("RequiredBy",)) as f:
