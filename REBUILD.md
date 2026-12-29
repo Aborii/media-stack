@@ -340,7 +340,9 @@ with an uplink, so the Pi's finding does not apply.
   - With nothing mounted, a mount still queued or running (fsck of a 10 TB
     disk can take hours) is waited for, with no "unplug it" message, and one
     message after ten minutes. A disk that is plugged in but won't mount gets
-    its own message, pointing at `journalctl -u srv-storage.mount`.
+    its own message, pointing at `journalctl -u srv-storage.mount`. A dead
+    mount that won't clear gets one message and is tried again every minute;
+    no mount is tried over it, and nothing counts as a remount.
   - This job undoes nothing done by hand: a Docker stopped with the disk
     mounted stays stopped, and a disk unmounted while still plugged in is
     left unmounted (one message says so). Systemd itself still mounts it

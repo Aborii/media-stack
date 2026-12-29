@@ -751,6 +751,40 @@ class Storage(unittest.TestCase):
             self.assertTrue(f.ran("umount", "-l"))
             self.assertEqual(f.disk, "ok")
 
+    def test_a_dead_mount_that_will_not_clear_counts_nothing(self):
+        with Fake(disk="dead", device=True, docker=False, fail=("umount",)) as f:
+            state = {}
+            for _ in range(4):
+                state = hns.sync(state, ENV)
+            self.assertNotIn("disk_remounts", state)
+            self.assertNotIn("disk_flaky", state)
+            self.assertNotIn("disk_remount_pending", state)
+            self.assertFalse(f.ran("systemctl", "start", "srv-storage.mount"))
+            self.assertEqual(len(texts()), 1)
+            self.assertIn("won't clear", texts()[0])
+            f.fail = set()
+            state = hns.sync(state, ENV)
+            self.assertEqual(f.disk, "ok")
+            state = hns.sync(state, ENV)
+            self.assertEqual(state["disk_remounts"], 1)
+            self.assertIn("back", texts()[-1])
+
+    def test_a_dead_mount_over_a_good_one_is_peeled_without_a_remount(self):
+        with Fake(disk="dead", device=True, docker=True) as f:
+            real = f.run
+
+            def run(cmd, timeout=None):
+                if cmd[0] == "umount":
+                    f.calls.append(cmd)
+                    f.disk = "ok"
+                    return 0, ""
+                return real(cmd, timeout)
+            with mock.patch.object(hns, "run", run):
+                state = hns.sync({}, ENV)
+            self.assertFalse(f.ran("systemctl", "start", "srv-storage.mount"))
+            self.assertNotIn("disk_remounts", state)
+            self.assertNotIn("disk_remount_pending", state)
+
     def test_device_read_from_fstab(self):
         with Fake():
             self.assertEqual(hns.storage_device(), os.path.join(hns.BY_UUID, "11e8"))

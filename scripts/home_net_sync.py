@@ -443,14 +443,29 @@ def handle_storage(state, env_text):
                  f"no longer remounted by itself: each drop cuts the apps off mid-write. "
                  f"Check its power and cable, then reboot the mini.")
             return
+        log(f"storage: the disk is back ({status} mount); mounting it")
+        if status == "dead":
+            run(["umount", "-l", STORAGE], timeout=30)
+            status = storage_state()
+            state["disk_last"] = status
+            if status == "ok":
+                # A dead mount stacked on a good one: nothing was remounted.
+                finish_recovery(state, env_text, boot)
+                return
+            if status == "dead":
+                # Not cleared (a hung device, or another dead layer under it,
+                # peeled next pass). No mount tried, so nothing is counted.
+                if tell(state, env_text, "disk_stuck_told", boot,
+                        f"the storage disk is plugged in again, but its old mount won't "
+                        f"clear, so Docker and every app are down. Trying every minute; "
+                        f"by hand: umount -l {STORAGE}"):
+                    state["disk_told"] = True
+                return
         if remounts and tell(state, env_text, f"disk_drop{remounts}_told", boot,
                              "the storage disk dropped out again after it was remounted; "
                              "trying once more. If it keeps doing this, check its power "
                              "and cable."):
             state["disk_told"] = True
-        log(f"storage: the disk is back ({status} mount); mounting it")
-        if status == "dead":
-            run(["umount", "-l", STORAGE], timeout=30)
         # Counted on the first pass that finds it mounted, here or later (a
         # disk check can outlast this start's time limit).
         state["disk_remount_pending"] = True
