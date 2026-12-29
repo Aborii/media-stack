@@ -1,6 +1,7 @@
 # Keeps Tailscale's route, the Cloudflare tunnel's route, the home DNS records
-# and the firewall in step with whatever network the mini is on, and warns on
-# Telegram when the storage disk is missing (scripts/home_net_sync.py).
+# and the firewall in step with whatever network the mini is on, warns on
+# Telegram when the storage disk is missing, and mounts it and starts Docker
+# again once it is back (scripts/home_net_sync.py).
 # Outside Docker on purpose: Docker needs the storage disk.
 [Unit]
 Description=Keep the mini's routes, DNS and firewall in step with its network

@@ -22,13 +22,17 @@ class Fake:
     """Stands in for every command and HTTP call; records what ran."""
 
     def __init__(self, ts_routes=None, tunnel_routes=None, dns_content="192.168.70.240",
-                 mounted=True, fail=(), firewall_off=False):
+                 mounted=True, fail=(), firewall_off=False, disk=None, device=None,
+                 docker=True):
         self.calls = []
         self.firewall_off = firewall_off
         self.ts_routes = ts_routes or ["192.168.70.0/24"]
         self.tunnel = tunnel_routes if tunnel_routes is not None else ["192.168.70.0/24"]
         self.dns = {"home.example.dev": dns_content, "*.home.example.dev": dns_content}
-        self.mounted = mounted
+        # disk: "ok", "dead" (pulled out while mounted) or "missing".
+        self.disk = disk or ("ok" if mounted else "missing")
+        self.device = device if device is not None else self.disk == "ok"
+        self.docker = docker
         self.fail = set(fail)
         self.patches = []
 
@@ -57,8 +61,25 @@ class Fake:
         if "delete" in cmd and "route" in cmd:
             self.tunnel.remove(cmd[-1])
             return 0, ""
-        if cmd[0] == "mountpoint":
-            return (0 if self.mounted else 1), ""
+        if cmd[0] == "findmnt":
+            if self.disk == "missing":
+                return 1, ""
+            if self.disk == "dead":
+                return 0, os.path.join(self.dir.name, "sda1") + " rw,noatime,shutdown"
+            return 0, os.path.join(self.dir.name, "sdb1") + " rw,noatime"
+        if cmd[0] == "umount":
+            if self.disk == "dead":
+                self.disk = "missing"
+            return 0, ""
+        if cmd[:3] == ["systemctl", "start", "srv-storage.mount"]:
+            if self.disk == "missing" and self.device:
+                self.disk = "ok"
+                return 0, ""
+            return 1, ""
+        if cmd[:3] == ["systemctl", "is-active", "--quiet"]:
+            return (0 if self.docker else 3), ""
+        if cmd[:3] == ["systemctl", "start", "--no-block"]:
+            return 0, ""
         if cmd[0] == "env":
             return 0, ""
         return 0, ""
@@ -84,7 +105,19 @@ class Fake:
         with open(fw, "w") as f:
             f.write("#!/bin/sh\n")
         os.chmod(fw, 0o755)
+        storage = os.path.join(self.dir.name, "storage")
+        by_uuid = os.path.join(self.dir.name, "by-uuid")
+        os.makedirs(storage)
+        os.makedirs(by_uuid)
+        open(os.path.join(self.dir.name, "sdb1"), "w").close()
+        if self.device:
+            open(os.path.join(by_uuid, "11e8"), "w").close()
+        fstab = os.path.join(self.dir.name, "fstab")
+        with open(fstab, "w") as f:
+            f.write("# comment\nUUID=aaaa / ext4 defaults 0 1\n"
+                    f"UUID=11e8  {storage}  ext4  defaults,nofail  0  2\n")
         for name, value in (("run", self.run), ("http", self.http),
+                            ("STORAGE", storage), ("FSTAB", fstab), ("BY_UUID", by_uuid),
                             ("telegram", mock.Mock(return_value=True)),
                             ("HOTSPOT_ACTIVE", os.path.join(self.dir.name, "active")),
                             ("BOOT_ID_FILE", os.path.join(self.dir.name, "boot")),
@@ -310,6 +343,64 @@ class Storage(unittest.TestCase):
             hns.telegram.return_value = False
             state = hns.sync({}, ENV)
         self.assertNotIn("disk_alerted", state)
+
+    def test_a_dead_mount_is_not_ok(self):
+        # The 2026-12-30 case: still mounted, device gone, marked shutdown.
+        with Fake(disk="dead", device=False):
+            self.assertEqual(hns.storage_state(), "dead")
+            state = hns.sync({}, ENV)
+            self.assertEqual(hns.telegram.call_count, 1)
+            self.assertIn("missing", hns.telegram.call_args[0][1])
+        self.assertTrue(state["disk_recovering"])
+
+    def test_disk_plugged_back_under_a_dead_mount_is_recovered(self):
+        with Fake(disk="dead", device=True, docker=False) as f:
+            state = hns.sync({}, ENV)
+            self.assertTrue(f.ran("umount", "-l"))
+            self.assertTrue(f.ran("systemctl", "start", "srv-storage.mount"))
+            self.assertTrue(f.ran("systemctl", "start", "--no-block", "docker.service"))
+            self.assertEqual(f.disk, "ok")
+            hns.telegram.assert_not_called()
+        self.assertTrue(state["disk_recovering"])
+
+    def test_disk_back_without_a_dead_mount_is_mounted_without_umount(self):
+        with Fake(disk="missing", device=True, docker=False) as f:
+            hns.sync({}, ENV)
+            self.assertFalse(f.ran("umount"))
+            self.assertTrue(f.ran("systemctl", "start", "srv-storage.mount"))
+            self.assertTrue(f.ran("--no-block", "docker.service"))
+
+    def test_docker_up_after_recovery_sends_one_note_and_clears_the_flag(self):
+        with Fake(disk="ok", docker=True) as f:
+            state = hns.sync({"disk_recovering": True, "disk_alerted": "boot-1"}, ENV)
+            self.assertFalse(f.ran("--no-block"))
+            self.assertEqual(hns.telegram.call_count, 1)
+            self.assertIn("back", hns.telegram.call_args[0][1])
+            hns.sync(state, ENV)
+            self.assertEqual(hns.telegram.call_count, 1)
+        self.assertNotIn("disk_recovering", state)
+        self.assertNotIn("disk_alerted", state)
+
+    def test_docker_stopped_by_hand_is_left_alone(self):
+        with Fake(disk="ok", docker=False) as f:
+            state = hns.sync({}, ENV)
+            self.assertFalse(f.ran("start", "docker.service"))
+            hns.telegram.assert_not_called()
+        self.assertNotIn("disk_recovering", state)
+
+    def test_mount_that_fails_alerts_and_keeps_trying(self):
+        with Fake(disk="missing", device=True, docker=False, fail=("srv-storage.mount",)) as f:
+            state = hns.sync({}, ENV)
+            self.assertEqual(hns.telegram.call_count, 1)
+            self.assertFalse(f.ran("--no-block"))
+            f.fail = set()
+            state = hns.sync(state, ENV)
+            self.assertEqual(f.disk, "ok")
+            self.assertTrue(f.ran("--no-block", "docker.service"))
+
+    def test_device_read_from_fstab(self):
+        with Fake():
+            self.assertEqual(hns.storage_device(), os.path.join(hns.BY_UUID, "11e8"))
 
 
 class StateFile(unittest.TestCase):

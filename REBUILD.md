@@ -324,9 +324,16 @@ with an uplink, so the Pi's finding does not apply.
   A part that fails is
   tried the next minute; a crash still saves what was done. Nothing runs while
   the hotspot is up. A new Tailscale range still needs approving in the admin
-  page, unless an `autoApprovers` rule covers the mini's ranges. When
-  `/srv/storage` is missing it posts one Telegram message per boot (topic
-  backups): Docker and every app need that disk. State in
+  page, unless an `autoApprovers` rule covers the mini's ranges.
+- **The storage disk (`home-net-sync` too).** Docker and every app need
+  `/srv/storage`. When it is missing, or still mounted from a disk pulled out
+  (the kernel marks it `shutdown`; on 2026-12-30 it sat like that, Docker down,
+  until it was unmounted by hand), it posts one Telegram message per boot
+  (topic backups). As soon as the disk's `UUID=` device from `/etc/fstab` is
+  there again, it detaches the dead mount (`umount -l`), starts
+  `srv-storage.mount`, then starts Docker, and posts once more when Docker is
+  running. It starts Docker only after it saw the disk gone itself, so a
+  Docker stopped by hand with the disk mounted stays stopped. State in
   `/var/lib/home-net-sync/state.json`; log `journalctl -u home-net-sync`.
 
 Install, or reinstall after a change:
