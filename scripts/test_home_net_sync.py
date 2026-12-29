@@ -172,10 +172,48 @@ class Move(unittest.TestCase):
         self.assertTrue(tunnel_calls)
         self.assertTrue(all(c[:4] == ["runuser", "-u", "aborii", "--"] for c in tunnel_calls))
 
-    def test_firewall_switched_off_by_hand_is_left_off(self):
+    def test_firewall_refreshed_even_with_its_unit_disabled(self):
+        # Disabling the unit leaves its rules loaded, with the old subnet.
         with Fake(firewall_off=True) as f:
             hns.sync(self.last(), ENV)
-        self.assertFalse(f.ran("env", "WAN_IF"))
+        self.assertTrue(f.ran("env", "WAN_IF=wlp132s0f0"))
+
+    def test_two_moves_before_a_failed_delete_leave_no_route_behind(self):
+        state = self.last()
+        # A -> B: B added, deleting A fails.
+        with Fake(tunnel_routes=["192.168.70.0/24"], fail=("route ip delete",)) as f:
+            state = hns.sync(state, ENV)
+            routes = list(f.tunnel)
+        self.assertEqual(sorted(routes), ["192.168.70.0/24", "192.168.71.0/24"])
+        # B -> C, everything works: both A and B go.
+        global ADDR, ROUTE
+        old = (ADDR, ROUTE)
+        ADDR = ADDR.replace("192.168.71.182", "192.168.72.5").replace("192.168.71.255", "192.168.72.255")
+        ROUTE = "default via 192.168.72.1 proto dhcp"
+        try:
+            with Fake(tunnel_routes=routes) as f:
+                state = hns.sync(state, ENV)
+        finally:
+            ADDR, ROUTE = old
+        self.assertEqual(f.tunnel, ["192.168.72.0/24"])
+        self.assertEqual(state["tunnel_added"], ["192.168.72.0/24"])
+
+    def test_a_run_stopped_by_its_time_limit_still_saves(self):
+        import signal as sig
+        with tempfile.TemporaryDirectory() as d, Fake(mounted=False), \
+                mock.patch.object(hns, "STATE_FILE", os.path.join(d, "s.json")), \
+                mock.patch.object(hns, "ENV_FILE", os.path.join(d, "env")), \
+                mock.patch.object(hns, "sync_dns",
+                                  side_effect=lambda *a: os.kill(os.getpid(), sig.SIGTERM)):
+            with open(hns.ENV_FILE, "w") as e:
+                e.write(ENV)
+            old = sig.getsignal(sig.SIGTERM)
+            try:
+                with self.assertRaises(SystemExit):
+                    hns.main()
+            finally:
+                sig.signal(sig.SIGTERM, old)
+            self.assertEqual(hns.load_state().get("disk_alerted"), "boot-1")
 
     def test_firewall_again_after_a_reboot_on_the_same_network(self):
         state = self.last()

@@ -114,7 +114,6 @@ stop_hotspot() { "$HOTSPOT" stop; }
 # time limit, never its unit, which waits for Docker (see wifi-hotspot).
 reload_firewall() {
   [ -x "$FIREWALL" ] || return 0
-  systemctl -q is-enabled media-stack-firewall.service 2>/dev/null || return 0
   timeout "$FIREWALL_WAIT" env WAN_IF="$IF" "$FIREWALL"
 }
 

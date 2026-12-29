@@ -317,7 +317,11 @@ with an uplink, so the Pi's finding does not apply.
   hand, on either, stay; the cloudflared step runs as aborii, never root),
   `home.<domain>` and `*.home.<domain>` point at the mini's address (the same
   token as home-dns), and the firewall re-reads the subnet (once per boot as
-  well, and never when its unit was switched off). A part that fails is
+  well, even with its unit disabled, since that leaves its rules loaded). On
+  its first run it keeps routes it did not add, so a route left from a move
+  done by hand before install (an old `192.168.x.0/24`) is removed by hand
+  once, in Tailscale's route settings or `cloudflared tunnel route ip delete`.
+  A part that fails is
   tried the next minute; a crash still saves what was done. Nothing runs while
   the hotspot is up. A new Tailscale range still needs approving in the admin
   page, unless an `autoApprovers` rule covers the mini's ranges. When

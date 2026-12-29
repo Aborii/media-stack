@@ -58,10 +58,10 @@ mark_firewall_stale() { touch "$RUN_DIR/firewall-stale"; }
 # own time limit killed the hotspot half-started, with no page and no
 # redirects. The script only needs iptables.
 reload_firewall() {
+  # Always re-run, even when its unit is disabled: disabling the unit does not
+  # take the rules out (oneshot, no ExecStop), and rules left with the old
+  # home subnet would lock the hotspot's phones out of the page and DNS.
   [ -x "$FIREWALL" ] || return 0
-  # Switched off by hand (say, to get out of a lockout): left off.
-  # is-enabled reads the unit file and waits on no job.
-  systemctl -q is-enabled media-stack-firewall.service 2>/dev/null || return 0
   timeout "$FIREWALL_WAIT" env WAN_IF="$IF" "$FIREWALL"
 }
 

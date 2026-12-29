@@ -8,7 +8,8 @@ Docker, never moved the record).
 Each run reads the network the Wi-Fi is on and, for anything not yet done for
 that network, does it:
 
-  tailscale  advertise the home subnet (and only it), so *.home names reach
+  tailscale  advertise the home subnet in place of the one it advertised
+             before (routes set by hand stay), so *.home names reach
              the mini over Tailscale; a new range still needs approving in
              Tailscale's admin page unless an autoApprovers rule covers it
   tunnel     the Cloudflare tunnel's private route moves to the home subnet,
@@ -31,6 +32,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import urllib.error
@@ -133,9 +135,11 @@ def sync_tailscale(subnet, previous):
     return code == 0
 
 
-def sync_tunnel(subnet, previous):
-    """The tunnel's route to the home subnet, in place of the one this job
-    added before (previous); any other route of the tunnel stays. Run as the
+def sync_tunnel(subnet, added):
+    """The tunnel's route to the home subnet, in place of the ones this job
+    added before (added, kept in the state and updated here); any other route
+    of the tunnel stays. Every route it adds is recorded before any delete, so
+    two moves before a failed delete is retried leave none behind. Run as the
     tunnel's owner, with its own certificate: root never runs a file that a
     normal user can replace."""
     base = ["runuser", "-u", CF_USER, "--", CLOUDFLARED, "--origincert", CF_CERT, "tunnel"]
@@ -151,10 +155,17 @@ def sync_tunnel(subnet, previous):
         code, _ = run(base + ["route", "ip", "add", subnet, TUNNEL])
         if code != 0:
             return False
-    if previous and previous != subnet and previous in nets:
-        code, _ = run(base + ["route", "ip", "delete", previous])
-        return code == 0
-    return True
+    if subnet not in added:
+        added.append(subnet)
+    ok = True
+    for old in [n for n in added if n != subnet]:
+        if old in nets:
+            code, _ = run(base + ["route", "ip", "delete", old])
+            if code != 0:
+                ok = False
+                continue
+        added.remove(old)
+    return ok
 
 
 def sync_dns(address, env_text):
@@ -194,12 +205,10 @@ def sync_dns(address, env_text):
 
 
 def sync_firewall():
-    """The firewall script itself, never its unit (ordered after Docker); not
-    at all when the unit was switched off, as to get out of a lockout."""
+    """The firewall script itself, never its unit (ordered after Docker).
+    Always, even with the unit disabled: disabling it leaves its rules in
+    place, and rules holding the old home subnet lock the new one out."""
     if not os.access(FIREWALL, os.X_OK):
-        return True
-    code, _ = run(["systemctl", "-q", "is-enabled", "media-stack-firewall.service"], timeout=10)
-    if code != 0:
         return True
     code, _ = run(["env", f"WAN_IF={IF}", FIREWALL], timeout=30)
     return code == 0
@@ -283,9 +292,12 @@ def sync(state, env_text):
     # before the Wi-Fi has an address), so it is due once per boot as well as
     # per network.
     boot = read(BOOT_ID_FILE).strip()
+    # Seeded from the last route recorded before this list existed.
+    tunnel_added = state.setdefault(
+        "tunnel_added", [done["tunnel"]] if done.get("tunnel") else [])
     steps = {
         "tailscale": (subnet, lambda: sync_tailscale(subnet, done.get("tailscale"))),
-        "tunnel": (subnet, lambda: sync_tunnel(subnet, done.get("tunnel"))),
+        "tunnel": (subnet, lambda: sync_tunnel(subnet, tunnel_added)),
         "dns": (address, lambda: sync_dns(address, env_text)),
         "firewall": (f"{boot}:{subnet}", sync_firewall),
     }
@@ -302,7 +314,10 @@ def sync(state, env_text):
 
 def main():
     # Saved whatever happens: an alert already sent, or a step already done,
-    # must not be repeated next minute because a later step crashed.
+    # must not be repeated next minute because a later step crashed, or
+    # because the unit's time limit stopped the run (SIGTERM, turned into an
+    # exit so the finally below runs).
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     state = load_state()
     try:
         sync(state, read(ENV_FILE))

@@ -541,7 +541,7 @@ teardown
 
 setup; hs_env
 printf 'longenough\n' > "$PASS_FILE"; FW_OFF=1 hotspot start
-check "firewall switched off by hand: the hotspot leaves it off" not_logged "firewall WAN_IF"
+check "firewall unit switched off: rules are still refreshed (disabling leaves them loaded)" logged "firewall WAN_IF=wlan"
 check "... and still starts" test -e "$T/hs/active"
 teardown
 
