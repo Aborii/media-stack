@@ -287,8 +287,14 @@ def join_running():
 def start_join(path):
     """Hand over to `wifi-hotspot join` in its own unit, so it outlives this
     page, which stops with the hotspot."""
+    return run_hotspot("join", path)
+
+
+def run_hotspot(*args):
+    """`wifi-hotspot <args>` in the one join unit: it outlives this page, and
+    a second join or retry cannot start while one runs."""
     r = subprocess.run(
-        ["systemd-run", f"--unit={JOIN_UNIT}", "--collect", "--quiet", HOTSPOT, "join", path],
+        ["systemd-run", f"--unit={JOIN_UNIT}", "--collect", "--quiet", HOTSPOT, *args],
         check=False,
         capture_output=True,
         text=True,
@@ -322,6 +328,7 @@ header{display:flex;justify-content:space-between;align-items:flex-start;gap:1re
 #theme{margin:0;padding:.45rem .8rem;font-size:.85rem;background:var(--card);color:var(--text);border:1px solid var(--line);white-space:nowrap}
 .offline{background:var(--warnbg);color:var(--warn);border-radius:.7rem;padding:.8rem 1rem;margin:1rem 0}
 .offline strong{display:block;font-size:1.05rem}
+.retry{margin:.7rem 0 0}.retry button{margin:0}
 .nets{display:grid;gap:.4rem;margin:.6rem 0}
 .net{display:flex;align-items:center;justify-content:space-between;gap:.6rem;margin:0;padding:.6rem .8rem;text-align:left;font-weight:500;background:var(--bg);color:var(--text);border:1px solid var(--line)}
 .net.picked{border-color:var(--accent);outline:2px solid var(--accent)}
@@ -457,7 +464,8 @@ def render_page(services, ports, domain, networks, error):
 <header><h1>aboriis-mini</h1><button type="button" id="theme">Theme: auto</button></header>
 <div class="offline"><strong>You're offline</strong>
 This is the mini's own Wi-Fi. There is no internet here: only the mini's apps
-below work. To get back online, join a Wi-Fi.</div>
+below work. To get back online, join a Wi-Fi.
+<form method="post" action="/retry" class="retry"><button type="submit">Try my saved Wi-Fi again</button></form></div>
 {note}
 <details class="card"{open_join}><summary>Join a Wi-Fi</summary>
 <p>Tap a network the mini saw before the hotspot started, or type its name.
@@ -532,11 +540,15 @@ class Handler(BaseHTTPRequestHandler):
         if not own_host(self.headers.get("Host")):
             self.send_to_page()
             return
-        if self.path != "/join":
+        if self.path not in ("/join", "/retry"):
             self.send_html(404, render_message("Nothing here."))
             return
         if not may_join(self.client_address[0], self.headers.get("Origin"), self.headers.get("Referer")):
             self.send_html(403, render_message("Only a phone on the hotspot can change the Wi-Fi."))
+            return
+        if self.path == "/retry":
+            status, message = handle_retry()
+            self.send_html(status, render_message(message))
             return
         try:
             length = int(self.headers.get("Content-Length", ""))
@@ -581,6 +593,20 @@ def may_join(client, origin, referer):
 
 
 JOIN_LOCK = threading.Lock()
+
+
+def handle_retry():
+    """(HTTP status, message) for "try my Wi-Fi again"."""
+    with JOIN_LOCK:
+        if join_running():
+            return 409, "The mini is already trying a network. Wait for it to finish."
+        if not run_hotspot("retry"):
+            return 500, "Could not start. Nothing changed."
+    return 202, (
+        "Trying your saved Wi-Fi. The hotspot turns off now. If a saved network "
+        "answers, the mini stays on it: reach it by its usual names there. If "
+        "not, the hotspot comes back in about two minutes."
+    )
 
 
 def handle_join(ssid, password):

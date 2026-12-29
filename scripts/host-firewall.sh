@@ -28,6 +28,12 @@ LAN_CIDR=${LAN_CIDR:-$(ip -4 route show dev "$WAN_IF" proto kernel scope link 2>
 [ -n "$LAN_CIDR" ] || { echo "no IPv4 subnet on $WAN_IF - set LAN_CIDR" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 
+# One run at a time: the unit, the hotspot and home-net-sync can all run this,
+# and two runs flushing and refilling the same chain side by side could leave
+# it half-built.
+exec 8>"${FIREWALL_LOCK:-/run/media-stack-firewall.lock}"
+flock -w 20 8 || { echo "another firewall run holds the lock" >&2; exit 1; }
+
 # $1 = iptables or ip6tables
 host_in() {
   local ipt=$1

@@ -221,8 +221,9 @@ with an uplink, so the Pi's finding does not apply.
 
 - **How it starts.** `wifi-watchdog` (every minute) counts failed checks: a
   check passes when the router answers, or the internet (1.1.1.1) does through
-  the radio, so a router that ignores ping is left alone. From the third
-  failure, it asks `wifi-hotspot known-visible`: if no saved network is in the
+  the radio, so a router that ignores ping is left alone. Its first run is 30
+  seconds after boot. From the second failure (about a minute and a half
+  after a boot with no Wi-Fi), it asks `wifi-hotspot known-visible`: if no saved network is in the
   scan, it runs `wifi-hotspot start` instead of the usual restart, driver
   reload and reboot. A saved network that is in range but failing gets the
   usual healing first, and the hotspot from the 10th failed check anyway (a
@@ -279,10 +280,13 @@ with an uplink, so the Pi's finding does not apply.
   settings), and the hotspot comes back with the reason on the page. Only a phone with a hotspot address may
   post the form: containers, LXD guests and the cable to the PC can route to
   10.42.0.1 too.
-- **Getting back.** Every 5 minutes with nobody on the hotspot, the watchdog
-  stops it for about a minute and looks for a saved network. If none is in
-  range, or one is but nothing answers on it once the radio has had a minute
-  to join, the hotspot is back at the next check. A phone on it is not cut off
+- **Getting back.** Every minute with nobody on the hotspot, the watchdog
+  stops it and looks for a saved network: with none in range the hotspot is
+  back within about 20 seconds. If one is in range but nothing answers on it
+  once the radio has had 30 seconds to join, the hotspot is back at the next
+  check. With a phone on the hotspot, the page's "Try my saved Wi-Fi again"
+  button does the same at once (`wifi-hotspot retry`): the saved networks get
+  90 seconds, then the hotspot comes back with a note on the page. A phone on it is not cut off
   for 3 hours (a film); after that the check runs anyway, so a phone left
   connected cannot keep the mini off its home network. If the access point
   goes down on its own (a networkd restart stops it), the next check looks for
@@ -300,7 +304,24 @@ with an uplink, so the Pi's finding does not apply.
   starts, and the watchdog re-runs it once a router answers again. It also lets
   in DHCP requests (UDP 68 → 67) at all times: they come from `0.0.0.0`, before
   a phone has a hotspot address, and nothing listens on 67 while the mini is a
-  client.
+  client. The hotspot and the watchdog run the script itself with a 30-second
+  limit, never `media-stack-firewall.service`: that unit is ordered after
+  Docker, and on 2026-12-30 (storage disk missing, so Docker down) a restart
+  of it waited until the watchdog's own limit killed the hotspot half-started,
+  with no page and no redirects. The page and its redirects also start before
+  the firewall step. Runs of the script take a lock, one at a time.
+- **Following a move (`home-net-sync`).** Every minute, outside Docker, it
+  reads the network the Wi-Fi is on and, for each part not yet done for that
+  network: Tailscale advertises that subnet (and only it), the `home-mini`
+  tunnel's private route moves to it (other private routes of that tunnel are
+  dropped, public ones kept), `home.<domain>` and `*.home.<domain>` point at
+  the mini's address (the same token as home-dns), and the firewall re-reads
+  the subnet. A part that fails is tried the next minute. Nothing runs while
+  the hotspot is up. A new Tailscale range still needs approving in the admin
+  page, unless an `autoApprovers` rule covers the mini's ranges. When
+  `/srv/storage` is missing it posts one Telegram message per boot (topic
+  backups): Docker and every app need that disk. State in
+  `/var/lib/home-net-sync/state.json`; log `journalctl -u home-net-sync`.
 
 Install, or reinstall after a change:
 
@@ -317,6 +338,7 @@ Tests, with every system command stubbed (safe anywhere):
 ```bash
 scripts/test-wifi-hotspot.sh
 python3 -I scripts/test_wifi_hotspot_page.py
+python3 -I scripts/test_home_net_sync.py
 ```
 
 To try it without leaving: `sudo wifi-hotspot start`, then `sudo wifi-hotspot

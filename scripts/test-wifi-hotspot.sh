@@ -74,7 +74,10 @@ esac'
   stub hotspot    'echo "hotspot $*" >> "$LOG"; [ "$1" = known-visible ] && exit ${KNOWN_RC:-1}; exit ${HOTSPOT_RC:-0}'
   export PATH="$T/bin:$PATH" T
   export RUN_DIR=$T/run STATE_DIR=$T/state HOTSPOT_DIR=$T/hs HOTSPOT=$T/bin/hotspot
-  export IF=wlan SETTLE=0 SCAN_WAIT=0 JOIN_DELAY=0 NETPLAN_DIR=$T/netplan
+  export IF=wlan SETTLE=0 CLIENT_WAIT=0 SCAN_WAIT=0 JOIN_DELAY=0 NETPLAN_DIR=$T/netplan
+  # The firewall script, run directly: logs, and fails when FW_RC says so.
+  stub firewall   'echo "firewall WAN_IF=$WAN_IF" >> "$LOG"; exit ${FW_RC:-0}'
+  export FIREWALL=$T/bin/firewall
   # Booted 100 s ago unless a test says otherwise, so no reboot is allowed.
   echo "100.00 200.00" > "$T/uptime"; export UPTIME_FILE=$T/uptime
   unset NO_ADDR RELOAD_FAILS FW_RC PAGE_RC NO_DNS_LISTEN NO_WEB_LISTEN GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
@@ -132,8 +135,18 @@ teardown
 
 setup
 echo 1 > "$T/run/fails"; KNOWN_RC=1 watchdog
-check "2nd failure: restart only, as before" logged "systemctl restart netplan-wpa-wlan.service"
-check "2nd failure: no hotspot yet" not_logged "hotspot start"
+check "2nd failure (about a minute in), nothing saved in range: hotspot starts" logged "hotspot start"
+teardown
+
+setup
+echo 1 > "$T/run/fails"; KNOWN_RC=0 watchdog
+check "2nd failure, saved network in range: restart as before, no hotspot" logged "systemctl restart netplan-wpa-wlan.service"
+check "... no hotspot" not_logged "hotspot start"
+teardown
+
+setup
+: > "$T/hs/active"; echo $(( $(date +%s) - 70 )) > "$T/hs/last-recheck"; STATIONS=0 KNOWN_RC=1 watchdog
+check "hotspot up 70 s, nobody on it: looks for a saved network (every minute)" logged "hotspot known-visible"
 teardown
 
 setup
@@ -343,7 +356,7 @@ teardown
 
 setup
 : > "$T/hs/firewall-stale"; PING_RC=0 watchdog
-check "router back after the hotspot: firewall re-run" logged "systemctl restart media-stack-firewall.service"
+check "router back after the hotspot: firewall re-run" logged "firewall WAN_IF=wlan"
 check "... and the mark cleared" test ! -e "$T/hs/firewall-stale"
 teardown
 
@@ -380,7 +393,7 @@ check "start: marked active" test -e "$T/hs/active"
 check "start: client stopped" logged "systemctl stop netplan-wpa-wlan.service"
 check "start: access point started" logged "systemctl start wifi-hotspot-ap.service"
 check "start: page started" logged "systemctl start wifi-hotspot-page.service"
-check "start: firewall re-run" logged "systemctl restart media-stack-firewall.service"
+check "start: firewall re-run" logged "firewall WAN_IF=wlan"
 check "start: password stored only as a 64-hex key" grep -qE '^	psk=[0-9a-f]{64}$' "$T/hs/ap.conf"
 check "start: the passphrase itself is not in the config" not_in_file 'word123' "$T/hs/ap.conf"
 check "start: config readable by root only" test "$(stat -c %a "$T/hs/ap.conf")" = 600
@@ -605,11 +618,55 @@ stub() { printf '#!/bin/sh\n%s\n' "$2" > "$T/bin/$1"; chmod +x "$T/bin/$1"; }
 stub iptables  'echo "iptables $*" >> "$LOG"; case "$*" in *" -C "*|*"-L DOCKER-USER"*) exit 1 ;; esac; exit 0'
 stub ip6tables 'echo "ip6tables $*" >> "$LOG"; case "$*" in *" -C "*|*"-L DOCKER-USER"*) exit 1 ;; esac; exit 0'
 stub id 'echo 0'
-WAN_IF=wlan LAN_CIDR=10.42.0.0/24 bash "$HERE/host-firewall.sh" > "$T/out" 2>&1
+FIREWALL_LOCK=$T/fw.lock WAN_IF=wlan LAN_CIDR=10.42.0.0/24 bash "$HERE/host-firewall.sh" > "$T/out" 2>&1
 check "firewall: DHCP to the hotspot let in before the drop" \
   sh -c 'grep -n "" "$1" | grep -F "iptables -A HOST-IN -p udp --sport 68 --dport 67 -j ACCEPT" >/dev/null &&
          [ "$(grep -nF "iptables -A HOST-IN -p udp --sport 68 --dport 67 -j ACCEPT" "$1" | head -1 | cut -d: -f1)" -lt "$(grep -nF "iptables -A HOST-IN -j DROP" "$1" | head -1 | cut -d: -f1)" ]' _ "$T/log"
 check "firewall: hotspot subnet let in" logged "iptables -A HOST-IN -s 10.42.0.0/24 -j ACCEPT"
+teardown
+
+# Boot with Docker down (2026-12-30): the firewall step hung, the watchdog's
+# time limit killed the start, and phones got no page and no redirects. A
+# firewall that hangs must not hold back the page, the redirects or the start.
+setup; hs_env
+stub firewall 'echo "firewall started" >> "$LOG"; exec /bin/sleep 30'
+printf 'longenough\n' > "$PASS_FILE"
+t0=$(date +%s); FIREWALL_WAIT=1 hotspot start; rc=$?; took=$(( $(date +%s) - t0 ))
+check "firewall hangs: start still finishes, within its time limit" test "$took" -lt 10
+check "firewall hangs: the page started" logged "systemctl start wifi-hotspot-page.service"
+check "firewall hangs: the redirects are on" grep -qF -- '--dport 53' "$T/nat"
+check "firewall hangs: page and redirects come before the firewall" \
+  sh -c 'p=$(grep -n "start wifi-hotspot-page" "$1" | head -1 | cut -d: -f1); f=$(grep -n "firewall started" "$1" | head -1 | cut -d: -f1); [ -n "$p" ] && [ -n "$f" ] && [ "$p" -lt "$f" ]' _ "$T/log"
+check "firewall hangs: says so" said "WARNING: the firewall did not take"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; hotspot start
+grep -q 'restart media-stack-firewall' "$T/log"; rc=$?
+check "start never waits on the firewall's unit (it waits for Docker)" test "$rc" -ne 0
+teardown
+
+# "Try my Wi-Fi again" from the page.
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; hotspot start; : > "$T/log"
+DEFAULT_GW=192.168.1.1 PING_RC=0 hotspot retry; rc=$?
+check "retry, a saved network answers: back on it" test "$rc" = 0
+check "retry, a saved network answers: hotspot off" test ! -e "$T/hs/active"
+check "retry, a saved network answers: hotspot not started again" not_logged "systemctl start wifi-hotspot-ap.service"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; hotspot start
+JOIN_WAIT=10 hotspot retry; rc=$?
+check "retry, nothing answers: fails" test "$rc" -ne 0
+check "retry, nothing answers: hotspot back" test -e "$T/hs/active"
+check "retry, nothing answers: the page says so" grep -qF 'No saved Wi-Fi answered' "$T/hs/join-error"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"
+( exec 8>"$T/hs/lock"; flock 8; LOCK_WAIT=1 sh "$HERE/wifi-hotspot" retry 9>&- > "$T/out" 2>&1; echo $? > "$T/rc" )
+check "retry while the watchdog runs: gives up without touching the radio" not_logged "systemctl stop netplan-wpa"
 teardown
 
 # join: the file must be one the page wrote

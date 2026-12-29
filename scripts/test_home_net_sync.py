@@ -1,0 +1,232 @@
+"""Tests for home_net_sync. Standard library only, no network:
+
+    python3 -I scripts/test_home_net_sync.py
+"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import home_net_sync as hns  # noqa: E402
+
+ADDR = "7: wlp132s0f0    inet 192.168.71.182/24 metric 600 brd 192.168.71.255 scope global dynamic wlp132s0f0\\       valid_lft 3600sec"
+ROUTE = "default via 192.168.71.1 proto dhcp src 192.168.71.182 metric 600"
+ENV = 'X=1\nCLOUDFLARE_API_TOKEN="tok"\nHOME_DOMAIN=home.example.dev\nTELEGRAM_BOT_TOKEN=bot\nTELEGRAM_CHAT_ID=-100\n'
+
+
+class Fake:
+    """Stands in for every command and HTTP call; records what ran."""
+
+    def __init__(self, ts_routes=None, tunnel_routes=None, dns_content="192.168.70.240",
+                 mounted=True, fail=()):
+        self.calls = []
+        self.ts_routes = ts_routes or ["192.168.70.0/24"]
+        self.tunnel = tunnel_routes if tunnel_routes is not None else ["192.168.70.0/24"]
+        self.dns = {"home.example.dev": dns_content, "*.home.example.dev": dns_content}
+        self.mounted = mounted
+        self.fail = set(fail)
+        self.patches = []
+
+    def run(self, cmd, timeout=None):
+        self.calls.append(cmd)
+        line = " ".join(cmd)
+        for f in self.fail:
+            if f in line:
+                return 1, ""
+        if cmd[:4] == ["ip", "-4", "-o", "addr"]:
+            return 0, ADDR
+        if cmd[:4] == ["ip", "-4", "route", "show"]:
+            return 0, ROUTE
+        if cmd[:3] == ["tailscale", "debug", "prefs"]:
+            return 0, json.dumps({"AdvertiseRoutes": self.ts_routes})
+        if cmd[:2] == ["tailscale", "set"]:
+            self.ts_routes = [cmd[2].split("=", 1)[1]]
+            return 0, ""
+        if "show" in cmd and "route" in cmd:
+            return 0, json.dumps([{"network": n, "tunnel_name": "home-mini"} for n in self.tunnel])
+        if "add" in cmd and "route" in cmd:
+            self.tunnel.append(cmd[-2])
+            return 0, ""
+        if "delete" in cmd and "route" in cmd:
+            self.tunnel.remove(cmd[-1])
+            return 0, ""
+        if cmd[0] == "mountpoint":
+            return (0 if self.mounted else 1), ""
+        if cmd[0] == "env":
+            return 0, ""
+        return 0, ""
+
+    def http(self, method, url, token, body=None):
+        self.calls.append([method, url])
+        if "dns_records" in " ".join(self.fail) and "dns_records" in url:
+            return 500, None
+        if "/zones?name=" in url:
+            return 200, {"result": [{"id": "z1"}]}
+        if method == "GET" and "dns_records" in url:
+            name = url.split("name=")[1].replace("%2A", "*")
+            return 200, {"result": [{"id": name, "content": self.dns[name]}]}
+        if method == "PATCH":
+            name = url.rsplit("/", 1)[1].replace("%2A", "*")
+            self.dns[name] = body["content"]
+            return 200, {"success": True}
+        return 404, None
+
+    def __enter__(self):
+        self.dir = tempfile.TemporaryDirectory()
+        fw = os.path.join(self.dir.name, "firewall")
+        with open(fw, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(fw, 0o755)
+        for name, value in (("run", self.run), ("http", self.http),
+                            ("telegram", mock.Mock(return_value=True)),
+                            ("HOTSPOT_ACTIVE", os.path.join(self.dir.name, "active")),
+                            ("BOOT_ID_FILE", os.path.join(self.dir.name, "boot")),
+                            ("FIREWALL", fw)):
+            p = mock.patch.object(hns, name, value)
+            p.start()
+            self.patches.append(p)
+        with open(os.path.join(self.dir.name, "boot"), "w") as f:
+            f.write("boot-1\n")
+        return self
+
+    def __exit__(self, *exc):
+        for p in self.patches:
+            p.stop()
+        self.dir.cleanup()
+
+    def ran(self, *words):
+        return any(all(w in " ".join(c) for w in words) for c in self.calls)
+
+
+class HomeNetwork(unittest.TestCase):
+    def test_reads_address_and_subnet(self):
+        self.assertEqual(hns.home_network(ADDR, ROUTE), ("192.168.71.182", "192.168.71.0/24"))
+
+    def test_no_default_route_is_no_network(self):
+        self.assertIsNone(hns.home_network(ADDR, ""))
+
+    def test_the_hotspot_is_not_a_home_network(self):
+        hot = "7: wlp132s0f0    inet 10.42.0.1/24 brd 10.42.0.255 scope global wlp132s0f0"
+        self.assertIsNone(hns.home_network(hot, "default via 10.42.0.1"))
+
+    def test_no_address(self):
+        self.assertIsNone(hns.home_network("", ROUTE))
+
+
+class EnvValue(unittest.TestCase):
+    def test_last_wins_and_quotes_go(self):
+        self.assertEqual(hns.env_value("A=1\nA='two'\n", "A"), "two")
+        self.assertEqual(hns.env_value(ENV, "CLOUDFLARE_API_TOKEN"), "tok")
+        self.assertEqual(hns.env_value(ENV, "MISSING"), "")
+
+    def test_a_longer_key_is_not_a_match(self):
+        self.assertEqual(hns.env_value("HOME_DOMAIN_OLD=a\nHOME_DOMAIN=b\n", "HOME_DOMAIN"), "b")
+        self.assertEqual(hns.env_value("XHOME_DOMAIN=a\n", "HOME_DOMAIN"), "")
+
+
+class Move(unittest.TestCase):
+    """The mini lands on 192.168.71.0/24; everything still points at .70."""
+
+    def test_everything_follows_the_new_network(self):
+        with Fake() as f:
+            state = hns.sync({}, ENV)
+        self.assertEqual(f.ts_routes, ["192.168.71.0/24"])
+        self.assertEqual(f.tunnel, ["192.168.71.0/24"])
+        self.assertEqual(set(f.dns.values()), {"192.168.71.182"})
+        self.assertTrue(f.ran("env", "WAN_IF=wlp132s0f0"))
+        self.assertEqual(state["done"], {"tailscale": "192.168.71.0/24", "tunnel": "192.168.71.0/24",
+                                         "dns": "192.168.71.182", "firewall": "192.168.71.0/24"})
+
+    def test_second_run_does_nothing(self):
+        with Fake() as f:
+            state = hns.sync({}, ENV)
+            f.calls.clear()
+            hns.sync(state, ENV)
+        self.assertFalse(f.ran("tailscale"))
+        self.assertFalse(f.ran("tunnel", "route"))
+        self.assertFalse(f.ran("dns_records"))
+        self.assertFalse(f.ran("env", "WAN_IF"))
+
+    def test_a_failed_step_is_retried_and_the_rest_still_run(self):
+        with Fake(fail=("cloudflared",)) as f:
+            state = hns.sync({}, ENV)
+        self.assertNotIn("tunnel", state["done"])
+        self.assertEqual(f.ts_routes, ["192.168.71.0/24"])
+        self.assertEqual(set(f.dns.values()), {"192.168.71.182"})
+        with Fake() as f:
+            state = hns.sync(state, ENV)
+        self.assertEqual(state["done"]["tunnel"], "192.168.71.0/24")
+        self.assertFalse(f.ran("tailscale", "set"))
+
+    def test_dns_failure_is_not_done(self):
+        with Fake(fail=("dns_records",)) as f:
+            state = hns.sync({}, ENV)
+        self.assertNotIn("dns", state["done"])
+
+    def test_a_route_set_by_hand_for_something_public_is_kept(self):
+        with Fake(tunnel_routes=["192.168.70.0/24", "8.8.8.0/24"]) as f:
+            hns.sync({}, ENV)
+        self.assertIn("8.8.8.0/24", f.tunnel)
+        self.assertNotIn("192.168.70.0/24", f.tunnel)
+
+    def test_already_right_changes_nothing(self):
+        with Fake(ts_routes=["192.168.71.0/24"], tunnel_routes=["192.168.71.0/24"],
+                  dns_content="192.168.71.182") as f:
+            hns.sync({}, ENV)
+        self.assertFalse(f.ran("tailscale", "set"))
+        self.assertFalse(f.ran("route", "add"))
+        self.assertFalse(f.ran("PATCH"))
+
+    def test_nothing_while_the_hotspot_runs(self):
+        with Fake() as f:
+            open(hns.HOTSPOT_ACTIVE, "w").close()
+            state = hns.sync({}, ENV)
+        self.assertEqual(state.get("done", {}), {})
+        self.assertFalse(f.ran("tailscale"))
+
+    def test_missing_dns_settings_is_not_done(self):
+        with Fake():
+            state = hns.sync({}, "X=1\n")
+        self.assertNotIn("dns", state["done"])
+
+
+class Storage(unittest.TestCase):
+    def test_missing_disk_alerts_once_per_boot(self):
+        with Fake(mounted=False):
+            state = hns.sync({}, ENV)
+            self.assertEqual(hns.telegram.call_count, 1)
+            self.assertIn("storage disk", hns.telegram.call_args[0][1])
+            hns.sync(state, ENV)
+            self.assertEqual(hns.telegram.call_count, 1)
+
+    def test_disk_back_clears_the_alert(self):
+        with Fake(mounted=True):
+            state = hns.sync({"disk_alerted": "boot-1"}, ENV)
+        self.assertNotIn("disk_alerted", state)
+
+    def test_alert_not_sent_is_tried_again(self):
+        with Fake(mounted=False):
+            hns.telegram.return_value = False
+            state = hns.sync({}, ENV)
+        self.assertNotIn("disk_alerted", state)
+
+
+class StateFile(unittest.TestCase):
+    def test_round_trip_and_bad_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sub", "state.json")
+            with mock.patch.object(hns, "STATE_FILE", path):
+                self.assertEqual(hns.load_state(), {})
+                hns.save_state({"done": {"dns": "1.2.3.4"}})
+                self.assertEqual(hns.load_state(), {"done": {"dns": "1.2.3.4"}})
+                with open(path, "w") as f:
+                    f.write("{broken")
+                self.assertEqual(hns.load_state(), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

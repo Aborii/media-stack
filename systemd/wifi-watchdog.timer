@@ -2,7 +2,7 @@
 Description=Run the Wi-Fi watchdog every minute
 
 [Timer]
-OnBootSec=5min
+OnBootSec=30s
 OnUnitActiveSec=1min
 AccuracySec=5s
 

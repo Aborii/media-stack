@@ -1,0 +1,296 @@
+"""Keeps everything that points at the mini's home network in step with it.
+
+Run every minute by home-net-sync.timer, as root, outside Docker: Docker needs
+the storage disk, and nothing here may wait for it (2026-12-30: the disk was
+missing after a move, Docker stayed down, and home-dns, the DNS updater in
+Docker, never moved the record).
+
+Each run reads the network the Wi-Fi is on and, for anything not yet done for
+that network, does it:
+
+  tailscale  advertise the home subnet (and only it), so *.home names reach
+             the mini over Tailscale; a new range still needs approving in
+             Tailscale's admin page unless an autoApprovers rule covers it
+  tunnel     the Cloudflare tunnel's private route moves to the home subnet,
+             for the phone abroad (Cloudflare One Agent)
+  dns        home.<domain> and *.home.<domain> point at the mini's address
+  firewall   host-firewall.sh re-reads the home subnet, or devices on the new
+             network are locked out
+
+Each step that fails is tried again the next minute; a step is only marked
+done when it worked. Nothing runs while the mini's own hotspot is up (no
+internet, and its 10.42.0.0/24 is no home network).
+
+It also watches the storage disk: when /srv/storage is missing, one Telegram
+message per boot says so (a disk is hardware; nothing here can bring it back).
+
+Standard library only. Installed to /usr/local/lib/home-net-sync/home_net_sync.py.
+"""
+
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+IF = os.environ.get("IF", "wlp132s0f0")
+ENV_FILE = os.environ.get("ENV_FILE", "/home/aborii/media-stack/docker-compose.env")
+STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/home-net-sync/state.json")
+HOTSPOT_ACTIVE = os.environ.get("HOTSPOT_ACTIVE", "/run/wifi-hotspot/active")
+CLOUDFLARED = os.environ.get("CLOUDFLARED", "/home/aborii/.local/bin/cloudflared")
+CF_CERT = os.environ.get("CF_CERT", "/home/aborii/.cloudflared/cert.pem")
+TUNNEL = os.environ.get("TUNNEL", "home-mini")
+FIREWALL = os.environ.get("FIREWALL", "/home/aborii/media-stack/scripts/host-firewall.sh")
+STORAGE = os.environ.get("STORAGE", "/srv/storage")
+BOOT_ID_FILE = os.environ.get("BOOT_ID_FILE", "/proc/sys/kernel/random/boot_id")
+CF_API = "https://api.cloudflare.com/client/v4"
+COMMAND_WAIT = 60
+HTTP_WAIT = 15
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def run(cmd, timeout=COMMAND_WAIT):
+    """(exit code, output). A command that cannot start or overruns is a
+    failure, never an exception that stops the other steps."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
+def http(method, url, token, body=None):
+    """(status, parsed JSON or None). Network errors are status 0."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_WAIT) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"null")
+        except ValueError:
+            return e.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+def env_value(text, key):
+    """A key's value from the Compose env file: last assignment wins and one
+    pair of surrounding quotes goes, as Compose does. Never sourced: it is not
+    shell, and nothing in it is printed."""
+    value = ""
+    for line in text.splitlines():
+        m = re.match(rf"^\s*(?:export\s+)?{re.escape(key)}\s*=(.*)$", line)
+        if m:
+            value = m.group(1).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return value
+
+
+def home_network(addr_output, route_output):
+    """(address, subnet) of the Wi-Fi's network, or None: no default route on
+    it, no global IPv4 address, or the mini's own hotspot address."""
+    if not route_output.strip():
+        return None
+    m = re.search(r"\binet (\d+\.\d+\.\d+\.\d+/\d+)\b.*\bscope global\b", addr_output)
+    if not m:
+        return None
+    iface = ipaddress.ip_interface(m.group(1))
+    if iface.network == ipaddress.ip_network("10.42.0.0/24"):
+        return None
+    return str(iface.ip), str(iface.network)
+
+
+def sync_tailscale(subnet):
+    code, out = run(["tailscale", "debug", "prefs"])
+    if code == 0:
+        try:
+            if json.loads(out).get("AdvertiseRoutes") == [subnet]:
+                return True
+        except ValueError:
+            pass
+    code, _ = run(["tailscale", "set", f"--advertise-routes={subnet}"])
+    return code == 0
+
+
+def sync_tunnel(subnet):
+    base = [CLOUDFLARED, "--origincert", CF_CERT, "tunnel"]
+    code, out = run(base + ["route", "ip", "show", "--output", "json"])
+    if code != 0:
+        return False
+    try:
+        routes = [r for r in json.loads(out) or [] if r.get("tunnel_name") == TUNNEL]
+    except ValueError:
+        return False
+    nets = {r.get("network") for r in routes}
+    if subnet not in nets:
+        code, _ = run(base + ["route", "ip", "add", subnet, TUNNEL])
+        if code != 0:
+            return False
+    ok = True
+    for net in nets - {subnet}:
+        # Only private ranges this job could have added: never a route set by
+        # hand for something else.
+        try:
+            private = ipaddress.ip_network(net).is_private
+        except ValueError:
+            private = False
+        if private:
+            code, _ = run(base + ["route", "ip", "delete", net])
+            ok = ok and code == 0
+    return ok
+
+
+def sync_dns(address, env_text):
+    token = env_value(env_text, "CLOUDFLARE_API_TOKEN")
+    domain = env_value(env_text, "HOME_DOMAIN")
+    if not token or not domain:
+        log("dns: CLOUDFLARE_API_TOKEN or HOME_DOMAIN missing from the env file")
+        return False
+    zone_name = ".".join(domain.split(".")[-2:])
+    status, body = http("GET", f"{CF_API}/zones?name={urllib.parse.quote(zone_name)}", token)
+    if status != 200 or not body or not body.get("result"):
+        log(f"dns: zone {zone_name} not found (HTTP {status})")
+        return False
+    zone = body["result"][0]["id"]
+    ok = True
+    for name in (domain, f"*.{domain}"):
+        status, body = http(
+            "GET", f"{CF_API}/zones/{zone}/dns_records?type=A&name={urllib.parse.quote(name)}", token)
+        if status != 200 or body is None:
+            ok = False
+            continue
+        records = body.get("result") or []
+        if not records:
+            log(f"dns: no A record for {name}")
+            ok = False
+            continue
+        for rec in records:
+            if rec.get("content") == address:
+                continue
+            status, _ = http("PATCH", f"{CF_API}/zones/{zone}/dns_records/{rec['id']}", token,
+                             {"content": address})
+            if status != 200:
+                ok = False
+            else:
+                log(f"dns: {name} now {address}")
+    return ok
+
+
+def sync_firewall():
+    if not os.access(FIREWALL, os.X_OK):
+        return True
+    code, _ = run(["env", f"WAN_IF={IF}", FIREWALL], timeout=30)
+    return code == 0
+
+
+def storage_mounted():
+    code, _ = run(["mountpoint", "-q", STORAGE], timeout=10)
+    return code == 0
+
+
+def telegram(env_text, text):
+    token = env_value(env_text, "TELEGRAM_BOT_TOKEN")
+    chat = env_value(env_text, "TELEGRAM_CHAT_ID")
+    topic = env_value(env_text, "TELEGRAM_TOPIC_BACKUPS")
+    if not token or not chat:
+        return False
+    body = {"chat_id": chat, "text": text}
+    if topic:
+        body["message_thread_id"] = topic
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_WAIT) as r:
+            return r.status == 200
+    except (OSError, ValueError):
+        return False
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def load_state():
+    try:
+        return json.loads(read(STATE_FILE) or "{}")
+    except ValueError:
+        return {}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+
+
+def check_storage(state, env_text):
+    boot = read(BOOT_ID_FILE).strip()
+    if storage_mounted():
+        state.pop("disk_alerted", None)
+        return
+    if state.get("disk_alerted") == boot:
+        return
+    log(f"storage: {STORAGE} is not mounted")
+    if telegram(env_text, f"aboriis-mini: the storage disk ({STORAGE}) is missing, so Docker "
+                          "and every app are down. Check its power and cable, then unplug and "
+                          "plug it back in."):
+        state["disk_alerted"] = boot
+
+
+def sync(state, env_text):
+    """One pass. Returns the state to save."""
+    check_storage(state, env_text)
+    if os.path.exists(HOTSPOT_ACTIVE):
+        return state
+    _, addrs = run(["ip", "-4", "-o", "addr", "show", "dev", IF])
+    _, route = run(["ip", "-4", "route", "show", "default", "dev", IF])
+    net = home_network(addrs, route)
+    if not net:
+        return state
+    address, subnet = net
+    done = state.setdefault("done", {})
+    steps = {
+        "tailscale": (subnet, lambda: sync_tailscale(subnet)),
+        "tunnel": (subnet, lambda: sync_tunnel(subnet)),
+        "dns": (address, lambda: sync_dns(address, env_text)),
+        "firewall": (subnet, sync_firewall),
+    }
+    for name, (key, step) in steps.items():
+        if done.get(name) == key:
+            continue
+        if step():
+            done[name] = key
+            log(f"{name}: in step with {key}")
+        else:
+            log(f"{name}: not done for {key}; trying again next minute")
+    return state
+
+
+def main():
+    state = sync(load_state(), read(ENV_FILE))
+    save_state(state)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
