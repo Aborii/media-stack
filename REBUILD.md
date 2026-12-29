@@ -331,9 +331,23 @@ with an uplink, so the Pi's finding does not apply.
   until it was unmounted by hand), it posts one Telegram message per boot
   (topic backups). As soon as the disk's `UUID=` device from `/etc/fstab` is
   there again, it detaches the dead mount (`umount -l`), starts
-  `srv-storage.mount`, then starts Docker, and posts once more when Docker is
-  running. It starts Docker only after it saw the disk gone itself, so a
-  Docker stopped by hand with the disk mounted stays stopped. State in
+  `srv-storage.mount`, then starts every enabled unit that needs the disk
+  (Docker, `smbd`, `nmbd`, `media-stack-backup-trigger.path`; they all fail at
+  boot without it and nothing else restarts them), and posts once more when
+  Docker is running, if it had posted that the disk was gone. Around that:
+  - A mount still queued or running (fsck of a 10 TB disk can take hours) is
+    waited for, with no "unplug it" message. A disk that is plugged in but
+    won't mount gets its own message, pointing at `journalctl -u srv-storage.mount`.
+  - It undoes nothing done by hand: a Docker stopped with the disk mounted
+    stays stopped, and a disk unmounted while still plugged in is left
+    unmounted (one message says so) until it is mounted by hand or the mini
+    reboots.
+  - A disk that drops out again after it was remounted gets a message each
+    time; after two remounts in one boot it is left unmounted (each drop cuts
+    the apps' databases off mid-write) until a reboot.
+  - Docker that still won't start after three tries gets one message, and is
+    left to `journalctl -u docker`.
+  State in
   `/var/lib/home-net-sync/state.json`; log `journalctl -u home-net-sync`.
 
 Install, or reinstall after a change:

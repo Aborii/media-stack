@@ -23,9 +23,12 @@ done when it worked. Nothing runs while the mini's own hotspot is up (no
 internet, and its 10.42.0.0/24 is no home network).
 
 It also watches the storage disk. When /srv/storage is missing, or still
-mounted from a device that is gone, one Telegram message per boot says so.
-When the disk is plugged back in, the dead mount is detached, the disk
-mounted and Docker started, with a Telegram note once Docker runs.
+mounted from a device that is gone, a Telegram message says so. When the disk
+is plugged back in, the dead mount is detached, the disk mounted and the
+enabled units that need it (Docker, Samba, the backup button's watcher)
+started, with a note once Docker runs. A mount still running (fsck) is waited
+for; a disk unmounted by hand while plugged in is left alone; a disk that keeps
+dropping out is left unmounted after two remounts.
 
 Standard library only. Installed to /usr/local/lib/home-net-sync/home_net_sync.py.
 """
@@ -59,6 +62,8 @@ BY_UUID = "/dev/disk/by-uuid"
 BOOT_ID_FILE = os.environ.get("BOOT_ID_FILE", "/proc/sys/kernel/random/boot_id")
 CF_API = "https://api.cloudflare.com/client/v4"
 COMMAND_WAIT = 60
+MAX_REMOUNTS = 2
+MAX_STARTS = 3
 HTTP_WAIT = 15
 
 
@@ -269,9 +274,11 @@ def storage_state():
     still says yes: 2026-12-30 it sat like that, Docker down, until someone
     unmounted it by hand."""
     code, out = run(["findmnt", "-n", "-o", "SOURCE,OPTIONS", STORAGE], timeout=10)
-    if code != 0 or not out.strip():
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if code != 0 or not lines:
         return "missing"
-    source, _, options = out.strip().partition(" ")
+    # One line per stacked mount, bottom first; the top one is what is used.
+    source, _, options = lines[-1].partition(" ")
     if "shutdown" in options.split(",") or not os.path.exists(source):
         return "dead"
     try:
@@ -290,55 +297,168 @@ def storage_device():
     return None
 
 
+def mount_busy():
+    """A start of the mount is queued or running: fsck of a 10 TB disk can
+    take far longer than one pass, and it must not be told to unplug it."""
+    _, out = run(["systemctl", "list-jobs", "--no-legend", MOUNT_UNIT], timeout=10)
+    if out.strip():
+        return True
+    _, out = run(["systemctl", "is-active", MOUNT_UNIT], timeout=10)
+    return out.strip() == "activating"
+
+
 def docker_active():
     code, _ = run(["systemctl", "is-active", "--quiet", "docker.service"], timeout=10)
     return code == 0
 
 
+def disk_units():
+    """The enabled units that need the disk (Docker, Samba, the backup button's
+    watcher). Each failed at boot without it and nothing restarts them; units
+    a timer starts (static) are left to their timer."""
+    _, out = run(["systemctl", "show", "-p", "RequiredBy", "--value", MOUNT_UNIT], timeout=10)
+    units = []
+    for unit in out.split():
+        _, enabled = run(["systemctl", "is-enabled", unit], timeout=10)
+        if enabled.strip() == "enabled":
+            units.append(unit)
+    return units
+
+
+def tell(state, env_text, key, boot, text):
+    """One Telegram message per boot for each key; retried until sent."""
+    if state.get(key) == boot:
+        return True
+    log(f"storage: {text}")
+    if telegram(env_text, f"aboriis-mini: {text}"):
+        state[key] = boot
+        return True
+    return False
+
+
 def handle_storage(state, env_text):
     """Alert when the storage disk is missing, and bring everything back by
-    itself when it returns: a dead mount is detached, the disk mounted, and
-    Docker started (it refuses to run without the disk). Docker is started
-    only after this job saw the disk gone, never after a stop by hand."""
+    itself when it returns: a dead mount is detached, the disk mounted, and the
+    units that need it started. It never undoes what was done by hand: a disk
+    unmounted while still plugged in, or a Docker stopped with the disk
+    mounted, is left alone. A disk that drops out again after
+    MAX_REMOUNTS remounts is left unmounted, since each drop cuts the apps'
+    databases off mid-write."""
     boot = read(BOOT_ID_FILE).strip()
+    if state.get("disk_boot") != boot:
+        # A reboot starts every unit itself, so a recovery does not carry over.
+        for key in ("disk_remounts", "disk_held", "disk_starts", "disk_last",
+                    "disk_recovering", "disk_told"):
+            state.pop(key, None)
+        state["disk_boot"] = boot
     status = storage_state()
-    if status != "ok":
-        state["disk_recovering"] = True
-        device = storage_device()
-        if device and os.path.exists(device):
-            log(f"storage: the disk is back ({status} mount); mounting it")
-            if status == "dead":
-                run(["umount", "-l", STORAGE], timeout=30)
-            run(["systemctl", "start", MOUNT_UNIT], timeout=120)
-            status = storage_state()
-        if status != "ok":
-            if state.get("disk_alerted") != boot:
-                log(f"storage: {STORAGE} is {status}")
-                if telegram(env_text, f"aboriis-mini: the storage disk ({STORAGE}) is missing, so "
-                                      "Docker and every app are down. Check its power and cable, "
-                                      "then unplug and plug it back in: the mini mounts it and "
-                                      "starts the apps by itself within a minute."):
-                    state["disk_alerted"] = boot
+    last = state.get("disk_last")
+    state["disk_last"] = status
+    if status == "ok":
+        # A later drop this boot is news again.
+        state.pop("disk_alerted", None)
+        state.pop("disk_held", None)
+        if state.get("disk_recovering"):
+            finish_recovery(state, env_text, boot)
+        return
+    if state.get("disk_held"):
+        return
+    device = storage_device()
+    present = bool(device and os.path.exists(device))
+    if status == "missing" and present and last == "ok":
+        # Unmounted while plugged in, between two passes: by hand (a pulled
+        # disk stays mounted, dead). Leave it, and say so.
+        state["disk_held"] = True
+        tell(state, env_text, "disk_held_told", boot,
+             f"the storage disk was unmounted while still plugged in, so it is left "
+             f"alone. Docker and the apps stay down until it is mounted again "
+             f"(systemctl start {MOUNT_UNIT} docker) or the mini reboots.")
+        return
+    state["disk_recovering"] = True
+    state.pop("disk_starts", None)
+    if present and mount_busy():
+        log("storage: the disk's mount is still running (fsck?); waiting")
+        return
+    if present:
+        remounts = state.get("disk_remounts", 0)
+        if remounts >= MAX_REMOUNTS:
+            tell(state, env_text, "disk_flaky_told", boot,
+                 f"the storage disk dropped out again after {remounts} remounts, so I've "
+                 f"stopped remounting it: each drop cuts the apps off mid-write. Check its "
+                 f"power and cable, then reboot the mini.")
             return
-    state.pop("disk_alerted", None)
-    if not state.get("disk_recovering"):
+        state["disk_remounts"] = remounts + 1
+        if remounts and tell(state, env_text, f"disk_drop{remounts}_told", boot,
+                 "the storage disk dropped out again after it was remounted; trying once "
+                 "more. If it keeps doing this, check its power and cable."):
+            state["disk_told"] = True
+        log(f"storage: the disk is back ({status} mount); mounting it")
+        if status == "dead":
+            run(["umount", "-l", STORAGE], timeout=30)
+        run(["systemctl", "start", MOUNT_UNIT], timeout=60)
+        status = storage_state()
+        state["disk_last"] = status
+        if status == "ok":
+            finish_recovery(state, env_text, boot)
+            return
+        if mount_busy():
+            return
+        if tell(state, env_text, "disk_alerted", boot,
+                f"the storage disk is plugged in but won't mount, so Docker and every "
+                f"app are down. Its log: journalctl -u {MOUNT_UNIT}"):
+            state["disk_told"] = True
         return
-    if not docker_active():
-        log("storage: disk mounted; starting Docker")
+    if tell(state, env_text, "disk_alerted", boot,
+            f"the storage disk ({STORAGE}) is missing, so Docker and every app are down. "
+            f"Check its power and cable, then unplug and plug it back in: the mini "
+            f"mounts it and starts the apps by itself within a minute."):
+        state["disk_told"] = True
+
+
+def finish_recovery(state, env_text, boot):
+    """After the disk is back: start what needs it, until Docker runs."""
+    units = disk_units()
+    if "docker.service" in units and not docker_active():
+        starts = state.get("disk_starts", 0)
+        if starts >= MAX_STARTS:
+            state.pop("disk_recovering", None)
+            state.pop("disk_starts", None)
+            tell(state, env_text, "docker_failed_told", boot,
+                 "the storage disk is back, but Docker won't start. "
+                 "Its log: journalctl -u docker")
+            return
+        state["disk_starts"] = starts + 1
+        log("storage: disk mounted; starting " + " ".join(units))
         # --no-block: Docker takes its time, and nothing here may wait on it.
-        run(["systemctl", "start", "--no-block", "docker.service"], timeout=30)
+        run(["systemctl", "start", "--no-block", *units], timeout=30)
         return
-    log("storage: disk back and Docker running")
+    if units and not state.get("disk_starts"):
+        run(["systemctl", "start", "--no-block", *units], timeout=30)
+    log("storage: disk back and its units started")
     # Cleared whether or not the message goes out: with the flag left on, a
     # later stop of Docker by hand would be undone.
     state.pop("disk_recovering", None)
-    telegram(env_text, "aboriis-mini: the storage disk is back, and Docker and the apps are "
-                       "starting again.")
+    state.pop("disk_starts", None)
+    if state.pop("disk_told", None):
+        telegram(env_text, "aboriis-mini: the storage disk is back, and Docker and the apps "
+                           "are starting again.")
 
 
 def sync(state, env_text):
-    """One pass. Returns the state to save."""
+    """One pass. Returns the state to save. The network steps go first: a slow
+    disk recovery must not use up the run's time limit before them. A bug in
+    them must not stop the disk's recovery either (a stop by the time limit,
+    SystemExit, skips it: that run is out of time)."""
+    try:
+        sync_network(state, env_text)
+    except Exception:
+        handle_storage(state, env_text)
+        raise
     handle_storage(state, env_text)
+    return state
+
+
+def sync_network(state, env_text):
     if os.path.exists(HOTSPOT_ACTIVE):
         return state
     _, addrs = run(["ip", "-4", "-o", "addr", "show", "dev", IF])
