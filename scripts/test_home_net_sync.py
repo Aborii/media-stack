@@ -769,6 +769,19 @@ class Storage(unittest.TestCase):
             self.assertEqual(state["disk_remounts"], 1)
             self.assertIn("back", texts()[-1])
 
+    def test_a_second_stuck_mount_in_one_boot_is_told_again(self):
+        with Fake(disk="ok", device=True, docker=True) as f:
+            state = hns.sync({}, ENV)
+            for episode in (1, 2):
+                f.disk, f.fail = "dead", {"umount"}     # dropped, back, won't clear
+                state = hns.sync(state, ENV)
+                state = hns.sync(state, ENV)
+                self.assertEqual(sum("won't clear" in t for t in texts()), episode)
+                f.fail = set()                           # clears: remounted
+                state = hns.sync(state, ENV)
+                state = hns.sync(state, ENV)
+                self.assertEqual(f.disk, "ok")
+
     def test_a_dead_mount_over_a_good_one_is_peeled_without_a_remount(self):
         with Fake(disk="dead", device=True, docker=True) as f:
             real = f.run

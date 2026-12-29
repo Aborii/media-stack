@@ -391,7 +391,8 @@ def handle_storage(state, env_text):
     state["disk_last"] = status
     if status == "ok":
         # A later drop this boot is news again.
-        for key in ("disk_alerted", "disk_held", "disk_wait_since", "disk_checking_told"):
+        for key in ("disk_alerted", "disk_held", "disk_wait_since", "disk_checking_told",
+                    "disk_stuck_told"):
             state.pop(key, None)
         ok_since = state.setdefault("disk_ok_since", now)
         # A remount counts once it worked, however long its mount took.
