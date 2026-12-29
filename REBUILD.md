@@ -347,9 +347,10 @@ with an uplink, so the Pi's finding does not apply.
     again, and starts Docker, when something connects to Docker's socket.
   - A disk that drops out again after it was remounted gets a message each
     time; after two good remounts it is left unmounted (each drop cuts the
-    apps' databases off mid-write) until a reboot, or until it has stayed
-    mounted for an hour. Mounted by hand meanwhile, a later drop is reported
-    again but still not remounted.
+    apps' databases off mid-write) until a reboot. Mounted by hand meanwhile,
+    a later drop is reported again but still not remounted. The count starts
+    again once the disk has stayed mounted for an hour, so drops more than an
+    hour apart are always remounted.
   - Docker that still won't start after three tries gets one message, and is
     left to `journalctl -u docker`.
   State in
