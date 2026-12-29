@@ -386,11 +386,13 @@ class Storage(unittest.TestCase):
             self.assertEqual(f.disk, "ok")
             start = [c for c in f.calls if c[:3] == ["systemctl", "start", "--no-block"]]
             self.assertEqual(len(start), 1)
-            for unit in ("docker.service", "smbd.service", "nmbd.service",
-                         "media-stack-backup-trigger.path"):
+            for unit in ("docker.service", "smbd.service", "nmbd.service"):
                 self.assertIn(unit, start[0])
             # A timer starts the backups themselves.
             self.assertNotIn("media-stack-immich-backup.service", start[0])
+            # Restarted, not started: it may still watch the old mount.
+            self.assertTrue(f.ran("systemctl", "restart", "--no-block",
+                                  "media-stack-backup-trigger.path"))
             hns.telegram.assert_not_called()
 
     def test_samba_is_started_even_when_docker_already_runs(self):
@@ -481,7 +483,7 @@ class Storage(unittest.TestCase):
             state = hns.sync(state, ENV)
             self.assertFalse(f.ran("systemctl", "start"))
             self.assertEqual(hns.telegram.call_count, 1)
-            self.assertIn("left alone", texts()[0])
+            self.assertIn("leaves it alone", texts()[0])
             # Mounted again by hand: watched as usual from then on.
             f.disk = "ok"
             state = hns.sync(state, ENV)
@@ -498,7 +500,7 @@ class Storage(unittest.TestCase):
             f.disk = "dead"
             state = hns.sync(state, ENV)       # dropped again: stop
             self.assertEqual(f.disk, "dead")
-            self.assertIn("stopped remounting", texts()[-1])
+            self.assertIn("no longer remounted", texts()[-1])
             mounts = sum(c[:3] == ["systemctl", "start", "srv-storage.mount"] for c in f.calls)
             state = hns.sync(state, ENV)
             self.assertEqual(sum(c[:3] == ["systemctl", "start", "srv-storage.mount"]
@@ -551,6 +553,124 @@ class Storage(unittest.TestCase):
             first_tailscale = next(i for i, c in enumerate(names) if c.startswith("tailscale"))
             first_mount = next(i for i, c in enumerate(names) if "srv-storage.mount" in c)
             self.assertLess(first_tailscale, first_mount)
+
+    def test_a_queued_mount_over_a_dead_mount_does_not_block_recovery(self):
+        # 2026-12-30: something on Docker's socket keeps a start of the mount
+        # queued, waiting for the old device. Only the umount clears it.
+        with Fake(disk="dead", device=True, docker=False) as f:
+            f.jobs = "12 srv-storage.mount start waiting"
+            hns.sync({}, ENV)
+            self.assertTrue(f.ran("umount", "-l"))
+            self.assertTrue(f.ran("systemctl", "start", "srv-storage.mount"))
+            self.assertEqual(f.disk, "ok")
+
+    def test_a_long_mount_gets_one_note_after_ten_minutes(self):
+        clock = [1000.0]
+        with Fake(disk="missing", device=True, docker=False) as f, \
+                mock.patch.object(hns.time, "monotonic", lambda: clock[0]):
+            f.jobs = "12 srv-storage.mount start running"
+            state = hns.sync({}, ENV)
+            clock[0] += 9 * 60
+            state = hns.sync(state, ENV)
+            hns.telegram.assert_not_called()
+            clock[0] += 2 * 60
+            state = hns.sync(state, ENV)
+            state = hns.sync(state, ENV)
+            self.assertEqual(hns.telegram.call_count, 1)
+            self.assertIn("don't unplug", texts()[0])
+            f.jobs, f.disk = "", "ok"
+            state = hns.sync(state, ENV)
+            state = hns.sync(state, ENV)
+            self.assertIn("back", texts()[-1])
+
+    def test_failed_mounts_do_not_count_as_remounts(self):
+        with Fake(disk="missing", device=True, docker=False, fail=("srv-storage.mount",)) as f:
+            state = hns.sync({}, ENV)
+            state = hns.sync(state, ENV)
+            state = hns.sync(state, ENV)
+            f.fail = set()
+            state = hns.sync(state, ENV)
+            self.assertEqual(f.disk, "ok")
+            self.assertEqual(len(texts()), 1)
+            self.assertIn("won't mount", texts()[0])
+        self.assertEqual(state["disk_remounts"], 1)
+
+    def test_an_hour_mounted_wipes_the_drop_count(self):
+        clock = [1000.0]
+        with Fake(disk="dead", device=True, docker=False) as f, \
+                mock.patch.object(hns.time, "monotonic", lambda: clock[0]):
+            state = hns.sync({}, ENV)
+            state = hns.sync(state, ENV)
+            self.assertEqual(state["disk_remounts"], 1)
+            clock[0] += 3601
+            state = hns.sync(state, ENV)
+            self.assertNotIn("disk_remounts", state)
+
+    def test_held_after_drops_then_unplugged_says_reboot(self):
+        with Fake(disk="missing", device=False) as f:
+            hns.sync({"disk_boot": "boot-1", "disk_remounts": 2}, ENV)
+            self.assertIn("reboot", texts()[0])
+            self.assertNotIn("by itself within a minute", texts()[0])
+
+    def test_held_after_drops_then_mounted_by_hand_is_watched_afresh(self):
+        with Fake(disk="ok", docker=True) as f:
+            state = hns.sync({"disk_boot": "boot-1", "disk_remounts": 2,
+                              "disk_flaky_told": "boot-1", "disk_drop1_told": "boot-1"}, ENV)
+            self.assertNotIn("disk_remounts", state)
+            self.assertNotIn("disk_flaky_told", state)
+            f.disk = "dead"
+            state = hns.sync(state, ENV)
+            self.assertEqual(f.disk, "ok")
+
+    def test_systemd_not_answering_keeps_the_recovery_open(self):
+        with Fake(disk="ok", docker=False, fail=("RequiredBy",)) as f:
+            state = hns.sync({"disk_boot": "boot-1", "disk_recovering": True,
+                              "disk_told": True}, ENV)
+            self.assertFalse(f.ran("--no-block"))
+            hns.telegram.assert_not_called()
+            self.assertTrue(state["disk_recovering"])
+            f.fail = set()
+            state = hns.sync(state, ENV)
+            self.assertTrue(f.ran("--no-block", "docker.service"))
+
+    def test_an_empty_is_enabled_answer_counts_as_no_answer(self):
+        with Fake() as f:
+            real = f.run
+            with mock.patch.object(hns, "run", lambda c, timeout=None:
+                                   (1, "") if c[:2] == ["systemctl", "is-enabled"] else real(c, timeout)):
+                self.assertIsNone(hns.disk_units())
+
+    def test_enabled_runtime_counts(self):
+        with Fake() as f:
+            f.units["smbd.service"] = "enabled-runtime"
+            self.assertIn("smbd.service", hns.disk_units())
+
+    def test_the_held_message_is_retried(self):
+        with Fake(disk="ok", docker=True) as f:
+            state = hns.sync({}, ENV)
+            f.disk = "missing"
+            hns.telegram.return_value = False
+            state = hns.sync(state, ENV)
+            hns.telegram.return_value = True
+            state = hns.sync(state, ENV)
+            state = hns.sync(state, ENV)
+            self.assertEqual(hns.telegram.call_count, 2)
+            self.assertEqual(state["disk_held_told"], "boot-1")
+
+    def test_the_docker_failed_message_is_retried(self):
+        with Fake(disk="dead", device=True, docker=False) as f:
+            f.docker_comes_up = False
+            state = hns.sync({}, ENV)
+            hns.telegram.return_value = False
+            for _ in range(4):
+                state = hns.sync(state, ENV)
+            self.assertTrue(state["disk_recovering"])
+            hns.telegram.return_value = True
+            state = hns.sync(state, ENV)
+            self.assertIn("Docker won't start", texts()[-1])
+            self.assertNotIn("disk_recovering", state)
+            starts = sum(c[:3] == ["systemctl", "start", "--no-block"] for c in f.calls)
+            self.assertEqual(starts, hns.MAX_STARTS)
 
     def test_device_read_from_fstab(self):
         with Fake():

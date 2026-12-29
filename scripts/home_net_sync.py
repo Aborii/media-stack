@@ -27,8 +27,9 @@ mounted from a device that is gone, a Telegram message says so. When the disk
 is plugged back in, the dead mount is detached, the disk mounted and the
 enabled units that need it (Docker, Samba, the backup button's watcher)
 started, with a note once Docker runs. A mount still running (fsck) is waited
-for; a disk unmounted by hand while plugged in is left alone; a disk that keeps
-dropping out is left unmounted after two remounts.
+for, with a note after ten minutes; a disk unmounted by hand while plugged in
+is left alone; a disk that keeps dropping out is left unmounted after two good
+remounts (an hour mounted wipes the count).
 
 Standard library only. Installed to /usr/local/lib/home-net-sync/home_net_sync.py.
 """
@@ -40,6 +41,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -64,6 +66,8 @@ CF_API = "https://api.cloudflare.com/client/v4"
 COMMAND_WAIT = 60
 MAX_REMOUNTS = 2
 MAX_STARTS = 3
+DISK_OK_RESET = 3600
+DISK_CHECK_NOTE = 600
 HTTP_WAIT = 15
 
 
@@ -314,15 +318,33 @@ def docker_active():
 
 def disk_units():
     """The enabled units that need the disk (Docker, Samba, the backup button's
-    watcher). Each failed at boot without it and nothing restarts them; units
-    a timer starts (static) are left to their timer."""
-    _, out = run(["systemctl", "show", "-p", "RequiredBy", "--value", MOUNT_UNIT], timeout=10)
+    watcher), or None when systemd could not be asked. Samba and the watcher
+    fail at boot without the disk and nothing restarts them (Docker only comes
+    back when something connects to its socket); units a timer starts (static)
+    are left to their timer."""
+    code, out = run(["systemctl", "show", "-p", "RequiredBy", "--value", MOUNT_UNIT], timeout=10)
+    if code != 0:
+        return None
     units = []
     for unit in out.split():
         _, enabled = run(["systemctl", "is-enabled", unit], timeout=10)
-        if enabled.strip() == "enabled":
+        enabled = enabled.strip()
+        if not enabled:
+            return None
+        if enabled in ("enabled", "enabled-runtime"):
             units.append(unit)
     return units
+
+
+def start_units(units):
+    # --no-block: Docker takes its time, and nothing here may wait on it.
+    services = [u for u in units if not u.endswith(".path")]
+    if services:
+        run(["systemctl", "start", "--no-block", *services], timeout=30)
+    # A path unit that stayed up through a drop may still watch the old mount.
+    paths = [u for u in units if u.endswith(".path")]
+    if paths:
+        run(["systemctl", "restart", "--no-block", *paths], timeout=30)
 
 
 def tell(state, env_text, key, boot, text):
@@ -336,32 +358,50 @@ def tell(state, env_text, key, boot, text):
     return False
 
 
+def forget_drops(state):
+    state.pop("disk_remounts", None)
+    for key in [k for k in state if k.startswith("disk_drop") or k == "disk_flaky_told"]:
+        state.pop(key)
+
+
 def handle_storage(state, env_text):
     """Alert when the storage disk is missing, and bring everything back by
     itself when it returns: a dead mount is detached, the disk mounted, and the
     units that need it started. It never undoes what was done by hand: a disk
     unmounted while still plugged in, or a Docker stopped with the disk
-    mounted, is left alone. A disk that drops out again after
-    MAX_REMOUNTS remounts is left unmounted, since each drop cuts the apps'
-    databases off mid-write."""
+    mounted, is left alone by this job. A disk that dropped out again after
+    MAX_REMOUNTS good remounts is left unmounted, since each drop cuts the
+    apps' databases off mid-write; an hour mounted wipes that count."""
     boot = read(BOOT_ID_FILE).strip()
     if state.get("disk_boot") != boot:
         # A reboot starts every unit itself, so a recovery does not carry over.
-        for key in ("disk_remounts", "disk_held", "disk_starts", "disk_last",
-                    "disk_recovering", "disk_told"):
+        for key in ("disk_held", "disk_starts", "disk_last", "disk_recovering",
+                    "disk_told", "disk_wait_since", "disk_ok_since"):
             state.pop(key, None)
+        forget_drops(state)
         state["disk_boot"] = boot
+    now = time.monotonic()
     status = storage_state()
     last = state.get("disk_last")
     state["disk_last"] = status
     if status == "ok":
         # A later drop this boot is news again.
-        state.pop("disk_alerted", None)
-        state.pop("disk_held", None)
+        for key in ("disk_alerted", "disk_held", "disk_wait_since", "disk_checking_told"):
+            state.pop(key, None)
+        ok_since = state.setdefault("disk_ok_since", now)
+        # Held after too many drops, yet mounted: by hand (or systemd, for
+        # something that wanted Docker), so watched afresh.
+        if now - ok_since >= DISK_OK_RESET or state.get("disk_remounts", 0) >= MAX_REMOUNTS:
+            forget_drops(state)
         if state.get("disk_recovering"):
             finish_recovery(state, env_text, boot)
         return
+    state.pop("disk_ok_since", None)
+    held_text = (f"the storage disk was unmounted while still plugged in, so this job "
+                 f"leaves it alone. The apps stay down until it is mounted again "
+                 f"(systemctl start {MOUNT_UNIT} docker) or the mini reboots.")
     if state.get("disk_held"):
+        tell(state, env_text, "disk_held_told", boot, held_text)
         return
     device = storage_device()
     present = bool(device and os.path.exists(device))
@@ -369,28 +409,28 @@ def handle_storage(state, env_text):
         # Unmounted while plugged in, between two passes: by hand (a pulled
         # disk stays mounted, dead). Leave it, and say so.
         state["disk_held"] = True
-        tell(state, env_text, "disk_held_told", boot,
-             f"the storage disk was unmounted while still plugged in, so it is left "
-             f"alone. Docker and the apps stay down until it is mounted again "
-             f"(systemctl start {MOUNT_UNIT} docker) or the mini reboots.")
+        tell(state, env_text, "disk_held_told", boot, held_text)
         return
     state["disk_recovering"] = True
     state.pop("disk_starts", None)
-    if present and mount_busy():
-        log("storage: the disk's mount is still running (fsck?); waiting")
+    remounts = state.get("disk_remounts", 0)
+    # Only with nothing mounted: over a dead mount, a queued start is one
+    # waiting for the old device, which never comes (2026-12-30).
+    if status == "missing" and present and mount_busy():
+        wait_for_mount(state, env_text, boot, now)
         return
+    state.pop("disk_wait_since", None)
     if present:
-        remounts = state.get("disk_remounts", 0)
         if remounts >= MAX_REMOUNTS:
             tell(state, env_text, "disk_flaky_told", boot,
-                 f"the storage disk dropped out again after {remounts} remounts, so I've "
-                 f"stopped remounting it: each drop cuts the apps off mid-write. Check its "
-                 f"power and cable, then reboot the mini.")
+                 f"the storage disk dropped out again after {remounts} remounts, so it is "
+                 f"no longer remounted by itself: each drop cuts the apps off mid-write. "
+                 f"Check its power and cable, then reboot the mini.")
             return
-        state["disk_remounts"] = remounts + 1
         if remounts and tell(state, env_text, f"disk_drop{remounts}_told", boot,
-                 "the storage disk dropped out again after it was remounted; trying once "
-                 "more. If it keeps doing this, check its power and cable."):
+                             "the storage disk dropped out again after it was remounted; "
+                             "trying once more. If it keeps doing this, check its power "
+                             "and cable."):
             state["disk_told"] = True
         log(f"storage: the disk is back ({status} mount); mounting it")
         if status == "dead":
@@ -399,41 +439,65 @@ def handle_storage(state, env_text):
         status = storage_state()
         state["disk_last"] = status
         if status == "ok":
+            state["disk_remounts"] = remounts + 1
             finish_recovery(state, env_text, boot)
             return
-        if mount_busy():
+        if status == "missing" and mount_busy():
+            wait_for_mount(state, env_text, boot, now)
             return
         if tell(state, env_text, "disk_alerted", boot,
                 f"the storage disk is plugged in but won't mount, so Docker and every "
                 f"app are down. Its log: journalctl -u {MOUNT_UNIT}"):
             state["disk_told"] = True
         return
-    if tell(state, env_text, "disk_alerted", boot,
-            f"the storage disk ({STORAGE}) is missing, so Docker and every app are down. "
-            f"Check its power and cable, then unplug and plug it back in: the mini "
-            f"mounts it and starts the apps by itself within a minute."):
+    if remounts >= MAX_REMOUNTS:
+        text = (f"the storage disk ({STORAGE}) is missing, and it kept dropping out, so it "
+                f"is no longer remounted by itself. Check its power and cable, plug it "
+                f"back in, then reboot the mini.")
+    else:
+        text = (f"the storage disk ({STORAGE}) is missing, so Docker and every app are "
+                f"down. Check its power and cable, then unplug and plug it back in: the "
+                f"mini mounts it and starts the apps by itself within a minute.")
+    if tell(state, env_text, "disk_alerted", boot, text):
+        state["disk_told"] = True
+
+
+def wait_for_mount(state, env_text, boot, now):
+    """A mount still queued or running, maybe a disk check of hours: never
+    "unplug it", but say so once it has taken DISK_CHECK_NOTE seconds."""
+    log("storage: the disk's mount is still running (fsck?); waiting")
+    since = state.setdefault("disk_wait_since", now)
+    if now - since >= DISK_CHECK_NOTE and tell(
+            state, env_text, "disk_checking_told", boot,
+            f"the storage disk is plugged in, but it has been mounting for over "
+            f"{DISK_CHECK_NOTE // 60} minutes, most likely a disk check. Docker and the "
+            f"apps are down until it finishes; don't unplug it. Its log: "
+            f"journalctl -u {MOUNT_UNIT}"):
         state["disk_told"] = True
 
 
 def finish_recovery(state, env_text, boot):
     """After the disk is back: start what needs it, until Docker runs."""
     units = disk_units()
+    if units is None:
+        log("storage: could not read which units need the disk; trying next pass")
+        return
     if "docker.service" in units and not docker_active():
         starts = state.get("disk_starts", 0)
         if starts >= MAX_STARTS:
-            state.pop("disk_recovering", None)
-            state.pop("disk_starts", None)
-            tell(state, env_text, "docker_failed_told", boot,
-                 "the storage disk is back, but Docker won't start. "
-                 "Its log: journalctl -u docker")
+            # Kept until the message is out; no more starts meanwhile.
+            if tell(state, env_text, "docker_failed_told", boot,
+                    "the storage disk is back, but Docker won't start. "
+                    "Its log: journalctl -u docker"):
+                state.pop("disk_recovering", None)
+                state.pop("disk_starts", None)
             return
         state["disk_starts"] = starts + 1
         log("storage: disk mounted; starting " + " ".join(units))
-        # --no-block: Docker takes its time, and nothing here may wait on it.
-        run(["systemctl", "start", "--no-block", *units], timeout=30)
+        start_units(units)
         return
     if units and not state.get("disk_starts"):
-        run(["systemctl", "start", "--no-block", *units], timeout=30)
+        start_units(units)
     log("storage: disk back and its units started")
     # Cleared whether or not the message goes out: with the flag left on, a
     # later stop of Docker by hand would be undone.

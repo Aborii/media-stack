@@ -328,23 +328,27 @@ with an uplink, so the Pi's finding does not apply.
 - **The storage disk (`home-net-sync` too).** Docker and every app need
   `/srv/storage`. When it is missing, or still mounted from a disk pulled out
   (the kernel marks it `shutdown`; on 2026-12-30 it sat like that, Docker down,
-  until it was unmounted by hand), it posts one Telegram message per boot
-  (topic backups). As soon as the disk's `UUID=` device from `/etc/fstab` is
-  there again, it detaches the dead mount (`umount -l`), starts
-  `srv-storage.mount`, then starts every enabled unit that needs the disk
-  (Docker, `smbd`, `nmbd`, `media-stack-backup-trigger.path`; they all fail at
-  boot without it and nothing else restarts them), and posts once more when
-  Docker is running, if it had posted that the disk was gone. Around that:
-  - A mount still queued or running (fsck of a 10 TB disk can take hours) is
-    waited for, with no "unplug it" message. A disk that is plugged in but
-    won't mount gets its own message, pointing at `journalctl -u srv-storage.mount`.
-  - It undoes nothing done by hand: a Docker stopped with the disk mounted
-    stays stopped, and a disk unmounted while still plugged in is left
-    unmounted (one message says so) until it is mounted by hand or the mini
-    reboots.
+  until it was unmounted by hand), it posts a Telegram message (topic
+  backups). As soon as the disk's `UUID=` device from `/etc/fstab` is there
+  again, it detaches the dead mount (`umount -l`), starts `srv-storage.mount`,
+  then starts every enabled unit that needs the disk (Docker, `smbd`, `nmbd`,
+  and restarts `media-stack-backup-trigger.path` so it watches the new mount).
+  Samba and the watcher fail at boot without the disk and nothing else
+  restarts them; Docker comes back by itself only when something connects to
+  its socket. It posts once more when Docker is running, if it had posted
+  that the disk was gone. Around that:
+  - With nothing mounted, a mount still queued or running (fsck of a 10 TB
+    disk can take hours) is waited for, with no "unplug it" message, and one
+    message after ten minutes. A disk that is plugged in but won't mount gets
+    its own message, pointing at `journalctl -u srv-storage.mount`.
+  - This job undoes nothing done by hand: a Docker stopped with the disk
+    mounted stays stopped, and a disk unmounted while still plugged in is
+    left unmounted (one message says so). Systemd itself still mounts it
+    again, and starts Docker, when something connects to Docker's socket.
   - A disk that drops out again after it was remounted gets a message each
-    time; after two remounts in one boot it is left unmounted (each drop cuts
-    the apps' databases off mid-write) until a reboot.
+    time; after two good remounts it is left unmounted (each drop cuts the
+    apps' databases off mid-write) until a reboot or a mount by hand. An hour
+    mounted wipes the count.
   - Docker that still won't start after three tries gets one message, and is
     left to `journalctl -u docker`.
   State in
