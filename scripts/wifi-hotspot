@@ -174,8 +174,9 @@ sys.exit(2 if None in saved else 1)
 ' "$RUN_DIR/saved"
   rc=$?
   # A hidden network never shows its name in a scan: with one saved and
-  # nothing else in range, say so (3), so the watchdog can start the hotspot
-  # as for "none in range" and still try the hidden one now and then.
+  # nothing else in range, say so (3). The watchdog heals as for a saved
+  # network in range, and while the hotspot runs tries the hidden one only
+  # every 10 minutes.
   if [ "$rc" -eq 1 ] && grep -q '^[[:space:]]*scan_ssid=1' "$WPA_CONF" 2>/dev/null; then
     return 3
   fi

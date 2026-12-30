@@ -284,7 +284,8 @@ with an uplink, so the Pi's finding does not apply.
   network typed by name never loses its place. With no list yet, the first
   join makes one. A network joined without the box gets one Telegram note
   from `home-net-sync`, with the command that marks it as home:
-  `printf '%s\n' 'name' | sudo tee -a /etc/wifi-hotspot/home-networks`
+  `printf '%b\n' 'name' | sudo tee -a /etc/wifi-hotspot/home-networks`
+  (a name with odd characters comes as `\0nnn` escapes, byte for byte)
   (it opens up within a minute). A service whose port is open
   to every address also gets a link by address. The page answers the hotspot's DNS itself (port 53 from hotspot
   phones is redirected to its port 5300; AdGuard keeps `*:53`): every name is
