@@ -245,9 +245,10 @@ with an uplink, so the Pi's finding does not apply.
   start, falls back to the usual healing. netplan 1.2
   writes saved names as `ssid=P"..."` with octal escapes, `wpa_cli` with hex
   ones; both are decoded to bytes before comparing, so a name like `café`
-  still matches. A hidden network never shows its name in a scan, so with
-  one saved, "none in range" cannot be told: the saved networks are tried
-  first, and the hotspot comes from the 10th failed check.
+  still matches. A hidden network never shows its name in a scan: with one
+  saved and nothing else in range, the hotspot starts as for "none in range",
+  and while it runs the hidden network is tried every 10 minutes (instead of
+  every minute, so the hotspot is not down half the time).
 - **What runs.** wpa_supplicant in access-point mode (`aboriis-mini`, WPA2,
   2.4 GHz channel 6; the card will not start an AP on 5 GHz under its
   regulatory rules) and a systemd-networkd file in `/run` that gives the radio
@@ -273,10 +274,16 @@ with an uplink, so the Pi's finding does not apply.
   The networks the radio saw just before the hotspot started are listed
   strongest first, with signal bars and "open" marked, to tap instead of
   typing. A hidden network is typed, with its "Hidden network" box ticked
-  (a typed name the radio did not see is saved as hidden anyway). The "This
-  is my home network" box decides whether the network's devices may reach the
-  mini's apps and Samba (see the firewall above); tapping a network already
-  listed as home ticks it. A service whose port is open
+  (only then is it saved as hidden). The "This is my home network" box
+  decides whether the network's devices may reach the mini's apps and Samba
+  (see the firewall above); tapping a network already listed as home ticks
+  it. The list changes only once the join works. The box only adds: a network
+  leaves the list only when it was shown ticked and then unticked, so a home
+  network typed by name never loses its place. With no list yet, the first
+  join makes one. A network joined without the box gets one Telegram note
+  from `home-net-sync`, with the command that marks it as home:
+  `printf '%s\n' 'name' | sudo tee -a /etc/wifi-hotspot/home-networks`
+  (it opens up within a minute). A service whose port is open
   to every address also gets a link by address. The page answers the hotspot's DNS itself (port 53 from hotspot
   phones is redirected to its port 5300; AdGuard keeps `*:53`): every name is
   `10.42.0.1`. The home names reach Caddy, whose wildcard certificate is real,
@@ -330,7 +337,10 @@ with an uplink, so the Pi's finding does not apply.
   route: the subnet the default route's address is on, so an address left
   behind beside it is never taken for it; on the hotspot, with no default
   route, `10.42.0.0/24`, always counted as home. A lease with no subnet of its
-  own (a `/32`) gets ssh and Tailscale only. The hotspot re-runs it when it
+  own (a `/32`) gets ssh and Tailscale only; any other address with no
+  subnet route yet leaves the rules as they are until the next run. The home
+  check has 5 seconds (it asks the radio), and out of time counts as home.
+  The hotspot re-runs it when it
   starts, and the watchdog re-runs it once a router answers again; a missing
   script counts as a failure, tried again, never as done. It also lets
   in DHCP requests (UDP 68 → 67) at all times: they come from `0.0.0.0`, before
@@ -353,8 +363,9 @@ with an uplink, so the Pi's finding does not apply.
   point at the mini's address (the same token as home-dns). Only a private
   subnet of `/30` or wider gets the Tailscale and tunnel routes. Tailscale is
   checked every run, the tunnel and the DNS every half hour, so a route or a
-  record changed by hand is put back. A network that overlaps the cable to
-  the PC (`10.10.10.0/24`) gets one Telegram note. On
+  record changed by hand is put back. A network not marked as home, and one
+  that overlaps the cable to the PC (`10.10.10.0/24`), each get one Telegram
+  note. On
   its first run it keeps routes it did not add, so a route left from a move
   done by hand before install (an old `192.168.x.0/24`) is removed by hand
   once, in Tailscale's route settings or `cloudflared tunnel route ip delete`.

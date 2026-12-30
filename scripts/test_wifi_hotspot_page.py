@@ -252,6 +252,10 @@ class Render(unittest.TestCase):
         self.assertIn('data-ssid="Home" data-open="0" data-home="1"', out)
         self.assertIn('data-ssid="Cafe" data-open="1" data-home="0"', out)
         self.assertIn("getElementById('home').checked=n.dataset.home==='1'", out)
+        # Tapping records whether it was shown as home, so only an untick of a
+        # ticked box takes a network off.
+        self.assertIn("getElementById('was_home').value=n.dataset.home", out)
+        self.assertIn('<input id="was_home" name="was_home" type="hidden" value="">', out)
 
     def test_offline_note_and_theme_switch(self):
         out = page.render_page([], set(), "d", [], "")
@@ -567,33 +571,56 @@ class Join(unittest.TestCase):
         self.assertIn("could not save", message)
         self.assertEqual(self.files(), [])
 
-    def test_home_box_puts_the_network_on_the_list(self):
-        self.join("Flat 2", home=True)
-        self.assertEqual(self.home(), b"Flat 2\n")
+    def change(self):
+        try:
+            with open(os.path.join(self.run_dir.name, "home-change"), "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
 
-    def test_no_home_box_leaves_the_list_alone_or_takes_it_off(self):
-        self.join("Cafe")
-        self.assertIsNone(self.home())
+    def listed(self, *names):
         with open(self.home_list, "wb") as f:
-            f.write(b"Cafe\nHome\n")
-        self.join("Cafe")
+            f.write(b"".join(n + b"\n" for n in names))
+
+    def test_the_list_itself_is_never_written_by_the_page(self):
+        # Only once the join works (wifi-hotspot join applies the change): a
+        # failed try must change nothing.
+        self.listed(b"Home")
+        self.join("Flat 2", home=True)
+        self.assertEqual(self.home(), b"Home\n")
+        self.assertEqual(self.change(), b"+Flat 2\n")
+
+    def test_a_typed_home_name_with_the_box_as_it_starts_keeps_its_place(self):
+        # The router was down, so home was not in the scan, and was typed.
+        self.listed(b"Home")
+        self.join("Home")
+        self.assertIsNone(self.change())
         self.assertEqual(self.home(), b"Home\n")
 
-    def test_a_name_the_radio_wrote_raw_is_kept_as_it_was(self):
-        with open(self.home_list, "wb") as f:
-            f.write(b"caf\xe9-latin1\n")
-        self.join("Flat 2", home=True)
-        self.assertEqual(self.home(), b"Flat 2\ncaf\xe9-latin1\n")
+    def test_a_home_network_tapped_then_unticked_is_taken_off(self):
+        self.listed(b"Cafe", b"Home")
+        self.join("Cafe", was_home=True)
+        self.assertEqual(self.change(), b"-Cafe\n")
 
-    def test_home_list_put_back_when_the_join_cannot_start(self):
-        with open(self.home_list, "wb") as f:
-            f.write(b"Home\n")
+    def test_with_no_list_the_first_join_makes_one(self):
+        # So the box means what it says from then on.
+        self.join("Cafe")
+        self.assertEqual(self.change(), b"=\n")
+
+    def test_a_stale_change_from_before_goes(self):
+        self.listed(b"Home")
+        with open(os.path.join(self.run_dir.name, "home-change"), "wb") as f:
+            f.write(b"+Old\n")
+        self.join("Cafe")
+        self.assertIsNone(self.change())
+
+    def test_the_change_goes_when_the_join_cannot_start(self):
         status, _ = self.join("Cafe", home=True, started=False)
         self.assertEqual(status, 500)
-        self.assertEqual(self.home(), b"Home\n")
+        self.assertIsNone(self.change())
 
-    def test_a_home_list_that_cannot_be_written_changes_nothing(self):
-        os.mkdir(self.home_list)  # a folder where the file goes
+    def test_a_change_that_cannot_be_written_changes_nothing(self):
+        os.mkdir(os.path.join(self.run_dir.name, "home-change"))  # a folder where the file goes
         status, _ = self.join("Cafe", home=True)
         self.assertEqual(status, 500)
         self.assertEqual(self.files(), [])
@@ -606,16 +633,14 @@ class Join(unittest.TestCase):
         self.join("Secret", hidden=True)
         self.assertEqual(self.saved("Secret"), {"hidden": True, "password": "longenough"})
 
-    def test_a_typed_name_the_radio_did_not_see_is_tried_as_hidden(self):
+    def test_hidden_only_when_ticked(self):
+        # A saved hidden network keeps the watchdog from being sure none is in
+        # range, so a typed name the radio did not see is not made hidden.
         with open(os.path.join(self.run_dir.name, "scan"), "w") as f:
             f.write("-50\t[WPA2]\tSeen\n")
         self.join("Unseen")
-        self.join("Seen")
-        self.assertEqual(self.saved("Unseen").get("hidden"), True)
-        self.assertNotIn("hidden", self.saved("Seen"))
-
-    def test_with_no_scan_a_typed_name_is_not_marked_hidden(self):
         self.join("Typed")
+        self.assertNotIn("hidden", self.saved("Unseen"))
         self.assertNotIn("hidden", self.saved("Typed"))
 
     def test_invalid_writes_nothing(self):

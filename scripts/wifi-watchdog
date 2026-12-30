@@ -12,7 +12,8 @@
 # minute and a half after a boot with no Wi-Fi (the timer's first run is 30 s
 # in). While the hotspot runs, every minute with no phone on it (or after 3
 # hours with one), it looks for a saved network and goes back to it; with
-# none in range the hotspot is back within about 20 seconds.
+# none in range the hotspot is back within about 20 seconds (a saved hidden
+# network, which never shows in a scan, is tried every 10 minutes instead).
 # Stop it with: sudo systemctl disable --now wifi-watchdog.timer
 
 IF=${IF:-wlp132s0f0}
@@ -31,6 +32,7 @@ HOTSPOT_AFTER=2            # failed checks before looking for a saved network
 HOTSPOT_ANYWAY=10          # failed checks before the hotspot, saved network or not
 HOTSPOT_RECHECK=60         # seconds between looks for a saved network, no phone on
 HOTSPOT_FORCE=$((3 * 3600)) # recheck even with a phone on the hotspot after this
+HIDDEN_RECHECK=600         # seconds between tries of a saved hidden network, hotspot up
 AP_DROPS_MAX=3             # access point drops in a row before giving it up
 REBOOT_NO_MARK=$((24 * 3600)) # uptime before a reboot-before-hotspot on a read-only disk
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
@@ -202,6 +204,15 @@ if [ -e "$HOTSPOT_DIR/active" ]; then
   case $? in
     1) echo "no saved network in range"; act start_hotspot; exit 0 ;;
     0) echo "a saved network is in range; trying it" ;;
+    # A hidden network never shows in a scan: tried only every
+    # HIDDEN_RECHECK, so the hotspot is not down half of every few minutes.
+    3) tried=$(cat "$HOTSPOT_DIR/hidden-tried" 2>/dev/null || echo 0)
+       if [ $((now - tried)) -lt "$HIDDEN_RECHECK" ]; then
+         echo "no saved network in range (a hidden one was tried $((now - tried)) s ago)"
+         act start_hotspot; exit 0
+       fi
+       [ "$DRY_RUN" = 1 ] || echo "$now" > "$HOTSPOT_DIR/hidden-tried"
+       echo "nothing saved in range but a hidden network; trying it" ;;
     *) echo "could not scan; trying the saved networks" ;;
   esac
   [ "$DRY_RUN" = 1 ] || sleep "$SETTLE"
@@ -232,7 +243,12 @@ if connected; then
     on=
     for bak in "$NETPLAN_DIR"/70-joined-*.yaml.bak; do
       [ -e "$bak" ] || continue
-      [ -n "$on" ] || on=$("$HOTSPOT" current-ssid 2>/dev/null | sha256sum | cut -c1-12)
+      # A name that cannot be read now (mid-roam) proves nothing either way:
+      # both files wait for a later minute.
+      if [ -z "$on" ]; then
+        name=$("$HOTSPOT" current-ssid 2>/dev/null) || { echo "cannot read the network's name; the setup page's copies wait"; break; }
+        on=$(printf '%s' "$name" | sha256sum | cut -c1-12)
+      fi
       if [ "$bak" = "$NETPLAN_DIR/70-joined-$on.yaml.bak" ]; then
         rm -f "$bak"
       else
@@ -266,6 +282,10 @@ echo "router ${GW:-(none)} unreachable on $IF ($fails checks in a row)"
 if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
   "$HOTSPOT" known-visible
   seen=$?
+  # Only a hidden network could be in range (3): the hotspot, as for none in
+  # range; while it runs, the hidden network is still tried every
+  # HIDDEN_RECHECK.
+  [ "$seen" = 3 ] && seen=1
   if [ "$fails" -ge "$HOTSPOT_ANYWAY" ]; then
     reason="still nothing after $fails checks"
     want_hotspot=1

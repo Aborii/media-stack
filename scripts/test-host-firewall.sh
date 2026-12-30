@@ -24,9 +24,11 @@ setup() {
   stub ip6tables 'echo "ip6tables $*" >> "$LOG"; case "$*" in *" -C "*) exit 1 ;; esac; exit 0'
   stub id 'echo 0'
   # DEFAULT: the default route line; ROUTES: the kernel routes, \n-separated.
+  # ADDRS: the radio's addresses (ip -4 -o addr), \n-separated.
   stub ip 'case "$*" in
   *"route show default"*) [ -n "${DEFAULT:-}" ] && printf "%s\n" "$DEFAULT" ;;
   *"proto kernel"*) printf "%b" "${ROUTES:-}" ;;
+  *"addr show"*) printf "%b" "${ADDRS:-}" ;;
 esac
 exit 0'
   # wifi-hotspot is-home: HOME_RC 0 home, 1 another network, 2 cannot tell.
@@ -98,11 +100,29 @@ check "no address yet: touches no chain" not_logged "iptables"
 check "no address yet: says home-net-sync applies it, not 'set LAN_CIDR'" said "home-net-sync applies the firewall"
 teardown
 
-setup; DEFAULT='default via 100.64.0.1 proto dhcp src 100.64.3.9 metric 600' ROUTES= fw
+setup; DEFAULT='default via 100.64.0.1 proto dhcp src 100.64.3.9 metric 600' ROUTES= \
+  ADDRS='3: wlan    inet 100.64.3.9/32 scope global dynamic wlan\n' fw
 check "a /32 lease (no subnet of its own): applied" test "$(cat "$T/rc")" = 0
 check "a /32 lease: nothing let in but ssh and Tailscale" not_logged "iptables -A HOST-IN -s "
 check "a /32 lease: no container ports either" not_logged "DOCKER-USER -i wlan -s "
 check "a /32 lease: still ends in a drop" logged "iptables -A HOST-IN -j DROP"
+teardown
+
+# The default route's address with no subnet route yet, and not a /32 (a new
+# lease settling beside the old one): the rules stay, never "no LAN".
+setup; DEFAULT='default via 192.168.71.1 proto dhcp src 192.168.71.200 metric 600' \
+  ADDRS='3: wlan    inet 192.168.71.182/24 scope global wlan\n3: wlan    inet 192.168.71.200/24 scope global secondary wlan\n' fw
+check "default route's address without its route yet: refuses, rules left as they are" test "$(cat "$T/rc")" -ne 0
+check "... touches no chain" not_logged "iptables"
+teardown
+
+# A wedged driver can hang the home check (it asks iw): out of time is
+# "cannot tell", so home, and the run finishes.
+setup
+stub homecheck 'exec /bin/sleep 30'
+t0=$(date +%s); fw; took=$(( $(date +%s) - t0 ))
+check "home check hangs: the run still finishes, within its limit" test "$took" -lt 10
+check "home check hangs: counted as home" logged "-s 192.168.71.0/24 -j ACCEPT"
 teardown
 
 # The hotspot itself: no default route, the radio's one subnet.

@@ -56,8 +56,8 @@ class Fake:
             return 0, self.addr
         if cmd[:4] == ["ip", "-4", "route", "show"]:
             return 0, self.route
-        if cmd[-1:] == ["is-home"]:
-            return self.home, ""
+        if cmd[-1:] == ["current-ssid"]:
+            return 0, "Flat 2"
         if cmd[:3] == ["tailscale", "debug", "prefs"]:
             return 0, json.dumps({"AdvertiseRoutes": self.ts_routes})
         if cmd[:2] == ["tailscale", "set"]:
@@ -143,6 +143,7 @@ class Fake:
             f.write("# comment\nUUID=aaaa / ext4 defaults 0 1\n"
                     f"UUID=11e8  {storage}  ext4  defaults,nofail  0  2\n")
         for name, value in (("run", self.run), ("http", self.http),
+                            ("is_home", lambda: self.home != 1),
                             ("STORAGE", storage), ("FSTAB", fstab), ("BY_UUID", by_uuid),
                             ("telegram", mock.Mock(return_value=True)),
                             ("HOTSPOT_ACTIVE", os.path.join(self.dir.name, "active")),
@@ -395,6 +396,38 @@ class Hardening(unittest.TestCase):
         with Fake(home=2) as f:
             hns.sync({}, ENV)
         self.assertTrue(f.ran("tunnel", "route", "ip", "add"))
+
+    def test_is_home_asks_wifi_hotspot_and_only_exit_1_is_away(self):
+        with tempfile.TemporaryDirectory() as d:
+            check = os.path.join(d, "wifi-hotspot")
+            for code, home in ((0, True), (1, False), (2, True)):
+                with open(check, "w") as f:
+                    f.write(f"#!/bin/sh\nexit {code}\n")
+                os.chmod(check, 0o755)
+                with mock.patch.object(hns, "HOTSPOT", check):
+                    self.assertEqual(hns.is_home(), home, code)
+            with mock.patch.object(hns, "HOTSPOT", os.path.join(d, "missing")):
+                self.assertTrue(hns.is_home())
+            with open(check, "w") as f:
+                f.write("#!/bin/sh\nexec sleep 30\n")
+            with mock.patch.object(hns, "HOTSPOT", check):
+                self.assertTrue(hns.is_home())
+
+    def test_away_is_noted_once_with_the_command_to_fix_it(self):
+        with Fake(home=1):
+            state = hns.sync({}, ENV)
+            state = hns.sync(state, ENV)
+            self.assertEqual(len(texts()), 1)
+            self.assertIn("Flat 2", texts()[0])
+            self.assertIn("sudo tee -a /etc/wifi-hotspot/home-networks", texts()[0])
+        with Fake(home=0):
+            state = hns.sync(state, ENV)
+        self.assertNotIn("away_noted", state)
+
+    def test_at_home_no_away_note(self):
+        with Fake(home=0):
+            hns.sync({}, ENV)
+            self.assertEqual(texts(), [])
 
     def test_ticked_as_home_later_runs_the_firewall_again(self):
         with Fake(home=1) as f:

@@ -35,6 +35,13 @@ src=$(ip -4 route show default dev "$WAN_IF" 2>/dev/null | sed -n 's/.* src \([0
 routes=$(ip -4 route show dev "$WAN_IF" proto kernel scope link 2>/dev/null || true)
 if [ -n "$src" ]; then
   LAN_CIDR=$(printf '%s\n' "$routes" | awk -v s="$src" '{for (i = 1; i < NF; i++) if ($i == "src" && $(i + 1) == s) { print $1; exit }}')
+  # No subnet route for that address: a /32 lease has none and is applied
+  # below with no LAN; anything else is a route not there yet (a new lease
+  # settling), so the rules stay as they are until the next run.
+  if [ -z "$LAN_CIDR" ] && ! ip -4 -o addr show dev "$WAN_IF" 2>/dev/null | grep -qF "inet $src/32 "; then
+    echo "the Wi-Fi ($WAN_IF) address $src has no subnet route yet; the rules stay as they are" >&2
+    exit 1
+  fi
 else
   LAN_CIDR=$(printf '%s\n' "$routes" | awk 'NF { print $1; exit }')
   [ -n "$LAN_CIDR" ] || { echo "the Wi-Fi ($WAN_IF) has no IPv4 address yet; home-net-sync applies the firewall within a minute of it getting one" >&2; exit 1; }
@@ -49,7 +56,9 @@ fi
 HOME_CHECK=${HOME_CHECK:-/usr/local/sbin/wifi-hotspot}
 home=yes
 if [ -n "$LAN_CIDR" ] && [ -x "$HOME_CHECK" ]; then
-  rc=0; IF="$WAN_IF" "$HOME_CHECK" is-home || rc=$?
+  # A time limit: it asks the radio (iw), which a wedged driver can hang.
+  # Out of time (124) is "cannot tell", so home.
+  rc=0; timeout 5 env IF="$WAN_IF" "$HOME_CHECK" is-home || rc=$?
   [ "$rc" -eq 1 ] && home=no
 fi
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }

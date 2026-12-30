@@ -334,8 +334,9 @@ check "access point up a full recheck period: drops forgotten" test ! -e "$T/hs/
 teardown
 
 setup
-printf 'old\n' > "$T/netplan/70-joined-abc.yaml.bak"; PING_RC=0 watchdog
-check "connected: a leftover backup of the setup page is dropped" test ! -e "$T/netplan/70-joined-abc.yaml.bak"
+printf 'new\n' > "$T/netplan/70-joined-abc.yaml"; printf 'old\n' > "$T/netplan/70-joined-abc.yaml.bak"; PING_RC=0 watchdog
+check "connected, the network's name cannot be read: the setup page's copy waits" test -e "$T/netplan/70-joined-abc.yaml.bak"
+check "... and the file beside it is left as it is" grep -qx 'new' "$T/netplan/70-joined-abc.yaml"
 teardown
 
 setup
@@ -853,7 +854,73 @@ teardown
 setup; hs_env
 printf 'network={\n  ssid=P"Home Net"\n  scan_ssid=1\n}\n' > "$WPA_CONF"
 printf 'aa\tbb\tcc\tdd\tCafe\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
-check "known-visible: a hidden network saved, not seen → 2 (it never shows its name)" test "$rc" = 2
+check "known-visible: a hidden network saved, nothing else seen → 3 (it never shows its name)" test "$rc" = 3
+printf 'aa\tbb\tcc\tdd\tHome Net\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: ... and it is still 0 when it is seen" test "$rc" = 0
+teardown
+
+setup
+echo 1 > "$T/run/fails"; KNOWN_RC=3 watchdog
+check "only a hidden network saved could be in range: the hotspot at the 2nd failure, as for none" logged "hotspot start"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; KNOWN_RC=3 watchdog
+check "only a hidden network saved, 10th failure, reboot allowed: no reboot, the hotspot" not_logged "systemctl reboot"
+teardown
+
+setup
+: > "$T/hs/active"; STATIONS=0 KNOWN_RC=3 PING_RC=1 watchdog
+check "hotspot recheck, only a hidden network could be in range: tried once" not_logged "hotspot start"
+check "... and when" test -s "$T/hs/hidden-tried"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/hidden-tried"; STATIONS=0 KNOWN_RC=3 watchdog
+check "hotspot recheck, hidden network tried under 10 min ago: hotspot back at once (no on and off)" logged "hotspot start"
+teardown
+
+setup; hs_env; joined
+printf 'Home\n' > "$HOME_LIST"; printf '+Cafe "5G"\n' > "$T/hs/home-change"
+: > "$T/hs/active"; DEFAULT_GW=192.168.1.1 PING_RC=0 hotspot join "$J"
+check "join works: the page's home change is applied" test "$(cat "$HOME_LIST")" = "$(printf 'Cafe "5G"\nHome')"
+check "... and gone" test ! -e "$T/hs/home-change"
+check "... the list readable by root only" test "$(stat -c %a "$HOME_LIST")" = 600
+teardown
+
+setup; hs_env; joined
+printf 'Cafe "5G"\nHome\n' > "$HOME_LIST"; printf -- '-Cafe "5G"\n' > "$T/hs/home-change"
+DEFAULT_GW=192.168.1.1 PING_RC=0 hotspot join "$J"
+check "join works with the box unticked from ticked: taken off the list" test "$(cat "$HOME_LIST")" = "Home"
+teardown
+
+setup; hs_env; joined
+printf '=\n' > "$T/hs/home-change"
+DEFAULT_GW=192.168.1.1 PING_RC=0 hotspot join "$J"
+check "join works with no list yet: an empty list is made, so the box counts from now on" test -f "$HOME_LIST" -a ! -s "$HOME_LIST"
+teardown
+
+setup; hs_env; joined
+printf 'Home\n' > "$HOME_LIST"; printf -- '-Home\n' > "$T/hs/home-change"
+JOIN_WAIT=10 hotspot join "$J"
+check "join fails: the home list is untouched (nothing changed, as the page says)" test "$(cat "$HOME_LIST")" = "Home"
+check "... and the change dropped" test ! -e "$T/hs/home-change"
+teardown
+
+setup; hs_env; joined
+printf 'Home\n' > "$HOME_LIST"; printf -- '-Home\n' > "$T/hs/home-change"
+( exec 9>"$T/hs/lock"; flock 9; LOCK_WAIT=1 hotspot join "$J" )
+check "join never got the lock: the home list is untouched" test "$(cat "$HOME_LIST")" = "Home"
+check "... and the change dropped" test ! -e "$T/hs/home-change"
+teardown
+
+# Killed by the watchdog's time limit while its firewall runs: the retry mark
+# must already be there.
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"
+stub firewall 'echo "firewall started" >> "$LOG"; exec /bin/sleep 30'
+timeout 3 sh "$HERE/wifi-hotspot" start > "$T/out" 2>&1
+check "start killed during its firewall run: still marked to retry" test -e "$T/hs/firewall-retry"
 teardown
 
 setup; hs_env; joined

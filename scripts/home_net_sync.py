@@ -24,8 +24,9 @@ The tunnel and the DNS are checked again every half hour, so a route or a
 record changed by hand is put back. Only a private subnet of /30 or wider gets
 the Tailscale and tunnel routes. Each step that fails is tried again the next
 minute; a step is only marked done when it worked. Nothing runs while the
-mini's own hotspot is up (no internet, and no home network). A network that
-overlaps the cable to the PC gets one Telegram note.
+mini's own hotspot is up (no internet, and no home network). A network not
+marked as home, and a network that overlaps the cable to the PC, each get one
+Telegram note.
 
 It also watches the storage disk. When /srv/storage is missing, or still
 mounted from a device that is gone, a Telegram message says so. When the disk
@@ -43,6 +44,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -89,7 +91,9 @@ def run(cmd, timeout=COMMAND_WAIT):
     """(exit code, output). A command that cannot start or overruns is a
     failure, never an exception that stops the other steps."""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        # errors="replace": a network name need not be UTF-8.
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                           timeout=timeout, check=False)
         return r.returncode, r.stdout
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, str(e)
@@ -153,10 +157,31 @@ def routable(subnet):
 
 
 def is_home():
-    """False only when wifi-hotspot says the radio is on another network;
-    "cannot tell" counts as home, as in host-firewall.sh."""
-    code, _ = run([HOTSPOT, "is-home"], timeout=10)
-    return code != 1
+    """False only when wifi-hotspot says the radio is on another network
+    (exit 1); "cannot tell", a missing wifi-hotspot or one out of time count
+    as home, as in host-firewall.sh."""
+    try:
+        r = subprocess.run([HOTSPOT, "is-home"], capture_output=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return r.returncode != 1
+
+
+def note_away(state, subnet, env_text):
+    """One Telegram note per network not marked home: its devices are shut
+    out of the apps and Samba, and the hotspot page that could tick it only
+    comes up when no saved network works, so the way back is by hand."""
+    if state.get("away_noted") == subnet:
+        return
+    _, name = run([HOTSPOT, "current-ssid"], timeout=5)
+    name = name or "<network name>"
+    log(f"network {subnet} ({name}) is not marked as home")
+    if telegram(env_text, f"aboriis-mini joined {name} ({subnet}), which is not marked as a "
+                          f"home network: devices on it reach only ssh and Tailscale, not the "
+                          f"apps or shared folders. If it is your home network, run on the "
+                          f"mini:\nprintf '%s\\n' {shlex.quote(name)} | sudo tee -a "
+                          f"/etc/wifi-hotspot/home-networks\nIt opens up within a minute."):
+        state["away_noted"] = subnet
 
 
 def sync_tailscale(subnet, previous):
@@ -623,6 +648,10 @@ def sync_network(state, env_text):
     tunnel_added = state.setdefault(
         "tunnel_added", [done["tunnel"]] if done.get("tunnel") else [])
     note_cable_overlap(state, subnet, env_text)
+    if home:
+        state.pop("away_noted", None)
+    else:
+        note_away(state, subnet, env_text)
     # The firewall first: it is local, and a lockout matters most. A route for
     # a subnet nothing else can use (public, or a /31 or /32) is left out.
     steps = {"firewall": (f"{boot}:{subnet}:{'home' if home else 'away'}", sync_firewall)}

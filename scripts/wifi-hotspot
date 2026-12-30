@@ -9,7 +9,9 @@
 #                               failure put back what was there before (the
 #                               page's .bak, or nothing) and bring the hotspot back
 #   wifi-hotspot known-visible  exit 0 if a saved network is in range, 1 if not,
-#                               2 if the scan itself failed (or cannot tell)
+#                               2 if the scan itself failed (or cannot tell),
+#                               3 if none is but a hidden one is saved (it
+#                               never shows its name, so it may be)
 #   wifi-hotspot is-home        exit 0 if the radio is on a home network (one
 #                               ticked as home on the page) or runs the
 #                               hotspot, 1 if on another, 2 if it cannot tell
@@ -171,10 +173,11 @@ if {s for s in saved if s} & visible:
 sys.exit(2 if None in saved else 1)
 ' "$RUN_DIR/saved"
   rc=$?
-  # A hidden network never shows its name in a scan, so with one saved,
-  # "none in range" cannot be told: try the saved networks instead.
+  # A hidden network never shows its name in a scan: with one saved and
+  # nothing else in range, say so (3), so the watchdog can start the hotspot
+  # as for "none in range" and still try the hidden one now and then.
   if [ "$rc" -eq 1 ] && grep -q '^[[:space:]]*scan_ssid=1' "$WPA_CONF" 2>/dev/null; then
-    return 2
+    return 3
   fi
   return "$rc"
 }
@@ -373,11 +376,13 @@ start() {
   # never left the firewall in place (no rules at all, as after a failed
   # boot run) lets the hotspot in too: HOST-IN drops nothing it does not have.
   # firewall-retry has the watchdog try again every minute while the hotspot
-  # runs, so the page is reachable once the firewall run works.
+  # runs, so the page is reachable once the firewall run works. Marked before
+  # the run, so a start killed during it (the watchdog's time limit) still
+  # leaves it.
+  touch "$RUN_DIR/firewall-retry"
   if reload_firewall; then
     rm -f "$RUN_DIR/firewall-retry"
   else
-    touch "$RUN_DIR/firewall-retry"
     say "WARNING: the firewall did not take the hotspot's network; only ssh will get through until it does (retried every minute)"
   fi
   say "running as $SSID at $ADDR"
@@ -421,9 +426,40 @@ online() {
 }
 
 # What the page set aside comes back (a network joined earlier), or the new
-# file goes.
+# file goes. The page's change to the home list goes too: a failed try
+# changes nothing.
 restore_previous() {
   if [ -f "$1.bak" ]; then mv -f "$1.bak" "$1"; else rm -f "$1"; fi
+  rm -f "$RUN_DIR/home-change"
+}
+
+# The page's tick or untick of "home network" for the network just joined,
+# applied only now that it answers: one line, +name, -name, or = (only make
+# the list, so the box counts from now on).
+apply_home_change() {
+  [ -f "$RUN_DIR/home-change" ] || return 0
+  python3 -I -c '
+import os, sys
+change, path = sys.argv[1], sys.argv[2]
+with open(change, "rb") as f:
+    line = f.read().rstrip(b"\n")
+op, name = line[:1], line[1:]
+try:
+    with open(path, "rb") as f:
+        names = {n.rstrip(b"\n") for n in f if n.rstrip(b"\n")}
+except FileNotFoundError:
+    names = set()
+if op == b"+" and name:
+    names.add(name)
+elif op == b"-":
+    names.discard(name)
+tmp = path + ".tmp"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "wb") as f:
+    f.write(b"".join(n + b"\n" for n in sorted(names)))
+os.replace(tmp, path)
+' "$RUN_DIR/home-change" "$HOME_LIST" || say "could not update the home list $HOME_LIST"
+  rm -f "$RUN_DIR/home-change"
 }
 
 join() {
@@ -452,7 +488,7 @@ join() {
   if netplan generate && netplan apply; then
     waited=0
     while [ "$waited" -lt "$JOIN_WAIT" ]; do
-      if online; then rm -f "$file.bak"; say "joined"; return 0; fi
+      if online; then rm -f "$file.bak"; apply_home_change; say "joined"; return 0; fi
       sleep 5
       waited=$((waited + 5))
     done

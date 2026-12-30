@@ -26,9 +26,9 @@ load the page (the firewall leaves the mini's own bridges alone), but only a
 phone on the hotspot can post the join or retry forms (may_join).
 
 A network joined here counts as home only when its "home network" box is
-ticked: its name goes on HOME_LIST, and only home networks get their devices
-let in to the mini's apps and Samba, and a tunnel route (host-firewall.sh,
-home_net_sync.py, `wifi-hotspot is-home`).
+ticked: its name goes on HOME_LIST once the join works, and only home
+networks get their devices let in to the mini's apps and Samba, and a tunnel
+route (host-firewall.sh, home_net_sync.py, `wifi-hotspot is-home`).
 """
 
 import codecs
@@ -320,16 +320,31 @@ def read_home():
         return set()
 
 
-def set_home(ssid, home):
-    """Puts the name on HOME_LIST or takes it off. Returns the list as it was,
-    to put back if the join cannot start, or None when nothing changed."""
-    before = read_home()
+def home_change_path():
+    """The join's pending change to HOME_LIST: `wifi-hotspot join` applies it
+    once the network answers, and drops it if not."""
+    return os.path.join(RUN_DIR, "home-change")
+
+
+def home_change(ssid, home, was_home):
+    """What a join should do to HOME_LIST once it works, as the line
+    `wifi-hotspot join` applies (b"+name", b"-name", b"=" to only create the
+    list), or None for nothing. Written to HOME_CHANGE, never to the list
+    itself: a join that fails must change nothing.
+
+    The box only ever adds. It takes a network off only when it was shown
+    ticked (a listed network tapped) and then unticked: a home network typed
+    by name, with the box left as it starts, must never lose its place.
+    With no list yet, the first join creates one, so the box means what it
+    says from then on (with no list, every network counts as home)."""
     name = ssid.encode("utf-8")
-    after = (before | {name}) if home else (before - {name})
-    if after == before:
-        return None
-    write_private(HOME_LIST, b"".join(n + b"\n" for n in sorted(after)))
-    return before
+    if home:
+        return b"+" + name
+    if was_home:
+        return b"-" + name
+    if not os.path.exists(HOME_LIST):
+        return b"="
+    return None
 
 
 def joined_path(ssid):
@@ -481,6 +496,7 @@ document.querySelectorAll('.net').forEach(function(n){
     var ssid=document.getElementById('ssid'),pw=document.getElementById('password');
     ssid.value=n.dataset.ssid;
     document.getElementById('home').checked=n.dataset.home==='1';
+    document.getElementById('was_home').value=n.dataset.home;
     document.getElementById('hidden').checked=false;
     pw.placeholder=n.dataset.open==='1'?'Open network: leave empty':'';
     (n.dataset.open==='1'?ssid:pw).focus();
@@ -560,8 +576,9 @@ two minutes, the hotspot comes back and this page says why.</p>
 <label>Password (empty for an open network)<input id="password" name="password" type="password" maxlength="64" autocomplete="off"></label>
 <label class="check"><input id="home" name="home" type="checkbox" value="1"> This is my home network
 <span>Everyone on it can reach the mini's apps and shared folders. Leave it off at a café or a friend's: there only ssh and Tailscale get in.</span></label>
+<input id="was_home" name="was_home" type="hidden" value="">
 <label class="check"><input id="hidden" name="hidden" type="checkbox" value="1"> Hidden network
-<span>For a network that does not show its name. A typed name the mini did not see is tried as hidden anyway.</span></label>
+<span>Only for a network that does not show its name.</span></label>
 <button type="submit">Join</button>
 </form></details>
 <input id="find" type="search" placeholder="Find a service" autocomplete="off" aria-label="Find a service">
@@ -653,7 +670,8 @@ class Handler(BaseHTTPRequestHandler):
         ssid = form.get("ssid", [""])[0]
         password = form.get("password", [""])[0]
         status, message = handle_join(
-            ssid, password, hidden="hidden" in form, home="home" in form)
+            ssid, password, hidden="hidden" in form, home="home" in form,
+            was_home=form.get("was_home", [""])[0] == "1")
         self.send_html(status, render_message(message))
 
     def log_message(self, fmt, *args):
@@ -698,15 +716,15 @@ def handle_retry():
     )
 
 
-def handle_join(ssid, password, hidden=False, home=False):
+def handle_join(ssid, password, hidden=False, home=False, was_home=False):
     """(HTTP status, message) for one join request. One at a time: the check
     for a running join and the file writes must not interleave between two
     requests."""
     with JOIN_LOCK:
-        return _handle_join(ssid, password, hidden, home)
+        return _handle_join(ssid, password, hidden, home, was_home)
 
 
-def _handle_join(ssid, password, hidden, home):
+def _handle_join(ssid, password, hidden, home, was_home):
     error = validate(ssid, password)
     if error:
         return 400, error
@@ -714,12 +732,8 @@ def _handle_join(ssid, password, hidden, home):
     # running join would be applied by it without ever being tried.
     if join_running():
         return 409, "The mini is already trying a network. Wait for it to finish."
-    # A typed name the radio did not see before the hotspot started may be a
-    # hidden network: asked for by name, which works for a shown one too.
-    # Only with a list to compare against: with none, every network would be
-    # saved as hidden, and the watchdog could never tell "none in range".
-    seen = {n for n, _, _ in read_scan(read_text(os.path.join(RUN_DIR, "scan")))}
-    hidden = hidden or bool(seen and ssid not in seen)
+    # Hidden only when ticked: a saved hidden network means the watchdog can
+    # never be sure none is in range, so it is not set behind anyone's back.
     path = joined_path(ssid)
     text = netplan_yaml(IFACE, ssid, password, hidden)
     if not netplan_accepts(path, text):
@@ -731,13 +745,18 @@ def _handle_join(ssid, password, hidden, home):
     # A .bak already there is older and was last known good (a join cut off by
     # a power cut leaves the untried file beside it): keep it, never replace it
     # with the untried one.
-    # Before the join starts (the firewall reads the list once the mini is on
-    # the network), and before any network file changes, so a list that
-    # cannot be written leaves nothing half-done.
+    # The home box's change waits beside the join, applied only once the
+    # network answers; written first, so one that cannot be saved leaves
+    # nothing half-done.
+    change = home_change(ssid, home, was_home)
     try:
-        home_before = set_home(ssid, home)
+        if change is None:
+            if os.path.exists(home_change_path()):
+                os.remove(home_change_path())
+        else:
+            write_private(home_change_path(), change + b"\n")
     except OSError as e:
-        print(f"cannot write {HOME_LIST}: {e}", flush=True)
+        print(f"cannot write {home_change_path()}: {e}", flush=True)
         return 500, "Could not save whether this is a home network. Nothing changed."
     backup = path + ".bak"
     if os.path.exists(path) and not os.path.exists(backup):
@@ -748,8 +767,8 @@ def _handle_join(ssid, password, hidden, home):
             os.replace(backup, path)
         else:
             os.remove(path)
-        if home_before is not None:
-            write_private(HOME_LIST, b"".join(n + b"\n" for n in sorted(home_before)))
+        if os.path.exists(home_change_path()):
+            os.remove(home_change_path())
         return 500, "Could not start joining. Nothing changed."
     return 202, (
         f"Joining {ssid}. The hotspot turns off now. If the mini joins, reach it "
