@@ -23,8 +23,12 @@ class Fake:
 
     def __init__(self, ts_routes=None, tunnel_routes=None, dns_content="192.168.70.240",
                  mounted=True, fail=(), firewall_off=False, disk=None, device=None,
-                 docker=True):
+                 docker=True, home=0, addr=None, route=None):
         self.calls = []
+        # wifi-hotspot is-home's exit: 0 home, 1 another network, 2 cannot tell.
+        self.home = home
+        self.addr = ADDR if addr is None else addr
+        self.route = ROUTE if route is None else route
         self.firewall_off = firewall_off
         self.ts_routes = ts_routes or ["192.168.70.0/24"]
         self.tunnel = tunnel_routes if tunnel_routes is not None else ["192.168.70.0/24"]
@@ -49,9 +53,11 @@ class Fake:
             if f in line:
                 return 1, ""
         if cmd[:4] == ["ip", "-4", "-o", "addr"]:
-            return 0, ADDR
+            return 0, self.addr
         if cmd[:4] == ["ip", "-4", "route", "show"]:
-            return 0, ROUTE
+            return 0, self.route
+        if cmd[-1:] == ["is-home"]:
+            return self.home, ""
         if cmd[:3] == ["tailscale", "debug", "prefs"]:
             return 0, json.dumps({"AdvertiseRoutes": self.ts_routes})
         if cmd[:2] == ["tailscale", "set"]:
@@ -165,9 +171,18 @@ class HomeNetwork(unittest.TestCase):
     def test_no_default_route_is_no_network(self):
         self.assertIsNone(hns.home_network(ADDR, ""))
 
-    def test_the_hotspot_is_not_a_home_network(self):
-        hot = "7: wlp132s0f0    inet 10.42.0.1/24 brd 10.42.0.255 scope global wlp132s0f0"
-        self.assertIsNone(hns.home_network(hot, "default via 10.42.0.1"))
+    def test_a_real_router_on_the_hotspot_range_is_followed(self):
+        # The hotspot is told by its marker (test_nothing_while_the_hotspot_runs),
+        # not by its range: a router on 10.42.0.0/24 was never followed.
+        addr = "7: wlp132s0f0    inet 10.42.0.57/24 brd 10.42.0.255 scope global dynamic wlp132s0f0"
+        route = "default via 10.42.0.1 proto dhcp src 10.42.0.57 metric 600"
+        self.assertEqual(hns.home_network(addr, route), ("10.42.0.57", "10.42.0.0/24"))
+
+    def test_the_address_the_default_route_uses_wins(self):
+        # A hotspot address left on the radio, listed first, is not the network.
+        addr = ("7: wlp132s0f0    inet 10.42.0.1/24 brd 10.42.0.255 scope global wlp132s0f0\n"
+                + ADDR)
+        self.assertEqual(hns.home_network(addr, ROUTE), ("192.168.71.182", "192.168.71.0/24"))
 
     def test_no_address(self):
         self.assertIsNone(hns.home_network("", ROUTE))
@@ -202,7 +217,7 @@ class Move(unittest.TestCase):
         self.assertEqual(set(f.dns.values()), {"192.168.71.182"})
         self.assertTrue(f.ran("env", "WAN_IF=wlp132s0f0"))
         self.assertEqual(state["done"], {"tailscale": "192.168.71.0/24", "tunnel": "192.168.71.0/24",
-                                         "dns": "192.168.71.182", "firewall": "boot-1:192.168.71.0/24"})
+                                         "dns": "192.168.71.182", "firewall": "boot-1:192.168.71.0/24:home"})
 
     def test_first_run_keeps_routes_it_did_not_add(self):
         # No record yet: the routes already there may be set by hand.
@@ -276,14 +291,17 @@ class Move(unittest.TestCase):
                   dns_content="192.168.71.182") as f:
             state = hns.sync(state, ENV)
         self.assertTrue(f.ran("env", "WAN_IF=wlp132s0f0"))
-        self.assertEqual(state["done"]["firewall"], "boot-1:192.168.71.0/24")
+        self.assertEqual(state["done"]["firewall"], "boot-1:192.168.71.0/24:home")
 
-    def test_second_run_does_nothing(self):
+    def test_second_run_changes_nothing(self):
+        # Tailscale's settings are read every run (cheap, and a reset of them
+        # is put right), but nothing is set again.
         with Fake() as f:
             state = hns.sync({}, ENV)
             f.calls.clear()
             hns.sync(state, ENV)
-        self.assertFalse(f.ran("tailscale"))
+        self.assertTrue(f.ran("tailscale", "debug", "prefs"))
+        self.assertFalse(f.ran("tailscale", "set"))
         self.assertFalse(f.ran("tunnel", "route"))
         self.assertFalse(f.ran("dns_records"))
         self.assertFalse(f.ran("env", "WAN_IF"))
@@ -294,7 +312,7 @@ class Move(unittest.TestCase):
         self.assertEqual(state["done"]["tunnel"], "192.168.70.0/24")
         self.assertEqual(f.ts_routes, ["192.168.71.0/24"])
         self.assertEqual(set(f.dns.values()), {"192.168.71.182"})
-        with Fake() as f:
+        with Fake(ts_routes=["192.168.71.0/24"]) as f:
             state = hns.sync(state, ENV)
         self.assertEqual(state["done"]["tunnel"], "192.168.71.0/24")
         self.assertFalse(f.ran("tailscale", "set"))
@@ -342,6 +360,133 @@ class Move(unittest.TestCase):
         with Fake():
             state = hns.sync({}, "X=1\n")
         self.assertNotIn("dns", state["done"])
+
+
+class Hardening(unittest.TestCase):
+    """The network audit of 2026-12-31."""
+
+    def test_the_firewall_runs_first(self):
+        # A hang in the outside calls cannot hold back the lockout fix.
+        with Fake() as f:
+            hns.sync({}, ENV)
+        names = [" ".join(c) for c in f.calls]
+        first = next(i for i, c in enumerate(names) if c.startswith("env WAN_IF"))
+        others = [i for i, c in enumerate(names) if c.startswith(("tailscale", "runuser"))]
+        self.assertLess(first, min(others))
+
+    def test_a_missing_firewall_script_is_not_done(self):
+        with Fake() as f:
+            os.remove(hns.FIREWALL)
+            state = hns.sync({}, ENV)
+        self.assertNotIn("firewall", state["done"])
+
+    def test_away_from_home_no_tunnel_route(self):
+        with Fake(home=1) as f:
+            state = hns.sync({}, ENV)
+        self.assertFalse(f.ran("tunnel", "route", "ip", "add"))
+        self.assertEqual(f.tunnel, ["192.168.70.0/24"])
+        self.assertEqual(state["done"]["firewall"], "boot-1:192.168.71.0/24:away")
+        # Tailscale's route needs the owner's approval, and lets their own
+        # devices reach the mini there; the DNS follows too.
+        self.assertIn("192.168.71.0/24", f.ts_routes)
+        self.assertEqual(set(f.dns.values()), {"192.168.71.182"})
+
+    def test_cannot_tell_counts_as_home(self):
+        with Fake(home=2) as f:
+            hns.sync({}, ENV)
+        self.assertTrue(f.ran("tunnel", "route", "ip", "add"))
+
+    def test_ticked_as_home_later_runs_the_firewall_again(self):
+        with Fake(home=1) as f:
+            state = hns.sync({}, ENV)
+        with Fake(home=0, tunnel_routes=[], ts_routes=["192.168.71.0/24"],
+                  dns_content="192.168.71.182") as f:
+            state = hns.sync(state, ENV)
+        self.assertTrue(f.ran("env", "WAN_IF"))
+        self.assertTrue(f.ran("tunnel", "route", "ip", "add"))
+
+    def test_a_32_lease_gets_no_subnet_route(self):
+        addr = "7: wlp132s0f0    inet 100.64.3.9/32 scope global dynamic wlp132s0f0"
+        route = "default via 100.64.0.1 proto dhcp src 100.64.3.9 metric 600"
+        with Fake(addr=addr, route=route) as f:
+            state = hns.sync({}, ENV)
+        self.assertFalse(f.ran("tailscale", "set"))
+        self.assertFalse(f.ran("tunnel", "route", "ip", "add"))
+        self.assertIn("firewall", state["done"])
+        self.assertEqual(state["done"]["dns"], "100.64.3.9")
+
+    def test_a_public_subnet_gets_no_route(self):
+        addr = "7: wlp132s0f0    inet 81.2.3.4/24 scope global dynamic wlp132s0f0"
+        route = "default via 81.2.3.1 proto dhcp src 81.2.3.4 metric 600"
+        with Fake(addr=addr, route=route) as f:
+            hns.sync({}, ENV)
+        self.assertFalse(f.ran("tailscale", "set"))
+        self.assertFalse(f.ran("tunnel", "route", "ip", "add"))
+
+    def test_a_tailscale_reset_is_put_right_next_run(self):
+        with Fake() as f:
+            state = hns.sync({}, ENV)
+            f.ts_routes = []
+            hns.sync(state, ENV)
+        self.assertEqual(f.ts_routes, ["192.168.71.0/24"])
+
+    def test_a_tunnel_route_deleted_by_hand_comes_back_within_half_an_hour(self):
+        clock = [1_000_000.0]
+        with Fake() as f, mock.patch.object(hns.time, "time", lambda: clock[0]):
+            state = hns.sync({}, ENV)
+            f.tunnel.remove("192.168.71.0/24")
+            clock[0] += 600
+            state = hns.sync(state, ENV)
+            self.assertNotIn("192.168.71.0/24", f.tunnel)
+            clock[0] += 1300
+            hns.sync(state, ENV)
+        self.assertIn("192.168.71.0/24", f.tunnel)
+
+    def test_a_dns_record_changed_by_hand_is_put_back(self):
+        clock = [1_000_000.0]
+        with Fake() as f, mock.patch.object(hns.time, "time", lambda: clock[0]):
+            state = hns.sync({}, ENV)
+            f.dns["home.example.dev"] = "1.2.3.4"
+            clock[0] += 1801
+            hns.sync(state, ENV)
+        self.assertEqual(f.dns["home.example.dev"], "192.168.71.182")
+
+    def test_odd_json_from_the_tools_is_a_failure_not_a_crash(self):
+        for bad in ("[]", "null", '"x"', '{"AdvertiseRoutes": "x"}'):
+            with Fake() as f:
+                real = f.run
+
+                def run(cmd, timeout=None, bad=bad):
+                    if cmd[:3] == ["tailscale", "debug", "prefs"]:
+                        return 0, bad
+                    if "show" in cmd and "route" in cmd and "ip" in cmd and "tunnel" in cmd:
+                        return 0, '{"not": "a list"}'
+                    return real(cmd, timeout)
+                with mock.patch.object(hns, "run", run):
+                    state = hns.sync({}, ENV)
+            self.assertNotIn("tailscale", state["done"])
+            self.assertNotIn("tunnel", state["done"])
+            self.assertIn("firewall", state["done"])
+
+    def test_odd_json_from_cloudflare_is_a_failure_not_a_crash(self):
+        for body in ([], {"result": "x"}, {"result": [1]}, {"result": [{"no": "id"}]}):
+            with Fake() as f, mock.patch.object(hns, "http", return_value=(200, body)):
+                state = hns.sync({}, ENV)
+            self.assertNotIn("dns", state["done"])
+
+    def test_a_network_over_the_cable_to_the_pc_is_noted_once(self):
+        addr = "7: wlp132s0f0    inet 10.10.10.50/24 scope global dynamic wlp132s0f0"
+        route = "default via 10.10.10.1 proto dhcp src 10.10.10.50 metric 600"
+        with Fake(addr=addr, route=route):
+            state = hns.sync({}, ENV)
+            state = hns.sync(state, ENV)
+            self.assertEqual(len(texts()), 1)
+            self.assertIn("cable", texts()[0])
+
+    def test_the_home_network_overlaps_nothing(self):
+        with Fake():
+            hns.sync({}, ENV)
+            self.assertEqual(texts(), [])
 
 
 def texts():

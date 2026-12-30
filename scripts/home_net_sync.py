@@ -8,19 +8,24 @@ Docker, never moved the record).
 Each run reads the network the Wi-Fi is on and, for anything not yet done for
 that network, does it:
 
-  tailscale  advertise the home subnet in place of the one it advertised
-             before (routes set by hand stay), so *.home names reach
-             the mini over Tailscale; a new range still needs approving in
-             Tailscale's admin page unless an autoApprovers rule covers it
-  tunnel     the Cloudflare tunnel's private route moves to the home subnet,
-             for the phone abroad (Cloudflare One Agent)
+  firewall   host-firewall.sh re-reads the network, or devices on a new one
+             are locked out; first, as it is local and lockouts matter most
+  tailscale  advertise the subnet in place of the one it advertised before
+             (routes set by hand stay), so *.home names reach the mini over
+             Tailscale; a new range is approved by hand in Tailscale's admin
+             page. Checked every run, so a reset of Tailscale's settings is
+             put right within a minute
+  tunnel     the Cloudflare tunnel's private route moves to the subnet, for
+             the phone abroad (Cloudflare One Agent). Home networks only (the
+             setup page's "home network" box): a café's network gets none
   dns        home.<domain> and *.home.<domain> point at the mini's address
-  firewall   host-firewall.sh re-reads the home subnet, or devices on the new
-             network are locked out
 
-Each step that fails is tried again the next minute; a step is only marked
-done when it worked. Nothing runs while the mini's own hotspot is up (no
-internet, and its 10.42.0.0/24 is no home network).
+The tunnel and the DNS are checked again every half hour, so a route or a
+record changed by hand is put back. Only a private subnet of /30 or wider gets
+the Tailscale and tunnel routes. Each step that fails is tried again the next
+minute; a step is only marked done when it worked. Nothing runs while the
+mini's own hotspot is up (no internet, and no home network). A network that
+overlaps the cable to the PC gets one Telegram note.
 
 It also watches the storage disk. When /srv/storage is missing, or still
 mounted from a device that is gone, a Telegram message says so. When the disk
@@ -56,7 +61,12 @@ CLOUDFLARED = os.environ.get("CLOUDFLARED", "/home/aborii/.local/bin/cloudflared
 CF_CERT = os.environ.get("CF_CERT", "/home/aborii/.cloudflared/cert.pem")
 CF_USER = os.environ.get("CF_USER", "aborii")
 TUNNEL = os.environ.get("TUNNEL", "home-mini")
-FIREWALL = os.environ.get("FIREWALL", "/home/aborii/media-stack/scripts/host-firewall.sh")
+FIREWALL = os.environ.get("FIREWALL", "/usr/local/sbin/host-firewall")
+HOTSPOT = os.environ.get("HOTSPOT", "/usr/local/sbin/wifi-hotspot")
+# The cable to the PC (static in netplan): a home network over it would send
+# its devices' replies down the cable while the PC is on.
+CABLE_NET = os.environ.get("CABLE_NET", "10.10.10.0/24")
+RECHECK = {"tailscale": 0, "tunnel": 1800, "dns": 1800}
 STORAGE = os.environ.get("STORAGE", "/srv/storage")
 MOUNT_UNIT = os.environ.get("MOUNT_UNIT", "srv-storage.mount")
 FSTAB = os.environ.get("FSTAB", "/etc/fstab")
@@ -120,16 +130,33 @@ def env_value(text, key):
 
 def home_network(addr_output, route_output):
     """(address, subnet) of the Wi-Fi's network, or None: no default route on
-    it, no global IPv4 address, or the mini's own hotspot address."""
+    it, or no global IPv4 address. The address the default route uses (its
+    src), the one host-firewall.sh picks too, so a second address left on the
+    radio (a hotspot's 10.42.0.1) is never taken for it. The hotspot itself is
+    told by its marker, not its range: a real router can use 10.42.0.0/24."""
     if not route_output.strip():
         return None
-    m = re.search(r"\binet (\d+\.\d+\.\d+\.\d+/\d+)\b.*\bscope global\b", addr_output)
-    if not m:
-        return None
-    iface = ipaddress.ip_interface(m.group(1))
-    if iface.network == ipaddress.ip_network("10.42.0.0/24"):
-        return None
-    return str(iface.ip), str(iface.network)
+    src = re.search(r"\bsrc (\d+\.\d+\.\d+\.\d+)\b", route_output)
+    for m in re.finditer(r"\binet (\d+\.\d+\.\d+\.\d+/\d+)\b[^\n]*\bscope global\b", addr_output):
+        iface = ipaddress.ip_interface(m.group(1))
+        if src is None or str(iface.ip) == src.group(1):
+            return str(iface.ip), str(iface.network)
+    return None
+
+
+def routable(subnet):
+    """Whether the subnet is worth a Tailscale or tunnel route: private (a
+    public range routed to the mini would take that range over for the
+    phone), and with room for other devices (a /32 lease has none)."""
+    net = ipaddress.ip_network(subnet)
+    return net.is_private and net.prefixlen <= 30
+
+
+def is_home():
+    """False only when wifi-hotspot says the radio is on another network;
+    "cannot tell" counts as home, as in host-firewall.sh."""
+    code, _ = run([HOTSPOT, "is-home"], timeout=10)
+    return code != 1
 
 
 def sync_tailscale(subnet, previous):
@@ -139,13 +166,20 @@ def sync_tailscale(subnet, previous):
     if code != 0:
         return False
     try:
-        current = json.loads(out).get("AdvertiseRoutes") or []
+        prefs = json.loads(out)
     except ValueError:
+        return False
+    if not isinstance(prefs, dict):
+        return False
+    current = prefs.get("AdvertiseRoutes") or []
+    if not isinstance(current, list):
         return False
     wanted = [r for r in current if r != previous and r != subnet] + [subnet]
     if sorted(wanted) == sorted(current):
         return True
     code, _ = run(["tailscale", "set", f"--advertise-routes={','.join(wanted)}"])
+    if code == 0:
+        log(f"tailscale: advertising {','.join(wanted)}")
     return code == 0
 
 
@@ -161,14 +195,18 @@ def sync_tunnel(subnet, added):
     if code != 0:
         return False
     try:
-        routes = [r for r in json.loads(out) or [] if r.get("tunnel_name") == TUNNEL]
+        data = json.loads(out) or []
     except ValueError:
         return False
+    if not isinstance(data, list):
+        return False
+    routes = [r for r in data if isinstance(r, dict) and r.get("tunnel_name") == TUNNEL]
     nets = {r.get("network") for r in routes}
     if subnet not in nets:
         code, _ = run(base + ["route", "ip", "add", subnet, TUNNEL])
         if code != 0:
             return False
+        log(f"tunnel: route {subnet} added")
     if subnet not in added:
         added.append(subnet)
     ok = True
@@ -190,23 +228,28 @@ def sync_dns(address, env_text):
         return False
     zone_name = ".".join(domain.split(".")[-2:])
     status, body = http("GET", f"{CF_API}/zones?name={urllib.parse.quote(zone_name)}", token)
-    if status != 200 or not body or not body.get("result"):
+    zones = body.get("result") if isinstance(body, dict) else None
+    if status != 200 or not isinstance(zones, list) or not zones or not isinstance(zones[0], dict) \
+            or "id" not in zones[0]:
         log(f"dns: zone {zone_name} not found (HTTP {status})")
         return False
-    zone = body["result"][0]["id"]
+    zone = zones[0]["id"]
     ok = True
     for name in (domain, f"*.{domain}"):
         status, body = http(
             "GET", f"{CF_API}/zones/{zone}/dns_records?type=A&name={urllib.parse.quote(name)}", token)
-        if status != 200 or body is None:
+        records = body.get("result") if isinstance(body, dict) else None
+        if status != 200 or not isinstance(records, list):
             ok = False
             continue
-        records = body.get("result") or []
         if not records:
             log(f"dns: no A record for {name}")
             ok = False
             continue
         for rec in records:
+            if not isinstance(rec, dict) or "id" not in rec:
+                ok = False
+                continue
             if rec.get("content") == address:
                 continue
             status, _ = http("PATCH", f"{CF_API}/zones/{zone}/dns_records/{rec['id']}", token,
@@ -223,7 +266,8 @@ def sync_firewall():
     Always, even with the unit disabled: disabling it leaves its rules in
     place, and rules holding the old home subnet lock the new one out."""
     if not os.access(FIREWALL, os.X_OK):
-        return True
+        log(f"firewall: no script at {FIREWALL}")
+        return False
     code, _ = run(["env", f"WAN_IF={IF}", FIREWALL], timeout=30)
     return code == 0
 
@@ -568,28 +612,53 @@ def sync_network(state, env_text):
         return state
     address, subnet = net
     done = state.setdefault("done", {})
+    checked = state.setdefault("checked", {})
+    now = time.time()
     # The firewall's rules go with every reboot (its unit can fail at boot,
     # before the Wi-Fi has an address), so it is due once per boot as well as
-    # per network.
+    # per network, and again when the network is ticked as home or unticked.
     boot = read(BOOT_ID_FILE).strip()
+    home = is_home()
     # Seeded from the last route recorded before this list existed.
     tunnel_added = state.setdefault(
         "tunnel_added", [done["tunnel"]] if done.get("tunnel") else [])
-    steps = {
-        "tailscale": (subnet, lambda: sync_tailscale(subnet, done.get("tailscale"))),
-        "tunnel": (subnet, lambda: sync_tunnel(subnet, tunnel_added)),
-        "dns": (address, lambda: sync_dns(address, env_text)),
-        "firewall": (f"{boot}:{subnet}", sync_firewall),
-    }
+    note_cable_overlap(state, subnet, env_text)
+    # The firewall first: it is local, and a lockout matters most. A route for
+    # a subnet nothing else can use (public, or a /31 or /32) is left out.
+    steps = {"firewall": (f"{boot}:{subnet}:{'home' if home else 'away'}", sync_firewall)}
+    if routable(subnet):
+        steps["tailscale"] = (subnet, lambda: sync_tailscale(subnet, done.get("tailscale")))
+        if home:
+            steps["tunnel"] = (subnet, lambda: sync_tunnel(subnet, tunnel_added))
+    steps["dns"] = (address, lambda: sync_dns(address, env_text))
     for name, (key, step) in steps.items():
-        if done.get(name) == key:
+        fresh = now - checked.get(name, 0) < RECHECK.get(name, float("inf"))
+        if done.get(name) == key and fresh:
             continue
         if step():
+            if done.get(name) != key:
+                log(f"{name}: in step with {key}")
             done[name] = key
-            log(f"{name}: in step with {key}")
+            checked[name] = now
         else:
             log(f"{name}: not done for {key}; trying again next minute")
     return state
+
+
+def note_cable_overlap(state, subnet, env_text):
+    """One Telegram note per network that overlaps the cable to the PC: its
+    devices in that range would be answered down the cable while the PC is
+    on. Nothing to fix by itself: the cable's address is a choice."""
+    if not ipaddress.ip_network(subnet).overlaps(ipaddress.ip_network(CABLE_NET)):
+        return
+    if state.get("cable_noted") == subnet:
+        return
+    log(f"network {subnet} overlaps the cable to the PC ({CABLE_NET})")
+    if telegram(env_text, f"aboriis-mini: this Wi-Fi network ({subnet}) overlaps the cable to "
+                          f"the PC ({CABLE_NET}). While the PC is on, devices in that range may "
+                          f"not reach the mini. To fix it, give the cable another range in "
+                          f"/etc/netplan/00-installer-config.yaml."):
+        state["cable_noted"] = subnet
 
 
 def main():

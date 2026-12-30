@@ -12,3 +12,8 @@ Conflicts=netplan-wpa-wlp132s0f0.service
 Type=simple
 ExecStart=/sbin/wpa_supplicant -c /run/wifi-hotspot/ap.conf -i wlp132s0f0 -D nl80211
 ExecStartPost=/bin/sh -c 'for i in $(seq 1 20); do wpa_cli -p /run/wifi-hotspot/wpa -i wlp132s0f0 status 2>/dev/null | grep -qx "wpa_state=COMPLETED" && exit 0; sleep 1; done; exit 1'
+# However it stops (a networkd restart starts the client, which Conflicts=
+# with this), the hotspot's address and DHCP server go with it: left behind,
+# the next networkd reload would hand out 10.42.0.1 as the home network's
+# router. --no-block: never wait on networkd from inside a stop.
+ExecStopPost=/bin/sh -c 'rm -f /run/systemd/network/05-wifi-hotspot.network && systemctl --no-block reload systemd-networkd'

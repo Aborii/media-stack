@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Tests for host-firewall.sh, with iptables, ip and the home check replaced by
+# stubs that log what they were asked. Touches nothing on the host: safe to
+# run as aborii anywhere.
+#
+#   scripts/test-host-firewall.sh
+set -uo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+PASS=0
+FAIL=0
+
+HOME_ROUTES='192.168.71.0/24 proto kernel scope link src 192.168.71.182 metric 600\n'
+HOME_DEFAULT='default via 192.168.71.1 proto dhcp src 192.168.71.182 metric 600'
+
+setup() {
+  T=$(mktemp -d "${TMPDIR:-/var/tmp}/host-firewall-test-XXXXXX")
+  mkdir -p "$T/bin"
+  : > "$T/log"
+  export LOG=$T/log T
+  stub() { printf '#!/bin/sh\n%s\n' "$2" > "$T/bin/$1"; chmod +x "$T/bin/$1"; }
+  # Docker's DOCKER-USER chain is there (Docker runs); the INPUT jump is not yet.
+  stub iptables  'echo "iptables $*" >> "$LOG"; case "$*" in *" -C "*) exit 1 ;; esac; exit 0'
+  stub ip6tables 'echo "ip6tables $*" >> "$LOG"; case "$*" in *" -C "*) exit 1 ;; esac; exit 0'
+  stub id 'echo 0'
+  # DEFAULT: the default route line; ROUTES: the kernel routes, \n-separated.
+  stub ip 'case "$*" in
+  *"route show default"*) [ -n "${DEFAULT:-}" ] && printf "%s\n" "$DEFAULT" ;;
+  *"proto kernel"*) printf "%b" "${ROUTES:-}" ;;
+esac
+exit 0'
+  # wifi-hotspot is-home: HOME_RC 0 home, 1 another network, 2 cannot tell.
+  stub homecheck 'echo "is-home $* IF=$IF" >> "$LOG"; exit ${HOME_RC:-0}'
+  export PATH="$T/bin:$PATH" HOME_CHECK=$T/bin/homecheck FIREWALL_LOCK=$T/fw.lock WAN_IF=wlan
+  export DEFAULT=$HOME_DEFAULT ROUTES=$HOME_ROUTES
+  unset HOME_RC LAN_CIDR
+}
+
+teardown() { rm -rf "$T"; }
+
+check() {
+  local name=$1; shift
+  if "$@"; then PASS=$((PASS + 1)); echo "ok    $name"
+  else FAIL=$((FAIL + 1)); echo "FAIL  $name"; echo "----- log:"; cat "$T/log"; echo "----- output:"; cat "$T/out"; echo "-----"
+  fi
+}
+
+logged() { grep -qF -- "$1" "$T/log"; }
+not_logged() { ! grep -qF -- "$1" "$T/log"; }
+said() { grep -qF -- "$1" "$T/out"; }
+before() { # $1 comes before $2 in the log
+  a=$(grep -nF -- "$1" "$T/log" | head -1 | cut -d: -f1); b=$(grep -nF -- "$2" "$T/log" | head -1 | cut -d: -f1)
+  [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]
+}
+
+fw() { bash "$HERE/host-firewall.sh" > "$T/out" 2>&1; echo $? > "$T/rc"; }
+
+setup; fw
+check "home network: let in" logged "iptables -A HOST-IN -s 192.168.71.0/24 -j ACCEPT"
+check "home network: its devices reach published container ports" logged "iptables -A DOCKER-USER -i wlan -s 192.168.71.0/24 -j RETURN"
+check "home network: the home check is asked about the uplink" logged "is-home is-home IF=wlan"
+check "home network: ssh before the drop" before "iptables -A HOST-IN -p tcp --dport 22 -j ACCEPT" "iptables -A HOST-IN -j DROP"
+teardown
+
+setup; HOME_RC=1 fw
+check "another network (a café): not let in" not_logged "-s 192.168.71.0/24 -j ACCEPT"
+check "another network: no container ports" not_logged "DOCKER-USER -i wlan -s 192.168.71.0/24 -j RETURN"
+check "another network: ssh still gets in" logged "iptables -A HOST-IN -p tcp --dport 22 -j ACCEPT"
+check "another network: Tailscale still gets in" logged "iptables -A HOST-IN -p udp --dport 41641 -j ACCEPT"
+check "another network: applied" test "$(cat "$T/rc")" = 0
+check "another network: says why" said "not a home network"
+teardown
+
+setup; HOME_RC=2 fw
+check "cannot tell (no list yet): counted as home, as before" logged "-s 192.168.71.0/24 -j ACCEPT"
+teardown
+
+setup; rm "$T/bin/homecheck"; fw
+check "no wifi-hotspot to ask: counted as home" logged "-s 192.168.71.0/24 -j ACCEPT"
+teardown
+
+# A hotspot address left on the radio beside the home one, listed first: the
+# subnet the default route uses wins.
+setup
+ROUTES='10.42.0.0/24 proto kernel scope link src 10.42.0.1\n192.168.71.0/24 proto kernel scope link src 192.168.71.182 metric 600\n' fw
+check "two addresses: the one the default route uses is the LAN" logged "-s 192.168.71.0/24 -j ACCEPT"
+check "two addresses: the leftover hotspot range is not" not_logged "-s 10.42.0.0/24 -j ACCEPT"
+teardown
+
+setup; LAN_CIDR=10.99.0.0/24 fw
+check "a pinned LAN_CIDR is ignored: the radio's own subnet" logged "-s 192.168.71.0/24 -j ACCEPT"
+check "... never the pinned one" not_logged "10.99.0.0/24"
+teardown
+
+setup; DEFAULT= ROUTES= fw
+check "no address yet (boot): refuses, rules left as they are" test "$(cat "$T/rc")" -ne 0
+check "no address yet: touches no chain" not_logged "iptables"
+check "no address yet: says home-net-sync applies it, not 'set LAN_CIDR'" said "home-net-sync applies the firewall"
+teardown
+
+setup; DEFAULT='default via 100.64.0.1 proto dhcp src 100.64.3.9 metric 600' ROUTES= fw
+check "a /32 lease (no subnet of its own): applied" test "$(cat "$T/rc")" = 0
+check "a /32 lease: nothing let in but ssh and Tailscale" not_logged "iptables -A HOST-IN -s "
+check "a /32 lease: no container ports either" not_logged "DOCKER-USER -i wlan -s "
+check "a /32 lease: still ends in a drop" logged "iptables -A HOST-IN -j DROP"
+teardown
+
+# The hotspot itself: no default route, the radio's one subnet.
+setup; DEFAULT= ROUTES='10.42.0.0/24 proto kernel scope link src 10.42.0.1\n' fw
+check "hotspot: its subnet let in" logged "iptables -A HOST-IN -s 10.42.0.0/24 -j ACCEPT"
+check "hotspot: DHCP to it let in before the drop" before "iptables -A HOST-IN -p udp --sport 68 --dport 67 -j ACCEPT" "iptables -A HOST-IN -j DROP"
+teardown
+
+echo
+echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
