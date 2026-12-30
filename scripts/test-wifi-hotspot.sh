@@ -863,6 +863,7 @@ setup
 echo 1 > "$T/run/fails"; KNOWN_RC=3 watchdog
 check "only a hidden network saved could be in range: healed as usual (it may be there)" logged "systemctl restart netplan-wpa-wlan.service"
 check "... no hotspot at the 2nd failure" not_logged "hotspot start"
+check "... and the log says why, not 'could not scan'" said "only a saved hidden network could be in range"
 teardown
 
 setup

@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -455,6 +456,41 @@ class Hardening(unittest.TestCase):
             state = hns.sync({}, ENV)
             self.assertEqual(texts(), [])
         self.assertNotIn("away_noted", state)
+
+    def test_no_away_note_when_the_join_finishes_during_the_steps(self):
+        # The change is pending when the run starts; the join applies it (the
+        # name on the list, the change gone) while the firewall and routes run.
+        with Fake(home=1) as f:
+            change = os.path.join(os.path.dirname(hns.HOTSPOT_ACTIVE), "home-change")
+            open(change, "w").close()
+            real = f.run
+
+            def run(cmd, timeout=None):
+                if cmd[:1] == ["env"] and os.path.exists(change):
+                    os.remove(change)
+                    f.home = 0
+                return real(cmd, timeout)
+            with mock.patch.object(hns, "run", run):
+                state = hns.sync({}, ENV)
+            self.assertEqual(texts(), [])
+        self.assertNotIn("away_noted", state)
+
+    def test_a_leftover_change_from_a_cut_off_join_holds_nothing_back(self):
+        with Fake(home=1):
+            change = os.path.join(os.path.dirname(hns.HOTSPOT_ACTIVE), "home-change")
+            open(change, "w").close()
+            old = time.time() - 700
+            os.utime(change, (old, old))
+            hns.sync({}, ENV)
+            self.assertEqual(len(texts()), 1)
+
+    def test_a_name_that_cannot_be_read_is_logged_once(self):
+        with Fake(home=1, ssid=None), mock.patch.object(hns, "log") as log:
+            state = hns.sync({}, ENV)
+            state = hns.sync(state, ENV)
+            self.assertEqual(texts(), [])
+        said = [c[0][0] for c in log.call_args_list if "name cannot be read" in c[0][0]]
+        self.assertEqual(len(said), 1)
 
     def test_no_away_note_without_a_name_and_one_once_it_reads(self):
         with Fake(home=1, ssid=None) as f:

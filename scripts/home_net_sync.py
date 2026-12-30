@@ -69,6 +69,8 @@ HOTSPOT = os.environ.get("HOTSPOT", "/usr/local/sbin/wifi-hotspot")
 # its devices' replies down the cable while the PC is on.
 CABLE_NET = os.environ.get("CABLE_NET", "10.10.10.0/24")
 RECHECK = {"tailscale": 0, "tunnel": 1800, "dns": 1800}
+# Seconds a join's pending home change holds back the "not home" note.
+CHANGE_FRESH = 600
 STORAGE = os.environ.get("STORAGE", "/srv/storage")
 MOUNT_UNIT = os.environ.get("MOUNT_UNIT", "srv-storage.mount")
 FSTAB = os.environ.get("FSTAB", "/etc/fstab")
@@ -196,10 +198,25 @@ def note_away(state, subnet, env_text):
     home a moment later), nor with no name to put in the command."""
     if state.get("away_noted") == subnet:
         return
-    if os.path.exists(os.path.join(os.path.dirname(HOTSPOT_ACTIVE), "home-change")):
+    # A join writes the list before it removes the change: so either the
+    # change is still there, or the list already holds the name, and asking
+    # again now (after the steps, which take seconds) sees it. A change older
+    # than any join (its longest run is about 6 minutes) is a leftover of one
+    # cut off, and holds nothing back.
+    change = os.path.join(os.path.dirname(HOTSPOT_ACTIVE), "home-change")
+    try:
+        if time.time() - os.path.getmtime(change) < CHANGE_FRESH:
+            return
+    except OSError:
+        pass
+    if is_home():
         return
     name = current_ssid_bytes()
     if name is None:
+        if state.get("away_unnamed") != subnet:
+            log(f"network {subnet} is not marked as home; its name cannot be read yet, "
+                f"so no note is sent until it can")
+            state["away_unnamed"] = subnet
         return
     shown = name.decode("utf-8", "replace")
     log(f"network {subnet} ({shown}) is not marked as home")
@@ -698,6 +715,7 @@ def sync_network(state, env_text):
     note_cable_overlap(state, subnet, env_text)
     if home:
         state.pop("away_noted", None)
+        state.pop("away_unnamed", None)
     else:
         note_away(state, subnet, env_text)
     return state

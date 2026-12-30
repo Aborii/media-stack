@@ -292,7 +292,8 @@ if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
   # restart, driver reload and one reboot come first, and the hotspot from
   # the 10th check. While the hotspot runs, the hidden network is tried every
   # HIDDEN_RECHECK.
-  [ "$seen" = 3 ] && seen=2
+  hidden_only=0
+  if [ "$seen" = 3 ]; then seen=2; hidden_only=1; fi
   if [ "$fails" -ge "$HOTSPOT_ANYWAY" ]; then
     reason="still nothing after $fails checks"
     want_hotspot=1
@@ -315,7 +316,12 @@ if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
   else
     case $seen in
       1) reason="no saved network in range"; want_hotspot=1 ;;
-      2) echo "could not scan; healing as usual"; want_hotspot=0 ;;
+      2) if [ "$hidden_only" = 1 ]; then
+           echo "only a saved hidden network could be in range; healing as usual"
+         else
+           echo "could not scan; healing as usual"
+         fi
+         want_hotspot=0 ;;
       *) want_hotspot=0 ;;
     esac
   fi
