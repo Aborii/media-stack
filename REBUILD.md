@@ -246,9 +246,11 @@ with an uplink, so the Pi's finding does not apply.
   writes saved names as `ssid=P"..."` with octal escapes, `wpa_cli` with hex
   ones; both are decoded to bytes before comparing, so a name like `café`
   still matches. A hidden network never shows its name in a scan: with one
-  saved and nothing else in range, the hotspot starts as for "none in range",
-  and while it runs the hidden network is tried every 10 minutes (instead of
-  every minute, so the hotspot is not down half the time).
+  saved and nothing else in range, it may still be there, so the usual
+  healing comes first (restart, driver reload, the one reboot) and the
+  hotspot from the 10th failed check. While the hotspot runs, the hidden
+  network is tried every 10 minutes (instead of every minute, so the hotspot
+  is not down half the time), and kept if the radio rejoined it meanwhile.
 - **What runs.** wpa_supplicant in access-point mode (`aboriis-mini`, WPA2,
   2.4 GHz channel 6; the card will not start an AP on 5 GHz under its
   regulatory rules) and a systemd-networkd file in `/run` that gives the radio

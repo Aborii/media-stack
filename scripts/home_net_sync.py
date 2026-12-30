@@ -167,19 +167,46 @@ def is_home():
     return r.returncode != 1
 
 
+def current_ssid_bytes():
+    """The network the radio is on, as raw bytes, or None when it cannot be
+    read now (none, a slow radio, no wifi-hotspot)."""
+    try:
+        r = subprocess.run([HOTSPOT, "current-ssid"], capture_output=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+
+def shell_bytes(name):
+    """A shell word that `printf '%b'` turns back into exactly these bytes:
+    plain when they are printable ASCII with no backslash (which %b would
+    read as an escape), otherwise \\0nnn octal escapes, the form %b knows in
+    bash and dash alike (a name need not be UTF-8, and the list compares
+    bytes)."""
+    if all(32 <= b < 127 and b != 0x5C for b in name):
+        return shlex.quote(name.decode("ascii"))
+    return "'" + "".join(f"\\0{b:03o}" for b in name) + "'"
+
+
 def note_away(state, subnet, env_text):
     """One Telegram note per network not marked home: its devices are shut
     out of the apps and Samba, and the hotspot page that could tick it only
-    comes up when no saved network works, so the way back is by hand."""
+    comes up when no saved network works, so the way back is by hand. Not
+    while a join's change to the home list is still pending (it may make it
+    home a moment later), nor with no name to put in the command."""
     if state.get("away_noted") == subnet:
         return
-    _, name = run([HOTSPOT, "current-ssid"], timeout=5)
-    name = name or "<network name>"
-    log(f"network {subnet} ({name}) is not marked as home")
-    if telegram(env_text, f"aboriis-mini joined {name} ({subnet}), which is not marked as a "
+    if os.path.exists(os.path.join(os.path.dirname(HOTSPOT_ACTIVE), "home-change")):
+        return
+    name = current_ssid_bytes()
+    if name is None:
+        return
+    shown = name.decode("utf-8", "replace")
+    log(f"network {subnet} ({shown}) is not marked as home")
+    if telegram(env_text, f"aboriis-mini joined {shown} ({subnet}), which is not marked as a "
                           f"home network: devices on it reach only ssh and Tailscale, not the "
                           f"apps or shared folders. If it is your home network, run on the "
-                          f"mini:\nprintf '%s\\n' {shlex.quote(name)} | sudo tee -a "
+                          f"mini:\nprintf '%b\\n' {shell_bytes(name)} | sudo tee -a "
                           f"/etc/wifi-hotspot/home-networks\nIt opens up within a minute."):
         state["away_noted"] = subnet
 
@@ -647,11 +674,6 @@ def sync_network(state, env_text):
     # Seeded from the last route recorded before this list existed.
     tunnel_added = state.setdefault(
         "tunnel_added", [done["tunnel"]] if done.get("tunnel") else [])
-    note_cable_overlap(state, subnet, env_text)
-    if home:
-        state.pop("away_noted", None)
-    else:
-        note_away(state, subnet, env_text)
     # The firewall first: it is local, and a lockout matters most. A route for
     # a subnet nothing else can use (public, or a /31 or /32) is left out.
     steps = {"firewall": (f"{boot}:{subnet}:{'home' if home else 'away'}", sync_firewall)}
@@ -671,6 +693,13 @@ def sync_network(state, env_text):
             checked[name] = now
         else:
             log(f"{name}: not done for {key}; trying again next minute")
+    # The notes last: each can wait on Telegram, and none may hold back the
+    # firewall or a route.
+    note_cable_overlap(state, subnet, env_text)
+    if home:
+        state.pop("away_noted", None)
+    else:
+        note_away(state, subnet, env_text)
     return state
 
 

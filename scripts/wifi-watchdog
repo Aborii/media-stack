@@ -12,8 +12,10 @@
 # minute and a half after a boot with no Wi-Fi (the timer's first run is 30 s
 # in). While the hotspot runs, every minute with no phone on it (or after 3
 # hours with one), it looks for a saved network and goes back to it; with
-# none in range the hotspot is back within about 20 seconds (a saved hidden
-# network, which never shows in a scan, is tried every 10 minutes instead).
+# none in range the hotspot is back within about 20 seconds. A saved hidden
+# network never shows in a scan, so with one saved the usual healing comes
+# first and the hotspot from the 10th check; while it runs, the hidden
+# network is tried every 10 minutes.
 # Stop it with: sudo systemctl disable --now wifi-watchdog.timer
 
 IF=${IF:-wlp132s0f0}
@@ -208,6 +210,9 @@ if [ -e "$HOTSPOT_DIR/active" ]; then
     # HIDDEN_RECHECK, so the hotspot is not down half of every few minutes.
     3) tried=$(cat "$HOTSPOT_DIR/hidden-tried" 2>/dev/null || echo 0)
        if [ $((now - tried)) -lt "$HIDDEN_RECHECK" ]; then
+         # The client may have rejoined the hidden network already, in the
+         # seconds since the stop: keep it then.
+         if connected; then echo "back on a saved network"; exit 0; fi
          echo "no saved network in range (a hidden one was tried $((now - tried)) s ago)"
          act start_hotspot; exit 0
        fi
@@ -282,10 +287,12 @@ echo "router ${GW:-(none)} unreachable on $IF ($fails checks in a row)"
 if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
   "$HOTSPOT" known-visible
   seen=$?
-  # Only a hidden network could be in range (3): the hotspot, as for none in
-  # range; while it runs, the hidden network is still tried every
+  # Only a hidden network could be in range (3): it may well be (at home it
+  # never shows in a scan), so heal as for a saved network in range: the
+  # restart, driver reload and one reboot come first, and the hotspot from
+  # the 10th check. While the hotspot runs, the hidden network is tried every
   # HIDDEN_RECHECK.
-  [ "$seen" = 3 ] && seen=1
+  [ "$seen" = 3 ] && seen=2
   if [ "$fails" -ge "$HOTSPOT_ANYWAY" ]; then
     reason="still nothing after $fails checks"
     want_hotspot=1

@@ -10,8 +10,8 @@
 #                               page's .bak, or nothing) and bring the hotspot back
 #   wifi-hotspot known-visible  exit 0 if a saved network is in range, 1 if not,
 #                               2 if the scan itself failed (or cannot tell),
-#                               3 if none is but a hidden one is saved (it
-#                               never shows its name, so it may be)
+#                               3 if none is seen but a hidden one is saved
+#                               (it never shows its name, so it may be)
 #   wifi-hotspot is-home        exit 0 if the radio is on a home network (one
 #                               ticked as home on the page) or runs the
 #                               hotspot, 1 if on another, 2 if it cannot tell
@@ -464,12 +464,14 @@ os.replace(tmp, path)
 
 join() {
   file=$1
+  # Refused before anything is tried: the page's home change goes too, or a
+  # leftover would hold back home-net-sync's "not home" note for good.
   case $file in
-    */../*) say "not a joined-network file: $file"; return 1 ;;
+    */../*) rm -f "$RUN_DIR/home-change"; say "not a joined-network file: $file"; return 1 ;;
     "$NETPLAN_DIR"/70-joined-*.yaml) ;;
-    *) say "not a joined-network file: $file"; return 1 ;;
+    *) rm -f "$RUN_DIR/home-change"; say "not a joined-network file: $file"; return 1 ;;
   esac
-  [ -f "$file" ] || { say "no such file: $file"; return 1; }
+  [ -f "$file" ] || { rm -f "$RUN_DIR/home-change"; say "no such file: $file"; return 1; }
   # The watchdog takes this lock too, so it never restarts the radio while a
   # join is waiting for the new network.
   exec 9>"$RUN_DIR/lock"

@@ -5,6 +5,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,8 +24,9 @@ class Fake:
 
     def __init__(self, ts_routes=None, tunnel_routes=None, dns_content="192.168.70.240",
                  mounted=True, fail=(), firewall_off=False, disk=None, device=None,
-                 docker=True, home=0, addr=None, route=None):
+                 docker=True, home=0, addr=None, route=None, ssid=b"Flat 2"):
         self.calls = []
+        self.ssid = ssid
         # wifi-hotspot is-home's exit: 0 home, 1 another network, 2 cannot tell.
         self.home = home
         self.addr = ADDR if addr is None else addr
@@ -144,6 +146,7 @@ class Fake:
                     f"UUID=11e8  {storage}  ext4  defaults,nofail  0  2\n")
         for name, value in (("run", self.run), ("http", self.http),
                             ("is_home", lambda: self.home != 1),
+                            ("current_ssid_bytes", lambda: self.ssid),
                             ("STORAGE", storage), ("FSTAB", fstab), ("BY_UUID", by_uuid),
                             ("telegram", mock.Mock(return_value=True)),
                             ("HOTSPOT_ACTIVE", os.path.join(self.dir.name, "active")),
@@ -423,6 +426,67 @@ class Hardening(unittest.TestCase):
         with Fake(home=0):
             state = hns.sync(state, ENV)
         self.assertNotIn("away_noted", state)
+
+    def note_order(self, f):
+        """The index of the firewall run and of the first Telegram send."""
+        hns.telegram.side_effect = lambda *a: f.calls.append(["telegram"]) or True
+        hns.sync({}, ENV)
+        names = [" ".join(c) for c in f.calls]
+        return (next(i for i, c in enumerate(names) if c.startswith("env WAN_IF")),
+                names.index("telegram"))
+
+    def test_the_away_note_comes_after_the_firewall(self):
+        with Fake(home=1) as f:
+            fw, note = self.note_order(f)
+        self.assertLess(fw, note)
+
+    def test_the_cable_note_comes_after_the_firewall(self):
+        addr = "7: wlp132s0f0    inet 10.10.10.50/24 scope global dynamic wlp132s0f0"
+        route = "default via 10.10.10.1 proto dhcp src 10.10.10.50 metric 600"
+        with Fake(addr=addr, route=route) as f:
+            fw, note = self.note_order(f)
+        self.assertLess(fw, note)
+
+    def test_no_away_note_while_a_join_change_is_pending(self):
+        # A ticked join is applied only once the network answers: a run in
+        # between must not say "not home".
+        with Fake(home=1):
+            open(os.path.join(os.path.dirname(hns.HOTSPOT_ACTIVE), "home-change"), "w").close()
+            state = hns.sync({}, ENV)
+            self.assertEqual(texts(), [])
+        self.assertNotIn("away_noted", state)
+
+    def test_no_away_note_without_a_name_and_one_once_it_reads(self):
+        with Fake(home=1, ssid=None) as f:
+            state = hns.sync({}, ENV)
+            self.assertEqual(texts(), [])
+            self.assertNotIn("away_noted", state)
+            f.ssid = b"Flat 2"
+            hns.sync(state, ENV)
+            self.assertEqual(len(texts()), 1)
+
+    def test_an_odd_name_is_in_the_command_byte_for_byte(self):
+        with Fake(home=1, ssid=b"caf\xe9 \\x"):
+            hns.sync({}, ENV)
+            text = texts()[0]
+        word = text.split("printf '%b\\n' ", 1)[1].split(" | ", 1)[0]
+        out = subprocess.run(["sh", "-c", f"printf '%b\\n' {word}"], capture_output=True).stdout
+        self.assertEqual(out, b"caf\xe9 \\x\n")
+
+    def test_current_ssid_bytes_reads_wifi_hotspot(self):
+        with tempfile.TemporaryDirectory() as d:
+            check = os.path.join(d, "wifi-hotspot")
+            with open(check, "w") as f:
+                f.write("#!/bin/sh\nprintf 'caf\\351'\n")
+            os.chmod(check, 0o755)
+            with mock.patch.object(hns, "HOTSPOT", check):
+                self.assertEqual(hns.current_ssid_bytes(), b"caf\xe9")
+            with open(check, "w") as f:
+                f.write("#!/bin/sh\nexit 2\n")
+            with mock.patch.object(hns, "HOTSPOT", check):
+                self.assertIsNone(hns.current_ssid_bytes())
+            with mock.patch.object(hns, "HOTSPOT", os.path.join(d, "missing")):
+                self.assertIsNone(hns.current_ssid_bytes())
 
     def test_at_home_no_away_note(self):
         with Fake(home=0):

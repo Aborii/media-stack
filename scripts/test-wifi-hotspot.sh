@@ -861,12 +861,23 @@ teardown
 
 setup
 echo 1 > "$T/run/fails"; KNOWN_RC=3 watchdog
-check "only a hidden network saved could be in range: the hotspot at the 2nd failure, as for none" logged "hotspot start"
+check "only a hidden network saved could be in range: healed as usual (it may be there)" logged "systemctl restart netplan-wpa-wlan.service"
+check "... no hotspot at the 2nd failure" not_logged "hotspot start"
+teardown
+
+setup
+echo 3 > "$T/run/fails"; KNOWN_RC=3 watchdog
+check "only a hidden network saved, 4th failure: the driver reload" logged "modprobe -r"
 teardown
 
 setup
 echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; KNOWN_RC=3 watchdog
-check "only a hidden network saved, 10th failure, reboot allowed: no reboot, the hotspot" not_logged "systemctl reboot"
+check "only a hidden network saved, 10th failure, reboot allowed: the one reboot first" logged "systemctl reboot"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; KNOWN_RC=3 watchdog
+check "only a hidden network saved, 10th failure, no reboot allowed: the hotspot" logged "hotspot start"
 teardown
 
 setup
@@ -878,6 +889,18 @@ teardown
 setup
 : > "$T/hs/active"; date +%s > "$T/hs/hidden-tried"; STATIONS=0 KNOWN_RC=3 watchdog
 check "hotspot recheck, hidden network tried under 10 min ago: hotspot back at once (no on and off)" logged "hotspot start"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/hidden-tried"; STATIONS=0 KNOWN_RC=3 PING_RC=0 watchdog
+check "hotspot recheck, hidden network already rejoined since the stop: kept, no hotspot" not_logged "hotspot start"
+teardown
+
+setup; hs_env
+: > "$T/hs/home-change"; hotspot join /etc/passwd
+check "join refuses a file: the page's home change goes too" test ! -e "$T/hs/home-change"
+: > "$T/hs/home-change"; hotspot join "$T/netplan/70-joined-gone.yaml"
+check "join of a file that is gone: the page's home change goes too" test ! -e "$T/hs/home-change"
 teardown
 
 setup; hs_env; joined
