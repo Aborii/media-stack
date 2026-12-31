@@ -136,6 +136,19 @@ export class TimingStore {
     return toCheck(this.db.prepare('SELECT * FROM timing_checks WHERE state = ? ORDER BY checked_at, id LIMIT 1').get(state) as CheckRow | undefined);
   }
 
+  // The next subtitle to fix: the longest waiting, once no other fix on the same
+  // video is still finishing.
+  nextFix(): Check | undefined {
+    return toCheck(
+      this.db
+        .prepare(
+          `SELECT * FROM timing_checks WHERE state = 'queued'
+           AND NOT EXISTS (SELECT 1 FROM timing_fixes f WHERE f.state = 'working' AND f.video_path = timing_checks.video_path) ORDER BY checked_at, id LIMIT 1`,
+        )
+        .get() as CheckRow | undefined,
+    );
+  }
+
   // Moves a row only if it is still in one of `from`: a second press of Fix, or
   // a check finishing late, changes nothing.
   move(id: number, from: readonly CheckState[], to: CheckState, note?: string | null): boolean {

@@ -1,6 +1,7 @@
 // The timing check on made-up films: each way a subtitle goes wrong is told
 // apart, one that is fine is left alone, and retiming puts it right.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { agreement, assess, missingScenes, retimed, rewriteTimes, spansOf, type Kind, type Span } from '../src/timing.ts';
 import { film, move, srt, translated } from './subs.ts';
@@ -71,7 +72,7 @@ test('a subtitle for another video matches nowhere', () => {
 test('too few lines on either side is not judged', () => {
   assert.equal(assess(arabic.slice(0, 40), english).kind, 'short');
   assert.equal(assess(arabic, []).kind, 'short');
-  assert.equal(agreement([], []), 0);
+  assert.deepEqual(agreement([], []), { share: 0, offRun: 0 });
   assert.equal(missingScenes([], []), 0);
 });
 
@@ -127,4 +128,25 @@ test('an ending too far off to follow is not called fine', () => {
     const a = translated(e, seed + 50).map((s) => (s.start > from ? { start: s.start - 200, end: s.end - 200 } : s));
     assert.notEqual(assess(a, e).kind, 'ok', `film ${seed}`);
   }
+});
+
+test('a real episode timed a little loosely in one stretch is fine', () => {
+  // Only the times of the two subtitles, no words.
+  const real = JSON.parse(readFileSync(new URL('./loose.json', import.meta.url), 'utf8')) as Record<'arabic' | 'english', [number, number][]>;
+  const spans = (rows: [number, number][]) => rows.map(([start, end]) => ({ start, end }));
+  assert.equal(assess(spans(real.arabic), spans(real.english)).kind, 'ok');
+});
+
+test('the last tenth of a long film being far off is not called fine', () => {
+  for (let seed = 1; seed <= 10; seed++) {
+    const e = film(1300, seed);
+    const from = e[Math.floor(e.length * 0.88)].start;
+    const a = translated(e, seed + 50).map((s) => (s.start > from ? { start: s.start - 200, end: s.end - 200 } : s));
+    assert.notEqual(assess(a, e).kind, 'ok', `film ${seed}`);
+  }
+});
+
+test('Arabic lines where the English has none do not count against the file', () => {
+  const quiet = english.filter((s) => s.start < english[200].start || s.start > english[330].start);
+  assert.equal(assess(arabic, quiet).kind, 'ok');
 });

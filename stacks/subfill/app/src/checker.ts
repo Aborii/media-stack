@@ -53,6 +53,19 @@ const hashOf = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const missingFile = (err: unknown) => (err as NodeJS.ErrnoException).code === 'ENOENT';
 
+// Only a folder that is certainly not there counts as gone. The disk being away
+// takes the folders above it too, and that is not the film being deleted.
+async function isThere(dir: string): Promise<boolean> {
+  try {
+    await stat(dir);
+    return true;
+  } catch (err) {
+    if (!missingFile(err)) throw err;
+    await stat(path.dirname(dir));
+    return false;
+  }
+}
+
 async function readOrNull(p: string): Promise<Buffer | null> {
   try {
     return await readFile(p);
@@ -117,6 +130,9 @@ function isArabic(text: string): boolean {
   const letters = text.match(/\p{L}/gu)?.length ?? 0;
   return letters > 0 && (text.match(/\p{Script=Arabic}/gu)?.length ?? 0) / letters > 0.5;
 }
+
+// The original cannot be put back, now or later.
+class Damaged extends Error {}
 
 // Bazarr may still write beside the video after this.
 class StillBusy extends Error {}
@@ -248,7 +264,7 @@ export class Checker {
   async fixNext(): Promise<boolean> {
     // An Undo pressed first finishes first.
     for (let u: Promise<unknown> | null = null; u !== this.undoing; ) await (u = this.undoing);
-    const c = this.stopping ? undefined : this.timing.next('queued');
+    const c = this.stopping ? undefined : this.timing.nextFix();
     if (!c || !this.timing.move(c.id, ['queued'], 'fixing')) return false;
     try {
       const what = await this.fix(c);
@@ -282,7 +298,6 @@ export class Checker {
       this.due = true;
       throw new Error('one of the files changed since it was checked; it will be checked again');
     }
-    if (this.timing.workingOn(c.video_path)) throw new Error('another fix on this video is still finishing');
     const before = await readFile(c.path);
     const english = await this.spans(c.english_path);
     const arabic = spansOf(before.toString('latin1'));
@@ -365,7 +380,7 @@ export class Checker {
       const now = await readOrNull(k.path);
       if (now && hashOf(now) === k.hash) continue;
       const body = await readFile(k.backup);
-      if (hashOf(body) !== k.hash) throw new Error(`the backup of ${path.basename(k.path)} is damaged`);
+      if (hashOf(body) !== k.hash) throw new Damaged(`the backup of ${path.basename(k.path)} is damaged, so it was left as it is`);
       if (now) await writeWhole(aside(k.path), now);
       await writeWhole(k.path, body, k.mtime);
     }
@@ -378,17 +393,30 @@ export class Checker {
   // were cut off by a restart. Each stays under way until Bazarr is quiet.
   async settle(): Promise<void> {
     for (const fix of this.timing.fixes('working', 1000).fixes) {
+      const row = this.timing.byPath(fix.path);
+      const end = (why: string) => {
+        this.timing.endFix(fix.id, 'working', 'failed', why);
+        this.store.log(fix.key, `the timing fix did not finish: ${why}`);
+      };
       try {
+        if (!(await isThere(path.dirname(fix.path)))) {
+          end('the video is gone');
+          this.timing.forget(fix.path);
+          continue;
+        }
         if (fix.sent && !(await this.quiet(fix.video_path))) continue;
         await this.putBack(fix, fix.kept);
       } catch (err) {
+        if (err instanceof Damaged) {
+          end(err.message);
+          if (row) this.timing.move(row.id, ['fixing'], row.was ?? 'bad', `Not fixed: ${err.message}`);
+          continue;
+        }
         console.error(`timing fix ${fix.id} could not be put back yet: ${(err as Error).message}`);
         continue;
       }
       const why = fix.what ?? 'subfill restarted in the middle; press Fix to try again';
-      this.timing.endFix(fix.id, 'working', 'failed', why);
-      this.store.log(fix.key, 'the timing fix did not finish; the original is in place');
-      const row = this.timing.byPath(fix.path);
+      end(`${why}. The original is in place`);
       if (row) this.timing.move(row.id, ['fixing'], row.was ?? 'bad', `Not fixed: ${why}`);
     }
   }

@@ -234,23 +234,41 @@ function fitAt(scale: number, arabic: number[], english: number[]): { score: num
   return { score, plan: { scale, pieces } };
 }
 
-// The share of stretches whose lines meet the English well above chance.
-export function agreement(arabic: number[], english: number[]): number {
-  let good = 0;
-  let all = 0;
-  for (let i = 0; i < arabic.length; i += STRETCH) {
+// How the stretches of the file meet the English: the share that do, and the
+// longest run of them that does not. They overlap by half, so a part that is
+// off cannot hide across two of them.
+export function agreement(arabic: number[], english: number[]): { share: number; offRun: number } {
+  let [met, off, silent, run, offRun] = [0, 0, 0, 0, 0];
+  for (let i = 0; i < arabic.length; i += STRETCH / 2) {
     const part = arabic.slice(i, i + STRETCH);
-    if (part.length < STRETCH / 2) break;
-    all++;
+    if (part.length < STRETCH / 2 || (i && part.length === STRETCH / 2)) break;
     const lo = Math.min(...part) - 30;
     const hi = Math.max(...part) + 30;
-    const density = (lowerBound(english, hi) - lowerBound(english, lo)) / (hi - lo);
-    // The chance that a line lands within a quarter second of some start.
+    const near = lowerBound(english, hi) - lowerBound(english, lo);
+    // The English has next to nothing there: that says nothing of the Arabic.
+    if (near < part.length / 5) {
+      silent++;
+      continue;
+    }
+    const density = near / (hi - lo);
+    const gaps = part.map((t) => Math.abs(toNearest(english, t)));
+    // The chance that a line lands within a quarter second of some start, and
+    // how far from one it would be by chance.
     const p = Math.min(0.9, 1 - Math.exp(-density * 0.5));
-    const hits = part.filter((t) => Math.abs(toNearest(english, t)) <= 0.25).length;
-    if (density > 0 && (hits - part.length * p) / Math.sqrt(part.length * p * (1 - p)) >= 3) good++;
+    const hits = gaps.filter((d) => d <= 0.25).length;
+    const usual = Math.LN2 / (2 * density);
+    const exact = (hits - part.length * p) / Math.sqrt(part.length * p * (1 - p)) >= 3;
+    // Timed more loosely than the English, but by less than anyone notices.
+    const loose = median(gaps) <= Math.min(NOTICEABLE, usual * 0.7);
+    if (exact || loose) {
+      met++;
+      run = 0;
+    } else {
+      off++;
+      offRun = Math.max(offRun, ++run);
+    }
   }
-  return all ? good / all : 0;
+  return { share: silent > met + off ? 0 : met / (met + off || 1), offRun };
 }
 
 // Seconds of English dialogue with no Arabic near it, counting only runs long
@@ -293,7 +311,7 @@ export function assess(arabic: Span[], english: Span[]): Assessment {
   }
   const plan: Plan = { scale: best.plan.scale, pieces: best.plan.pieces.map((p) => ({ ...p, from: p.from ? at[p.from] : 0 })) };
   const moved = retimed(arabic, plan);
-  const coverage = agreement(
+  const { share: coverage, offRun } = agreement(
     at.map((i) => moved[i].start),
     starts,
   );
@@ -305,7 +323,8 @@ export function assess(arabic: Span[], english: Span[]): Assessment {
   const jump = Math.max(...pieces) - Math.min(...pieces);
   const noticed = sizes.filter((d) => d > NOTICEABLE).length;
   const kind = ((): Kind => {
-    if (coverage < TRUSTED) return 'mismatch';
+    // Three in a row (120 lines) are minutes of the film, however long it is.
+    if (coverage < TRUSTED || offRun >= 3) return 'mismatch';
     if (noticed < Math.max(15, lines.length * 0.05)) return 'ok';
     if (missing > MISSING_CUT && jump >= CUT_JUMP) return 'cut';
     if (plan.scale !== 1) return 'speed';

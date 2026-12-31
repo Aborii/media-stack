@@ -1,7 +1,7 @@
 // The checker on files in a temp folder: what it lists, what Fix does to the
 // file and beside it, what Undo puts back, and what is left after a crash.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { Candidate, Job, Subtitle } from '../src/bazarr.ts';
@@ -468,4 +468,52 @@ test('subtitles naming the video\'s own cut are tried first, the other cut last'
 test('a subtitle that is right but in another language does not fit', () => {
   assert.equal(fitted(Buffer.from(srt(arabic, () => 'Hello')), english), null);
   assert.ok(fitted(Buffer.from(srt(arabic)), english));
+});
+
+// A fix left waiting for a Bazarr that is still busy.
+async function waiting(hi?: string) {
+  const s = setup({ ar: other, hi });
+  const c = await s.look();
+  s.bazarr.offer('slow', srt(arabic));
+  s.bazarr.onDownload = () => void (s.bazarr.jobs = async () => [BUSY]);
+  assert.equal(s.checker.requestFix(c.id), null);
+  return { ...s, c };
+}
+
+test('a second subtitle of the video waits for the first fix to settle, then runs', async () => {
+  const s = await waiting(srt(late));
+  const second = s.timing.byPath(s.at('Film.ar.hi.srt'))!;
+  assert.equal(s.checker.requestFix(second.id), null);
+  await s.checker.fixNext();
+  assert.equal(await s.checker.fixNext(), false);
+  assert.equal(s.timing.byPath(second.path)!.state, 'queued');
+  s.bazarr.jobs = async () => [];
+  await s.checker.settle();
+  assert.equal(await s.checker.fixNext(), true);
+  assert.deepEqual([s.timing.byPath(s.c.path)!.state, s.timing.byPath(second.path)!.state], ['bad', 'ok']);
+});
+
+test('a waiting fix ends when its film is deleted, but not when the disk is away', async () => {
+  const s = await waiting();
+  await s.checker.fixNext();
+  rmSync(path.dirname(s.dir), { recursive: true });
+  await s.checker.settle();
+  assert.equal(s.timing.fixes('working', 5).total, 1);
+  mkdirSync(path.dirname(s.dir));
+  await s.checker.settle();
+  assert.equal(s.timing.fixes('working', 5).total, 0);
+  assert.equal(s.timing.byPath(s.c.path), undefined);
+});
+
+test('a waiting fix whose copy is damaged ends, and says so', async () => {
+  const s = await waiting();
+  await s.checker.fixNext();
+  writeFileSync(s.timing.fixes('working', 5).fixes[0].kept[0].backup, 'damaged');
+  writeFileSync(s.at('Film.ar.srt'), 'late from Bazarr');
+  s.bazarr.jobs = async () => [];
+  await s.checker.settle();
+  assert.equal(s.timing.fixes('working', 5).total, 0);
+  const row = s.timing.byPath(s.c.path)!;
+  assert.equal(row.state, 'bad');
+  assert.match(row.note!, /backup of Film\.ar\.srt is damaged/);
 });
