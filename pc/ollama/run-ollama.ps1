@@ -28,7 +28,7 @@
 # does not retry a cut-off document (rerun-ai.py does).
 param(
   [string]$Base = 'I:\AI\ollama',
-  [string]$Listen = '10.10.10.1:11434',
+  [string]$Listen = '100.72.210.100:11434',
   [ValidatePattern('^[a-z]+$')]
   [string]$Name = 'paperless',
   # The Ollama this one gives the GPU to, by its port and its name.
@@ -212,7 +212,7 @@ while ($true) {
         Write-Log "Ollama exited (code $($proc.ExitCode)); see ollama-serve.log."
         $proc = $null
       }
-      # Not more than once every 30 s: with the cable unplugged the address is
+      # Not more than once every 30 s: with Tailscale not up yet the address is
       # missing, and Ollama exits straight away until it is back.
       if (((Get-Date) - $lastStart).TotalSeconds -ge 30) {
         # Counted before trying, so a start that fails also waits 30 s, and
