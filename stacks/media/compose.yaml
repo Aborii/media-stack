@@ -25,7 +25,7 @@ services:
     # start, with no way back short of restoring a backup, and drops plugins
     # built for the old ABI. So a plain `docker compose pull` must never be the
     # thing that upgrades it.
-    image: ghcr.io/linuxserver/jellyfin:12.2ubu2604-ls53
+    image: ghcr.io/linuxserver/jellyfin:12.4ubu2604-ls66
     labels:
       # Releases only (12.2ubu2604-ls53, 12.2.1ubu2604-ls60), never nightlies.
       - wud.tag.include=^\d+\.\d+(\.\d+)?ubu\d+-ls\d+$$
