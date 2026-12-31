@@ -1,7 +1,8 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Dawarich — private location history, the Google Timeline replacement.
 #
-# Four containers: Rails web, Sidekiq worker, its own Postgres, its own Redis.
+# Three containers: the Rails app, which also runs the background jobs, its own
+# Postgres and its own Redis.
 #
 # IT DOES NOT JOIN THE SHARED postgres17 CLUSTER, and this is not a preference.
 # Dawarich needs PostGIS, which postgres:17-alpine does not ship, and the only
@@ -77,11 +78,11 @@ services:
     restart: unless-stopped
     # Sidekiq's job queue only. Losing it loses in-flight jobs, never recorded
     # points, so the append-only log is off and the snapshots are lazy.
-    command: redis-server --save 900 1 --appendonly no
+    command: redis-server --save 3600 1 --appendonly no
     volumes:
       - ${FOLDER_FOR_DATA:?err}/dawarich/redis:/data
     healthcheck:
-      test: ['CMD', 'redis-cli', 'ping']
+      test: ['CMD', 'redis-cli', '-e', 'ping']
       interval: 30s
       timeout: 10s
       retries: 5
@@ -103,8 +104,10 @@ services:
     # than disk-bound - but it is still not something to walk into unannounced.
     # Read the release notes, then bump this by hand. WUD reporting the new tag
     # is the intended workflow here, not an unattended pull.
-    image: freikin/dawarich:1.14.5
+    image: freikin/dawarich:1.26.6
     restart: unless-stopped
+    # Time for running jobs to finish or go back to the queue.
+    stop_grace_period: 60s
     entrypoint: web-entrypoint.sh
     command: ['bin/rails', 'server', '-p', '3000', '-b', '::']
     ports:
@@ -136,9 +139,15 @@ services:
       STORE_GEODATA: 'true'
       RAILS_LOG_TO_STDOUT: 'true'
       PROMETHEUS_EXPORTER_ENABLED: 'false'
-      # One Puma worker is plenty for a household instance and roughly halves
-      # idle memory.
-      WEB_CONCURRENCY: 1
+      # Since 1.17 the background jobs run inside the web process, so there is no
+      # separate worker container. WEB_CONCURRENCY must be 0 for that: every
+      # extra web process would start its own set of job threads.
+      SIDEKIQ_EMBEDDED: 'true'
+      WEB_CONCURRENCY: '0'
+      # 2 job threads. Each one holds a database connection and a chunk of the
+      # points it is working on, so more of them mostly makes an import fight
+      # Jellyfin. Raise it for a big Takeout import, then put it back.
+      BACKGROUND_PROCESSING_CONCURRENCY: 2
     volumes:
       - ${FOLDER_FOR_DATA:?err}/dawarich/storage:/var/app/storage
       - ${FOLDER_FOR_DATA:?err}/dawarich/public:/var/app/public
@@ -171,59 +180,6 @@ services:
     networks:
       - dawarich
       - mediastack
-
-  dawarich_sidekiq:
-    container_name: dawarich_sidekiq
-    # Same tag as dawarich_app, always. They share a schema, and a mismatched
-    # pair processes jobs against a schema the worker does not expect.
-    image: freikin/dawarich:1.14.5
-    restart: unless-stopped
-    entrypoint: sidekiq-entrypoint.sh
-    command: ['sidekiq']
-    environment:
-      RAILS_ENV: production
-      SELF_HOSTED: 'true'
-      PUID: ${PUID:?err}
-      PGID: ${PGID:?err}
-      TIME_ZONE: ${TIMEZONE:?err}
-      REDIS_URL: redis://dawarich_redis:6379
-      DATABASE_HOST: dawarich_db
-      DATABASE_PORT: 5432
-      DATABASE_USERNAME: ${DAWARICH_DB_USER:?err}
-      DATABASE_PASSWORD: ${DAWARICH_DB_PASSWORD:?err}
-      DATABASE_NAME: ${DAWARICH_DB_NAME:?err}
-      APPLICATION_HOSTS: ${DAWARICH_HOSTS:?err}
-      APPLICATION_PROTOCOL: http
-      SECRET_KEY_BASE: ${DAWARICH_SECRET_KEY_BASE:?err}
-      STORE_GEODATA: 'true'
-      RAILS_LOG_TO_STDOUT: 'true'
-      PROMETHEUS_EXPORTER_ENABLED: 'false'
-      # 2 threads. Each one holds a database connection and a chunk of the
-      # points it is reverse-geocoding, so more of them on 4 cores mostly makes
-      # an import fight Jellyfin. Raise it for a big Takeout import, then put
-      # it back.
-      BACKGROUND_PROCESSING_CONCURRENCY: 2
-    volumes:
-      - ${FOLDER_FOR_DATA:?err}/dawarich/storage:/var/app/storage
-      - ${FOLDER_FOR_DATA:?err}/dawarich/public:/var/app/public
-      - ${FOLDER_FOR_DATA:?err}/dawarich/watched:/var/app/tmp/imports/watched
-    healthcheck:
-      test: ['CMD-SHELL', 'pgrep -f sidekiq || exit 1']
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 300s
-    depends_on:
-      dawarich_app:
-        condition: service_healthy
-        restart: true
-    logging:
-      driver: 'json-file'
-      options:
-        max-size: '10m'
-        max-file: '3'
-    networks:
-      - dawarich
 
 networks:
   # Private to this stack. The database and Redis have no business being
