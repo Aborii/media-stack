@@ -755,7 +755,10 @@ test('the timing page lists what is off in words, with Fix, and the other lists 
   timing.record(finding('/data/c.ar.srt', 'unsure', 'speed'));
   timing.record(finding('/data/d.ar.srt', 'english_off', 'steps'));
   timing.record(finding('/data/e.ar.srt', 'ok', 'ok'));
+  timing.record(finding('/data/s.ar.srt', 'suspect', 'shift'));
+  timing.retryLater(timing.byPath('/data/s.ar.srt')!.id, 9e15);
   const off = (await call('/timing', { cookie })).body;
+  assert.match(off, /the sound of 1 of them could not be read and is tried again later/);
   assert.match(off, /1 keep time but leave more than 5 minutes of scenes without Arabic/);
   assert.match(off, /A Film &#60;b&#62;/);
   assert.match(off, /5\.0 s too late all the way through/);

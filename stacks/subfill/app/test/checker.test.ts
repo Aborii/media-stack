@@ -1,10 +1,10 @@
 // The checker on files in a temp folder: what it lists, what Fix does to the
 // file and beside it, what Undo puts back, and what is left after a crash.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import type { Candidate, Job, Subtitle } from '../src/bazarr.ts';
+import type { Candidate, Job, Rules, Subtitle } from '../src/bazarr.ts';
 import { Checker, fitted, rank } from '../src/checker.ts';
 import { Unavailable } from '../src/errors.ts';
 import { LibraryStore } from '../src/library.ts';
@@ -55,12 +55,16 @@ class FakeBazarr {
   async rescan() {
     this.rescans++;
   }
-  upgrades = false;
-  async upgradesManual() {
-    return this.upgrades;
+  settings: Rules = { upgradeDays: 30, upgradesManual: false, savesElsewhere: false };
+  async rules() {
+    return this.settings;
+  }
+  automatic: number | null = null;
+  async lastAutomatic() {
+    return this.automatic;
   }
   offer(id: string, body: string | null, name = 'Film.ar.srt', releases: string[] = []) {
-    this.found.push({ id, provider: 'subs.example', hi: false, originalFormat: false, score: 90 - this.found.length, releases });
+    this.found.push({ id, provider: 'subs.example', url: `https://subs.example/${id}`, hi: false, originalFormat: false, score: 90 - this.found.length, releases });
     this.files.set(id, body === null ? null : { name, body });
   }
 }
@@ -131,12 +135,32 @@ test('when the sound fits the Arabic, the English is the wrong one and Fix is re
   assert.match(s.checker.requestFix(c.id)!, /nothing to fix/);
 });
 
-test('sound that settles nothing, or cannot be read, leaves it as not sure', async () => {
+test('sound that settles nothing leaves it as not sure', async () => {
   assert.equal((await setup({ ar: late }, soundOf([])).look()).state, 'unsure');
-  const c = await setup({ ar: late }, async () => Promise.reject(new Error('no such stream'))).look();
-  assert.deepEqual([c.state, c.note], ['unsure', 'no such stream']);
-  // ffmpeg missing says nothing about the file: it waits.
-  assert.equal((await setup({ ar: late }, async () => Promise.reject(new Unavailable('no ffmpeg'))).look()).state, 'suspect');
+});
+
+test('sound or files that could not be read are no answer: tried again later, then settled', async () => {
+  let away = true;
+  const s = setup({ ar: late }, async (...a) => (away ? Promise.reject(new Error('Input/output error')) : soundOf(english)(...a)));
+  const c = await s.look();
+  assert.deepEqual([c.state, c.tries, s.timing.unheard()], ['suspect', 1, 1]);
+  assert.match(s.checker.requestFix(c.id)!, /nothing to fix/);
+  // Not before its time, and not in a loop.
+  assert.equal(await s.checker.soundNext(), false);
+  s.store.db.prepare('UPDATE timing_checks SET retry_at = 0').run();
+  away = false;
+  // The disk away takes the files too.
+  const kept = s.read('Film.en.srt');
+  unlinkSync(s.at('Film.en.srt'));
+  assert.equal(await s.checker.soundNext(), true);
+  assert.equal(s.timing.byPath(c.path)!.state, 'suspect');
+  writeFileSync(s.at('Film.en.srt'), kept);
+  s.store.db.prepare('UPDATE timing_checks SET retry_at = 0').run();
+  await s.checker.soundNext();
+  assert.equal(s.timing.byPath(c.path)!.state, 'bad');
+  // ffmpeg missing says nothing about any file: it does not count as a try.
+  const none = await setup({ ar: late }, async () => Promise.reject(new Unavailable('no ffmpeg'))).look();
+  assert.deepEqual([none.state, none.tries], ['suspect', 0]);
 });
 
 test('Fix moves the times, keeps the words, keeps a copy, and the file then keeps time', async () => {
@@ -225,7 +249,7 @@ test('when none fits, everything is as it was, and the row says so', async () =>
   assert.equal(s.read('Film.ar.srt'), before);
   assert.equal(existsSync(s.at('Film.ar.hi.srt')), false);
   const row = s.timing.byPath(c.path)!;
-  assert.deepEqual([row.state, row.note], ['bad', 'Not fixed: tried 5 other Arabic subtitles, and none fits this video']);
+  assert.deepEqual([row.state, row.note], ['bad', 'Not fixed: tried 5 other Arabic subtitles, and none fits this video. Press Fix again to try others']);
   assert.equal(s.checker.requestFix(c.id), null);
 });
 
@@ -319,9 +343,9 @@ test('a file that a put-back replaces is kept with the copies', async () => {
   s.bazarr.offer('wrong', srt(translated(film(500, 90))));
   await s.fix(c);
   const backups = path.join(s.root, 'backups', 'subfill-timing');
-  const names = readdirSync(path.join(backups, readdirSync(backups)[0]));
+  const names = (readdirSync(backups, { recursive: true }) as string[]).filter((n) => n.endsWith('.srt'));
   assert.equal(names.length, 2);
-  assert.ok(names.some((n) => n.startsWith('replaced-') && n.endsWith('Film.ar.srt')));
+  assert.ok(names.some((n) => /\/replaced-[^/]+\/Film\.ar\.srt$/.test(n)));
 });
 
 test('an Arabic file named like the video is replaced in place, a good .ar.srt beside it untouched', async () => {
@@ -346,7 +370,7 @@ test('an Arabic file named like the video leaves nothing behind when none fits',
 
 test('nothing is fetched while Bazarr would later swap the result for a higher score', async () => {
   const s = setup({ ar: other });
-  s.bazarr.upgrades = true;
+  s.bazarr.settings = { ...s.bazarr.settings, upgradesManual: true };
   s.bazarr.offer('fits', srt(arabic));
   const c = await s.look();
   await s.fix(c);
@@ -444,7 +468,7 @@ test('the loop checks after a library read, runs a pressed Fix, and stops', asyn
   };
   s.checker.libraryRead();
   await until(() => s.timing.counts().bad === 1);
-  assert.equal(s.checker.requestFix(s.timing.next('bad')!.id), null);
+  assert.equal(s.checker.requestFix(s.timing.list(['bad'], 1).checks[0].id), null);
   await until(() => s.timing.counts().ok === 1);
   s.checker.stop();
   await running;
@@ -459,7 +483,7 @@ test('the fixed file keeps its permissions', async () => {
 });
 
 test('subtitles naming the video\'s own cut are tried first, the other cut last', () => {
-  const c = (id: string, score: number, ...releases: string[]): Candidate => ({ id, provider: 'p', hi: false, originalFormat: false, score, releases });
+  const c = (id: string, score: number, ...releases: string[]): Candidate => ({ id, provider: 'p', url: id, hi: false, originalFormat: false, score, releases });
   const all = [c('theatrical', 99, 'Film.2007.Theatrical.1080p'), c('plain', 80, 'Film.2007'), c('unrated', 50, 'Film.2007.UNRATED.BluRay')];
   assert.deepEqual(rank(all, '/m/Film.2007.Extended.mkv').map((x) => x.id), ['unrated', 'plain', 'theatrical']);
   assert.deepEqual(rank(all, '/m/Film.2007.mkv').map((x) => x.id), ['theatrical', 'plain', 'unrated']);
@@ -493,13 +517,16 @@ test('a second subtitle of the video waits for the first fix to settle, then run
   assert.deepEqual([s.timing.byPath(s.c.path)!.state, s.timing.byPath(second.path)!.state], ['bad', 'ok']);
 });
 
-test('a waiting fix ends when its film is deleted, but not when the disk is away', async () => {
+test('a waiting fix ends when its film or whole show is deleted, but not when the disk is away', async () => {
   const s = await waiting();
   await s.checker.fixNext();
-  rmSync(path.dirname(s.dir), { recursive: true });
+  renameSync(s.root, `${s.root}-away`);
+  mkdirSync(s.root);
   await s.checker.settle();
   assert.equal(s.timing.fixes('working', 5).total, 1);
-  mkdirSync(path.dirname(s.dir));
+  rmdirSync(s.root);
+  renameSync(`${s.root}-away`, s.root);
+  rmSync(path.dirname(s.dir), { recursive: true });
   await s.checker.settle();
   assert.equal(s.timing.fixes('working', 5).total, 0);
   assert.equal(s.timing.byPath(s.c.path), undefined);
@@ -526,4 +553,89 @@ test('a damaged copy does not keep the other file from being put back', async ()
   s.bazarr.jobs = async () => [];
   await s.checker.settle();
   assert.equal(s.read('Film.ar.hi.srt'), 'a second Arabic file, which is fine');
+});
+
+test('nothing is fetched while Bazarr may still swap its own recent download, and Fix says until when', async () => {
+  const s = setup({ ar: other });
+  s.bazarr.offer('fits', srt(arabic));
+  const c = await s.look();
+  s.bazarr.automatic = Date.now() - 5 * 86400_000;
+  await s.fix(c);
+  assert.deepEqual(s.bazarr.fetched, []);
+  const day = new Date(Date.now() + 25 * 86400_000).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' });
+  assert.ok(s.timing.byPath(c.path)!.note!.includes(`until ${day}`));
+  s.bazarr.automatic = Date.now() - 31 * 86400_000;
+  await s.fix(c);
+  assert.equal(s.read('Film.ar.srt'), srt(arabic));
+});
+
+test('retiming goes ahead while Bazarr may swap the file, and says so', async () => {
+  const what = async (set: (b: FakeBazarr) => void) => {
+    const s = setup({ ar: late });
+    set(s.bazarr);
+    await s.fix(await s.look());
+    return s.timing.fixes('fixed', 5).fixes[0].what!;
+  };
+  assert.match(await what((b) => (b.automatic = Date.now())), /Bazarr may still replace it .* until/);
+  assert.match(await what((b) => (b.rules = async () => Promise.reject(new Error('down')))), /could not be asked/);
+  assert.equal(await what(() => undefined), 'moved its lines to fit the video');
+});
+
+test('pressing Fix again tries others, not the ones that did not fit', async () => {
+  const s = setup({ ar: other });
+  const c = await s.look();
+  s.bazarr.offer('broken', null);
+  for (let i = 0; i < 5; i++) s.bazarr.offer(`wrong${i}`, srt(translated(film(500, 90 + i))));
+  s.bazarr.offer('fits', srt(arabic));
+  await s.fix(c);
+  assert.deepEqual(s.bazarr.fetched, ['broken', 'wrong0', 'wrong1', 'wrong2', 'wrong3']);
+  assert.match(s.timing.byPath(c.path)!.note!, /Press Fix again to try others/);
+  s.bazarr.fetched = [];
+  await s.fix(c);
+  assert.deepEqual(s.bazarr.fetched, ['wrong4', 'fits']);
+  assert.equal(s.read('Film.ar.srt'), srt(arabic));
+});
+
+test('once every one was tried it says so, until the video file changes', async () => {
+  const s = setup({ ar: other });
+  const c = await s.look();
+  s.bazarr.offer('wrong', srt(translated(film(500, 90))));
+  await s.fix(c);
+  await s.fix(c);
+  assert.deepEqual(s.bazarr.fetched, ['wrong']);
+  assert.match(s.timing.byPath(c.path)!.note!, /all 1 other Arabic subtitles Bazarr finds have been tried/);
+  writeFileSync(s.at('Film.mkv'), 'another video');
+  await s.fix(await s.look());
+  assert.deepEqual(s.bazarr.fetched, ['wrong', 'wrong']);
+});
+
+test('nothing is fetched when Bazarr would save it where it is not looked for', async () => {
+  for (const set of [
+    (b: FakeBazarr) => (b.settings = { ...b.settings, savesElsewhere: true }),
+    (b: FakeBazarr) => (b.found[0].originalFormat = true),
+  ]) {
+    const s = setup({ ar: other });
+    s.bazarr.offer('fits', srt(arabic));
+    set(s.bazarr);
+    const c = await s.look();
+    await s.fix(c);
+    assert.deepEqual(s.bazarr.fetched, []);
+    assert.match(s.timing.byPath(c.path)!.note!, /then press Fix again/);
+  }
+});
+
+test('a file name as long as one can be is fixed, put back and undone like any other', async () => {
+  const name = `${'x'.repeat(255 - '.ar.srt'.length)}.ar.srt`;
+  const s = setup({ ar: other, name });
+  const c = await s.look();
+  s.bazarr.offer('wrong', srt(translated(film(500, 90))), name);
+  await s.fix(c);
+  assert.equal(s.read(name), srt(other));
+  assert.match(s.timing.byPath(c.path)!.note!, /none fits/);
+  const t = setup({ ar: late, name });
+  await t.fix(await t.look());
+  const [fix] = t.timing.fixes('fixed', 5).fixes;
+  assert.ok(fix);
+  assert.equal(await t.checker.undo(fix.id), null);
+  assert.equal(t.read(name), srt(late));
 });

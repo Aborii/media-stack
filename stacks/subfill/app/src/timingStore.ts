@@ -33,6 +33,10 @@ export type Check = {
   // How a fix went, when one was tried and did not work out.
   note: string | null;
   checked_at: number;
+  // When a suspect whose sound could not be read is tried again, and how often
+  // it has been tried.
+  retry_at: number;
+  tries: number;
   // The state Fix was pressed in, to go back to if the fix does not work out.
   was: CheckState | null;
 };
@@ -91,6 +95,8 @@ export class TimingStore {
         found TEXT NOT NULL,
         note TEXT,
         checked_at INTEGER NOT NULL,
+        retry_at INTEGER NOT NULL DEFAULT 0,
+        tries INTEGER NOT NULL DEFAULT 0,
         was TEXT
       );
       CREATE INDEX IF NOT EXISTS timing_checks_state ON timing_checks (state);
@@ -107,17 +113,25 @@ export class TimingStore {
         what TEXT,
         at INTEGER NOT NULL
       );
+      -- Subtitles fetched for a video by "find another" that did not do: "no
+      -- fit", or "failed" to download. For that video file only.
+      CREATE TABLE IF NOT EXISTS timing_tried (
+        video TEXT NOT NULL,
+        ref TEXT NOT NULL,
+        result TEXT NOT NULL,
+        PRIMARY KEY (video, ref)
+      );
       CREATE INDEX IF NOT EXISTS timing_fixes_state ON timing_fixes (state, at);
     `);
   }
 
   // Records a finding, unless the owner's Fix got to the row first.
-  record(c: Omit<Check, 'id' | 'checked_at' | 'was'>): void {
+  record(c: Omit<Check, 'id' | 'checked_at' | 'was' | 'retry_at' | 'tries'>): void {
     this.db
       .prepare(
         `INSERT INTO timing_checks (path, key, title, video_path, english_path, sig, state, found, note, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(path) DO UPDATE SET key = excluded.key, title = excluded.title, video_path = excluded.video_path, english_path = excluded.english_path,
-           sig = excluded.sig, state = excluded.state, found = excluded.found, note = excluded.note, checked_at = excluded.checked_at
+           sig = excluded.sig, state = excluded.state, found = excluded.found, note = excluded.note, checked_at = excluded.checked_at, retry_at = 0, tries = 0
          WHERE timing_checks.state NOT IN ('queued', 'fixing')`,
       )
       .run(c.path, c.key, c.title, c.video_path, c.english_path, c.sig, c.state, JSON.stringify(c.found), c.note, this.now());
@@ -131,9 +145,30 @@ export class TimingStore {
     return toCheck(this.db.prepare('SELECT * FROM timing_checks WHERE path = ?').get(path) as CheckRow | undefined);
   }
 
-  // The next row in a state: the longest waiting.
-  next(state: CheckState): Check | undefined {
-    return toCheck(this.db.prepare('SELECT * FROM timing_checks WHERE state = ? ORDER BY checked_at, id LIMIT 1').get(state) as CheckRow | undefined);
+  // The next suspect to ask the sound about: the longest waiting whose time has
+  // come.
+  nextSuspect(): Check | undefined {
+    return toCheck(
+      this.db.prepare("SELECT * FROM timing_checks WHERE state = 'suspect' AND retry_at <= ? ORDER BY checked_at, id LIMIT 1").get(this.now()) as CheckRow | undefined,
+    );
+  }
+
+  retryLater(id: number, at: number): void {
+    this.db.prepare("UPDATE timing_checks SET retry_at = ?, tries = tries + 1 WHERE id = ? AND state = 'suspect'").run(at, id);
+  }
+
+  // Suspects whose sound could not be read when last tried.
+  unheard(): number {
+    return Number((this.db.prepare("SELECT COUNT(*) AS n FROM timing_checks WHERE state = 'suspect' AND tries > 0").get() as { n: number }).n);
+  }
+
+  tried(video: string): Map<string, string> {
+    const rows = this.db.prepare('SELECT ref, result FROM timing_tried WHERE video = ?').all(video) as { ref: string; result: string }[];
+    return new Map(rows.map((r) => [r.ref, r.result]));
+  }
+
+  recordTried(video: string, ref: string, result: 'no fit' | 'failed'): void {
+    this.db.prepare('INSERT INTO timing_tried (video, ref, result) VALUES (?, ?, ?) ON CONFLICT(video, ref) DO UPDATE SET result = excluded.result').run(video, ref, result);
   }
 
   // The next subtitle to fix: the longest waiting, once no other fix on the same

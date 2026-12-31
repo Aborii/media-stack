@@ -25,7 +25,7 @@ import type { LibraryStore } from './library.ts';
 import { listen, whichFits, type Listen } from './sound.ts';
 import { inMedia } from './subtitles.ts';
 import type { Store } from './store.ts';
-import { assess, NEEDS_ANOTHER, retimed, RETIMED, rewriteTimes, spansOf, type Assessment, type Span } from './timing.ts';
+import { assess, keepsOrder, NEEDS_ANOTHER, retimed, RETIMED, rewriteTimes, spansOf, type Assessment, type Span } from './timing.ts';
 import { FIXABLE, type Check, type Fix, type Kept, type TimingStore } from './timingStore.ts';
 import { MARKER } from './worker.ts';
 
@@ -41,28 +41,27 @@ export type CheckerConfig = {
   jobTimeoutMs?: number;
 };
 
-type Bazarrs = Pick<Bazarr, 'search' | 'download' | 'jobs' | 'rescan' | 'upgradesManual'>;
+type Bazarrs = Pick<Bazarr, 'search' | 'download' | 'jobs' | 'rescan' | 'rules' | 'lastAutomatic'>;
 
 const LARGEST = 5 << 20;
 // A fetched subtitle must fit at least this much of the video, with no more
 // than this many seconds of scenes left without Arabic.
 const FITS_COVERAGE = 0.8;
 const FITS_MISSING = 180;
+const HOUR = 3600_000;
+const DAY = 24 * HOUR;
 
 const hashOf = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const missingFile = (err: unknown) => (err as NodeJS.ErrnoException).code === 'ENOENT';
 
-// Only a folder that is certainly not there counts as gone. The disk being away
-// takes the folders above it too, and that is not the film being deleted.
-async function isThere(dir: string): Promise<boolean> {
+async function isThere(p: string): Promise<boolean> {
   try {
-    await stat(dir);
+    await stat(p);
     return true;
   } catch (err) {
-    if (!missingFile(err)) throw err;
-    await stat(path.dirname(dir));
-    return false;
+    if (missingFile(err)) return false;
+    throw err;
   }
 }
 
@@ -81,7 +80,8 @@ let parts = 0;
 // either all of the old file or all of the new one.
 async function writeWhole(p: string, body: Buffer, mtime?: number): Promise<void> {
   const mode = await stat(p).then((s) => s.mode & 0o777, () => 0o644);
-  const part = `${p}.${++parts}.part`;
+  // A short name of its own: the subtitle's may already be as long as one can be.
+  const part = path.join(path.dirname(p), `.subfill-${++parts}.part`);
   try {
     const f = await open(part, 'w', mode);
     try {
@@ -102,7 +102,10 @@ async function writeWhole(p: string, body: Buffer, mtime?: number): Promise<void
 // a file needs another subtitle as much as one from another cut does.
 export function diagnose(arabic: Span[], english: Span[]): Assessment {
   const found = assess(arabic, english);
-  if (RETIMED.includes(found.kind) && assess(retimed(arabic, found.plan), english).kind !== 'ok') return { ...found, kind: 'mismatch' };
+  if (RETIMED.includes(found.kind)) {
+    const moved = retimed(arabic, found.plan);
+    if (!keepsOrder(arabic, moved) || assess(moved, english).kind !== 'ok') return { ...found, kind: 'mismatch' };
+  }
   return found;
 }
 
@@ -123,6 +126,11 @@ export function rank(candidates: Candidate[], video: string): Candidate[] {
   };
   return [...candidates].sort((a, b) => weight(b) - weight(a) || b.score - a.score);
 }
+
+// The same subtitle from one search to the next.
+const refOf = (c: Candidate) => [c.provider, c.url, ...c.releases].join('|');
+
+const dayOf = (ms: number) => new Date(ms).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' });
 
 // Most of its letters are Arabic: a provider now and then files another
 // language under it.
@@ -232,21 +240,21 @@ export class Checker {
   // Asks the sound about one suspect. False when there is none, or the sound
   // cannot be read on this machine at all.
   async soundNext(): Promise<boolean> {
-    const c = this.timing.next('suspect');
+    const c = this.timing.nextSuspect();
     if (!c) return false;
-    let state: 'bad' | 'unsure' | 'english_off' = 'unsure';
-    let note: string | null = null;
     try {
       const r = await whichFits(c.video_path, await this.spans(c.path), await this.spans(c.english_path), this.hear);
-      state = r.verdict === 'english' ? 'bad' : r.verdict === 'arabic' ? 'english_off' : 'unsure';
+      this.timing.move(c.id, ['suspect'], r.verdict === 'english' ? 'bad' : r.verdict === 'arabic' ? 'english_off' : 'unsure', null);
     } catch (err) {
       if (err instanceof Unavailable) {
         console.error('timing check:', err.message);
         return false;
       }
-      note = missingFile(err) ? 'a file went away while it was being checked' : (err as Error).message;
+      // Not an answer: it says nothing about which subtitle is wrong. The disk
+      // may be away for a moment, so soon a few times, then once a day.
+      this.timing.retryLater(c.id, Date.now() + (c.tries < 3 ? HOUR : DAY));
+      console.error(`timing check: ${path.basename(c.path)}: ${(err as Error).message}; trying again later`);
     }
-    this.timing.move(c.id, ['suspect'], state, note);
     return true;
   }
 
@@ -311,7 +319,7 @@ export class Checker {
       let what: string;
       if (RETIMED.includes(found.kind)) {
         body = Buffer.from(rewriteTimes(before.toString('latin1'), retimed(arabic, found.plan)), 'latin1');
-        what = 'moved its lines to fit the video';
+        what = `moved its lines to fit the video${await this.mayBeReplaced(c)}`;
       } else if (NEEDS_ANOTHER.includes(found.kind)) {
         ({ body, what } = await this.another(c, fix, kept, english));
       } else {
@@ -375,7 +383,12 @@ export class Checker {
   // be a subtitle that arrived meanwhile.
   private async putBack(fix: Fix, kept: Kept[]): Promise<void> {
     if (!kept.length) return;
-    const aside = (p: string) => path.join(this.folderOf(fix), `replaced-${Date.now()}-${++parts}-${path.basename(p)}`);
+    // Under its own full name, in a folder of its own.
+    const aside = async (p: string) => {
+      const folder = path.join(this.folderOf(fix), `replaced-${Date.now()}-${++parts}`);
+      await mkdir(folder, { recursive: true });
+      return path.join(folder, path.basename(p));
+    };
     let damaged: Damaged | null = null;
     for (const k of kept) {
       const now = await readOrNull(k.path);
@@ -385,11 +398,11 @@ export class Checker {
         damaged = new Damaged(`the backup of ${path.basename(k.path)} is damaged, so it was left as it is`);
         continue;
       }
-      if (now) await writeWhole(aside(k.path), now);
+      if (now) await writeWhole(await aside(k.path), now);
       await writeWhole(k.path, body, k.mtime);
     }
     for (const extra of await this.arabicBeside(fix.path, fix.video_path)) {
-      if (!kept.some((k) => k.path === extra)) await rename(extra, aside(extra));
+      if (!kept.some((k) => k.path === extra)) await rename(extra, await aside(extra));
     }
     if (damaged) throw damaged;
   }
@@ -404,7 +417,10 @@ export class Checker {
         this.store.log(fix.key, `the timing fix did not finish: ${why}`);
       };
       try {
-        if (!(await isThere(path.dirname(fix.path)))) {
+        // The film or its whole show was deleted. The copies are on the same
+        // disk: without them too, the disk is away, and that is not the same.
+        if (fix.kept.length && !(await isThere(path.dirname(fix.path)))) {
+          if (!(await isThere(fix.kept[0].backup))) continue;
           end('the video is gone');
           this.timing.forget(fix.path);
           continue;
@@ -443,13 +459,19 @@ export class Checker {
   // the one that fits is returned for the caller to write.
   private async another(c: Check, fix: Fix, kept: Kept[], english: Span[]): Promise<{ body: Buffer; what: string }> {
     const target = targetOf(c, this.library);
-    // Each try goes into Bazarr's history with its score, and with this on
-    // Bazarr would later swap what fits for one that scored higher and did not.
-    if (await this.bazarr.upgradesManual()) {
-      throw new Error('Bazarr would later replace the new subtitle with one that does not fit. In Bazarr, turn off Settings > Subtitles > "Upgrade Manually Downloaded or Translated Subtitles", then press Fix again');
+    await this.refuseIfSwapped(target);
+    const found = await this.bazarr.search(target, this.cfg.target);
+    if (!found.length) throw new Error('no other Arabic subtitle was found for it');
+    if (found.some((x) => x.originalFormat)) {
+      throw new Error("Bazarr's language profile keeps subtitles in their original format, which may not be .srt. Turn that off in Bazarr, then press Fix again");
     }
-    const candidates = rank(await this.bazarr.search(target, this.cfg.target), c.video_path).slice(0, this.cfg.maxTries);
-    if (!candidates.length) throw new Error('no other Arabic subtitle was found for it');
+    // What an earlier press found not to fit is not fetched again for the same
+    // video file, and what failed to download comes last.
+    const video = `${c.video_path}|${await this.sign(c.video_path)}`;
+    const before = this.timing.tried(video);
+    const fresh = rank(found, c.video_path).filter((x) => before.get(refOf(x)) !== 'no fit');
+    const candidates = [...fresh.filter((x) => !before.has(refOf(x))), ...fresh.filter((x) => before.has(refOf(x)))].slice(0, this.cfg.maxTries);
+    if (!candidates.length) throw new Error(`all ${found.length} other Arabic subtitles Bazarr finds have been tried, and none fits this video`);
     let tried = 0;
     try {
       for (const candidate of candidates) {
@@ -457,16 +479,53 @@ export class Checker {
         this.timing.markSent(fix.id);
         const got = await this.fetch(target, candidate, c, kept);
         await this.putBack(fix, kept);
-        if (!got) continue;
+        if (!got) {
+          this.timing.recordTried(video, refOf(candidate), 'failed');
+          continue;
+        }
         tried++;
         const body = fitted(got, english);
-        if (body) return { body, what: `replaced it with another subtitle from ${candidate.provider} that fits` };
+        if (!body) this.timing.recordTried(video, refOf(candidate), 'no fit');
+        else return { body, what: `replaced it with another subtitle from ${candidate.provider} that fits` };
       }
     } finally {
       // Bazarr listed the files it wrote; they are gone from there again.
       await this.bazarr.rescan(target).catch(() => undefined);
     }
-    throw new Error(tried ? `tried ${tried} other Arabic subtitle${tried === 1 ? '' : 's'}, and none fits this video` : 'none of the other Arabic subtitles could be downloaded');
+    throw new Error(tried ? `tried ${tried} other Arabic subtitle${tried === 1 ? '' : 's'}, and none fits this video${fresh.length > candidates.length ? '. Press Fix again to try others' : ''}` : 'none of the other Arabic subtitles could be downloaded');
+  }
+
+  // The day until which Bazarr may still swap what it downloaded by itself for a
+  // higher scored one; null when it will not.
+  private async swapsUntil(target: Target, days: number): Promise<number | null> {
+    const at = days ? await this.bazarr.lastAutomatic(target, this.cfg.target) : null;
+    return at !== null && at + days * DAY > Date.now() ? at + days * DAY : null;
+  }
+
+  // Nothing is fetched while Bazarr would later put one that does not fit in the
+  // place of the one that does: it goes by score, and the ones tried and turned
+  // down are often the higher scored.
+  private async refuseIfSwapped(target: Target): Promise<void> {
+    const rules = await this.bazarr.rules();
+    if (rules.savesElsewhere) throw new Error('Bazarr saves subtitles in another folder or without the language in their name, so what it fetches could not be found again. Change that in Bazarr\'s Settings > Subtitles, then press Fix again');
+    if (rules.upgradesManual) {
+      throw new Error('Bazarr would later replace the new subtitle with one that does not fit. In Bazarr, turn off Settings > Subtitles > "Upgrade Manually Downloaded or Translated Subtitles", then press Fix again');
+    }
+    const until = await this.swapsUntil(target, rules.upgradeDays);
+    if (until) throw new Error(`Bazarr downloaded the Arabic for this itself and may still replace it with a higher scored one until ${dayOf(until)}, whether it fits or not. Press Fix again after that`);
+  }
+
+  // The same for a retimed file, which is worth having all the same: said, not
+  // refused. A file Bazarr puts there instead is checked like any new one.
+  private async mayBeReplaced(c: Check): Promise<string> {
+    try {
+      const { upgradeDays } = await this.bazarr.rules();
+      const until = await this.swapsUntil(targetOf(c, this.library), upgradeDays);
+      return until ? `. Bazarr may still replace it with a higher scored one until ${dayOf(until)}` : '';
+    } catch (err) {
+      console.error(`timing fix: ${(err as Error).message}`);
+      return '. Bazarr could not be asked whether it may replace it later';
+    }
   }
 
   // One download, waited out: Bazarr runs it as a job, and may then start
@@ -578,7 +637,7 @@ export function fitted(body: Buffer, english: Span[]): Buffer | null {
   if (good(found)) return body;
   if (!RETIMED.includes(found.kind)) return null;
   const moved = retimed(arabic, found.plan);
-  return good(assess(moved, english)) ? Buffer.from(rewriteTimes(text, moved), 'latin1') : null;
+  return keepsOrder(arabic, moved) && good(assess(moved, english)) ? Buffer.from(rewriteTimes(text, moved), 'latin1') : null;
 }
 
 function targetOf(c: Check, library: LibraryStore): Target {

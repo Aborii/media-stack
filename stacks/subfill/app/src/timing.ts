@@ -90,8 +90,7 @@ function stamp(t: number): string {
   return `${p(Math.floor(ms / 3600_000))}:${p(Math.floor(ms / 60_000) % 60)}:${p(Math.floor(ms / 1000) % 60)},${p(ms % 1000, 3)}`;
 }
 
-// The times as the plan leaves them. A line never starts before zero or before
-// the line above it did, unless it already was out of order, and one that ran
+// The times as the plan leaves them. A line never starts before zero, and one that ran
 // up against the next still does not run into it where two pieces meet.
 export function retimed(spans: Span[], plan: Plan): Span[] {
   let k = 0;
@@ -100,15 +99,23 @@ export function retimed(spans: Span[], plan: Plan): Span[] {
     const move = (t: number) => Math.max(0, t * plan.scale + plan.pieces[k].offset);
     return { start: move(s.start), end: Math.max(move(s.end), move(s.start) + 0.001) };
   });
-  for (const p of plan.pieces.slice(1)) {
-    const prev = out[p.from - 1];
-    const next = out[p.from];
-    if (!prev || !next || spans[p.from].start < spans[p.from - 1].start) continue;
-    if (next.start < prev.start) next.start = prev.start + 0.001;
-    if (next.end <= next.start) next.end = next.start + 0.001;
-    if (prev.end > next.start && spans[p.from - 1].end <= spans[p.from].start) prev.end = Math.max(prev.start + 0.001, next.start);
+  for (const { from } of plan.pieces.slice(1)) {
+    const next = out[from];
+    if (!next || !from) continue;
+    // Lines that would now start after the piece that follows them (a typed-out
+    // credit at the join, mostly) are held at its start.
+    for (let i = from - 1; i >= 0 && out[i].start > next.start && spans[i].start <= spans[i + 1].start; i--) {
+      out[i] = { start: next.start, end: next.start + Math.max(0.001, spans[i].end - spans[i].start) };
+    }
+    const prev = out[from - 1];
+    if (prev.end > next.start && spans[from - 1].end <= spans[from].start) prev.end = Math.max(prev.start + 0.001, next.start);
   }
   return out;
+}
+
+// Whether every line still starts no earlier than the one it followed before.
+export function keepsOrder(before: Span[], after: Span[]): boolean {
+  return after.every((s, i) => !i || before[i].start < before[i - 1].start || s.start >= after[i - 1].start - 1e-6);
 }
 
 // The file with new times and every other byte as it was. `text` is the file

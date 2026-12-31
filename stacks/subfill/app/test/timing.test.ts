@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { agreement, assess, missingScenes, retimed, rewriteTimes, spansOf, type Kind, type Span } from '../src/timing.ts';
+import { agreement, assess, keepsOrder, missingScenes, retimed, rewriteTimes, spansOf, type Kind, type Span } from '../src/timing.ts';
 import { film, move, srt, translated } from './subs.ts';
 
 const english = film(700);
@@ -97,7 +97,7 @@ test('lines never land before zero, out of order, or on top of the next at a joi
   assert.ok(out[0].end > out[0].start);
   assert.ok(out[1].end <= out[2].start && out[1].start < out[2].start);
   const crossed = retimed(spans, { scale: 1, pieces: [{ from: 0, offset: 0 }, { from: 2, offset: -20 }] });
-  assert.ok(crossed[2].start > crossed[1].start && crossed[2].end > crossed[2].start && crossed[1].end > crossed[1].start);
+  assert.ok(crossed[2].start >= crossed[1].start && crossed[2].end > crossed[2].start && crossed[1].end > crossed[1].start);
 });
 
 test('a credit typed out letter by letter does not make a good file look off', () => {
@@ -149,4 +149,27 @@ test('the last tenth of a long film being far off is not called fine', () => {
 test('Arabic lines where the English has none do not count against the file', () => {
   const quiet = english.filter((s) => s.start < english[200].start || s.start > english[330].start);
   assert.equal(assess(arabic, quiet).kind, 'ok');
+});
+
+test('a typed-out credit right where the gap changes stays in order', () => {
+  for (let seed = 1; seed <= 30; seed++) {
+    const e = film(700, seed);
+    const a = translated(e, seed + 50);
+    const at = a.findIndex((s, i) => i > 300 && a[i + 1].start - s.end > 4);
+    // After the join the file is 12 s late; the credit sits in the join.
+    const broken = a.map((s, i) => (i > at ? { start: s.start + 12, end: s.end + 12 } : s));
+    const credit: Span[] = Array.from({ length: 100 }, (_, i) => ({ start: a[at].end + 0.1 + i * 0.12, end: a[at].end + 0.2 + i * 0.12 }));
+    const file = [...broken, ...credit].sort((x, y) => x.start - y.start);
+    const found = assess(file, e);
+    const out = retimed(file, found.plan);
+    assert.equal(found.kind, 'steps', `film ${seed}`);
+    assert.ok(keepsOrder(file, out), `film ${seed}`);
+    assert.ok(out.every((s) => s.end > s.start && s.start >= 0));
+  }
+});
+
+test('keepsOrder sees a line carried back, and forgives a file that was never in order', () => {
+  const at = (...t: number[]) => t.map((start) => ({ start, end: start + 1 }));
+  assert.equal(keepsOrder(at(1, 2, 3), at(1, 5, 4)), false);
+  assert.equal(keepsOrder(at(1, 5, 4), at(2, 6, 5)), true);
 });

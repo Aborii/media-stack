@@ -92,12 +92,14 @@ export function renderTimingBody(v: View, back: string): string {
     })
     .join('');
   const totals = v.timing.totals();
+  const unheard = v.timing.unheard();
   const partial = v.timing.partial(PARTIAL);
   const n = (x: number) => x.toLocaleString('en');
   const state = [
     totals ? `${n(counts.ok - partial)} keep time` : '',
     partial ? `${n(partial)} keep time but leave more than ${PARTIAL / 60} minutes of scenes without Arabic` : '',
     counts.suspect ? `${n(counts.suspect)} look off and wait for the sound check` : '',
+    unheard ? `the sound of ${n(unheard)} of them could not be read and is tried again later` : '',
     counts.short ? `${n(counts.short)} have too few lines to tell` : '',
     totals?.unchecked ? `${n(totals.unchecked)} of ${n(totals.arabic)} could not be checked: no English subtitle file beside them` : '',
   ].filter(Boolean);
