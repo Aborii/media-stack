@@ -468,6 +468,10 @@ health complaining — 256 collections and one import list also needed changing.
 - Prowlarr Server field: **`http://gluetun:9696`**, again because it has no name
   of its own.
 - FlareSolverr is at `http://localhost:8191` *from Prowlarr* — same namespace.
+- Byparr is at `http://localhost:8291`. Add it as a second proxy of type
+  **FlareSolverr**, with its own `byparr` tag, on 1337x, Uindex and
+  TorrentDownload. FlareSolverr stopped getting past their Cloudflare check in
+  December 2026. Give an indexer one of the two tags, not both.
 - The proxy only applies to indexers carrying its **tag**. An untagged indexer
   behind Cloudflare fails while every other one passes, which looks like that
   indexer being down.
