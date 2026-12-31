@@ -340,6 +340,42 @@ services:
       gluetun:
         condition: service_healthy
 
+  # A second solver, for the indexers FlareSolverr cannot open. Since December
+  # 2026 it no longer gets through Cloudflare's checkbox
+  # (FlareSolverr/FlareSolverr#1835). FlareSolverr stays because Coming Manager
+  # uses it, at gluetun:8191.
+  byparr:
+    image: ghcr.io/thephaseless/byparr:latest
+    container_name: byparr
+    restart: unless-stopped
+    environment:
+      # Not its default 8191: FlareSolverr has that port in this namespace.
+      # Not published either, only Prowlarr uses it, at localhost:8291.
+      - PORT=8291
+      # Two solves at once reached 2.5 GB. Further ones wait their turn.
+      - MAX_CONCURRENT_BROWSERS=2
+      - TZ=${TIMEZONE:?err}
+    shm_size: "1gb"
+
+    # The image's own check opens a real page in a browser each time. The port
+    # only opens once Byparr is ready, so asking for a light page is enough.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf -o /dev/null http://127.0.0.1:$$PORT/docs"]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+
+    # A leak kills a solve here instead of making the host swap.
+    mem_limit: ${BYPARR_MEM_LIMIT:-4g}
+    memswap_limit: ${BYPARR_MEM_LIMIT:-4g}
+
+    network_mode: "service:gluetun"
+
+    depends_on:
+      gluetun:
+        condition: service_healthy
+
 networks:
   mediastack:
     name: mediastack

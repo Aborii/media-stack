@@ -52,6 +52,7 @@ docker compose down
 | | qbittorrent | 8200 | inside the tunnel |
 | | prowlarr | 9696 | inside the tunnel |
 | | flaresolverr | 8191 | inside the tunnel |
+| | byparr | - | inside the tunnel, not published; gets Prowlarr past Cloudflare where FlareSolverr can't |
 | **Automation** | sonarr | 8989 | TV |
 | | radarr | 7878 | films |
 | | bazarr | 6767 | subtitles |
@@ -107,7 +108,7 @@ Only the acquisition services are tunnelled:
 ```
           ┌── ProtonVPN ──┐
           │                │
-     [ gluetun ] ← qbittorrent, prowlarr, flaresolverr
+     [ gluetun ] ← qbittorrent, prowlarr, flaresolverr, byparr
           │
   ════════╪════════ mediastack bridge ════════
           │
@@ -115,11 +116,11 @@ Only the acquisition services are tunnelled:
 ```
 
 qBittorrent is tunnelled because BitTorrent announces your IP to every peer in
-the swarm. Prowlarr and FlareSolverr because some indexers are geo-blocked.
-Nothing else benefits, and routing a media server through another country only
-makes streaming slower.
+the swarm. Prowlarr, FlareSolverr and Byparr because some indexers are
+geo-blocked. Nothing else benefits, and routing a media server through another
+country only makes streaming slower.
 
-Those three share gluetun's network namespace, so **they have no hostnames of
+Those four share gluetun's network namespace, so **they have no hostnames of
 their own**. Two addresses that are easy to get wrong:
 
 | From | To | Use |
@@ -127,8 +128,9 @@ their own**. Two addresses that are easy to get wrong:
 | Sonarr, Radarr | qBittorrent | `gluetun:8200` — not `qbittorrent:8200` |
 | Sonarr, Radarr | Prowlarr | `gluetun:9696` |
 | Prowlarr | FlareSolverr | `http://localhost:8191` — same namespace |
+| Prowlarr | Byparr | `http://localhost:8291` — same namespace |
 
-If the tunnel drops, those three lose all connectivity rather than falling back
+If the tunnel drops, those four lose all connectivity rather than falling back
 to the real connection. That is the kill switch working.
 
 ## Storage

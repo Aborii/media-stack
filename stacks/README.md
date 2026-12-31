@@ -5,7 +5,7 @@ Dockge at `:5001` or by `docker compose` from inside the directory.
 
 | Stack | Contains |
 |---|---|
-| `vpn` | gluetun, qbittorrent, prowlarr, flaresolverr |
+| `vpn` | gluetun, qbittorrent, prowlarr, flaresolverr, byparr |
 | `arr` | sonarr, radarr, bazarr |
 | `subfill` | subfill and its sign-in page: translates subtitles to Arabic when Bazarr finds none, on the `ollama` stack's CPU model and on the PC's GPU when it is awake - see its compose header |
 | `ollama` | the local model server, CPU only: embeddings, and subfill's translation model |
@@ -30,10 +30,10 @@ Dockge at `:5001` or by `docker compose` from inside the directory.
 
 ## Three things that are load-bearing
 
-**The `vpn` four cannot be separated.** `network_mode: service:gluetun` only
+**The `vpn` stack cannot be split up.** `network_mode: service:gluetun` only
 resolves within one Compose project. Split them and it degrades to
 `container:gluetun`, which creates no startup ordering and silently kills
-networking in all three whenever gluetun restarts.
+networking in all the others whenever gluetun restarts.
 
 **`mediastack` is created outside every stack**, so no single stack owns it and
 bringing one down cannot take the others' networking with it:
@@ -69,3 +69,4 @@ hostname on the bridge. From other stacks they are reached at:
 | qBittorrent | `gluetun:8200` |
 | Prowlarr | `gluetun:9696` |
 | FlareSolverr, from Prowlarr | `http://localhost:8191` |
+| Byparr, from Prowlarr | `http://localhost:8291` |
