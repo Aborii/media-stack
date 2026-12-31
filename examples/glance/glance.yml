@@ -174,9 +174,9 @@ pages:
 
           # Homepage's two process tiles, ten rows each. Glances ignores a
           # limit in the query string and hands over every process, so the
-          # cut is made here. Two instances, because the sort order is a
-          # launch flag of the instance serving it - see stacks/monitoring/
-          # compose.yaml. Read the memory figure knowing qBittorrent's RSS is
+          # sort and the cut are made here. They read two instances, but
+          # either would do: the second one exists for the web page, see
+          # stacks/monitoring/compose.yaml. Read the memory figure knowing qBittorrent's RSS is
           # mostly page cache, as that file explains.
           - type: custom-api
             title: Top 10 by CPU
