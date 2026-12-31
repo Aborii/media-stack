@@ -85,13 +85,16 @@ services:
 
   karakeep-meilisearch:
     container_name: karakeep-meilisearch
-    # Pinned to the version Karakeep's own compose file uses. Meilisearch
-    # cannot open an index written by a different minor version, so it moves
-    # only when Karakeep's file moves.
-    image: getmeili/meilisearch:v1.41.0
+    # Pinned to the version Karakeep's own compose file uses, and moved only
+    # when that file moves. Meilisearch cannot open an index written by an older
+    # version until it has converted it: MEILI_UPGRADE_DB below does that on the
+    # first start of a new version. There is no converting back. To go back,
+    # empty the folder and reindex.
+    image: getmeili/meilisearch:v1.55.0
     restart: unless-stopped
     environment:
       MEILI_NO_ANALYTICS: 'true'
+      MEILI_UPGRADE_DB: 'true'
       MEILI_MASTER_KEY: ${KARAKEEP_MEILI_MASTER_KEY:?err}
     volumes:
       # Rebuilt from the database by Admin → Background jobs → Reindex, so
