@@ -37,10 +37,10 @@
 #   tray.ps1 -Status    prints the state and the mini's last requests, then exits
 param(
   [string]$Base = 'I:\AI\ollama',
-  [string]$Url = 'http://10.10.10.1:11434',
+  [string]$Url = 'http://100.72.210.100:11434',
   # The second Ollama, subfill's (run-ollama.ps1 -Name subtitles).
-  [string]$SubtitlesUrl = 'http://10.10.10.1:11435',
-  [string]$MiniAddress = '10.10.10.3',
+  [string]$SubtitlesUrl = 'http://100.72.210.100:11435',
+  [string]$MiniAddress = '100.127.22.0',
   # KoboldCpp's port (storychat-server's KOBOLD_PORT): listening means the
   # chat model is loaded.
   [int]$ChatPort = 5001,

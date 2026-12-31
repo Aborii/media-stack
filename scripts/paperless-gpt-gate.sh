@@ -21,7 +21,7 @@ set -uo pipefail
 ENV_FILE=${ENV_FILE:-/home/aborii/media-stack/docker-compose.env}
 setting() { grep -s "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2-; }
 BASE=$(setting PAPERLESS_GPT_OLLAMA_URL)
-URL=${OLLAMA_URL:-${BASE:-http://10.10.10.1:11434}/api/tags}
+URL=${OLLAMA_URL:-${BASE:-http://100.72.210.100:11434}/api/tags}
 VISION=$(setting PAPERLESS_GPT_VISION_MODEL)
 LLM=$(setting PAPERLESS_GPT_LLM_MODEL)
 MODELS=("${VISION:-qwen2.5vl:7b}" "${LLM:-qwen2.5:14b}")

@@ -8,10 +8,13 @@ seconds what the mini's CPU takes minutes for:
 | paperless | `ollama` | 11434 | paperless-gpt (`stacks/paperless`): reading and naming documents | `qwen2.5vl:7b`, `qwen2.5:14b` |
 | subtitles | `ollama-subtitles` | 11435 | subfill (`stacks/subfill`): translating subtitles to Arabic | `translategemma:12b` |
 
-The mini reaches them over the direct cable at `http://10.10.10.1:11434` and
-`:11435`. Each listens on that address only, and the firewall lets in the mini
-(`10.10.10.3`) and nothing else. Ollama has no sign-in, so those rules are its
-only lock.
+The mini reaches them at `http://100.72.210.100:11434` and `:11435`, the PC's
+Tailscale address. At home that traffic goes straight over the house's own
+network. Tailscale is used for its addresses, which stay the same when the
+router hands out new ones or the mini moves between Wi-Fi and Ethernet. Each
+Ollama listens on that address only, and the firewall lets in the mini
+(`100.127.22.0`) and nothing else. Ollama has no sign-in, so those rules are its
+only lock. If Tailscale starts after them, they try again every 30 s.
 
 Both come from the same `run-ollama.ps1` (`-Name subtitles` for the second),
 and share the download, the models folder and the pause. Each has its own
@@ -116,7 +119,8 @@ each last got work:
 window listing that Ollama's requests, newest first, refreshed every 5 s:
 - each line has its time, how long it took and whether it worked;
 - tick the box to include the check-ins;
-- if the mini has not checked in for a while, the cable or the mini is down.
+- if the mini has not checked in for a while, the network, Tailscale or the mini
+  is down.
 
 The icon starts at sign-in from the Startup folder. "Hide this icon" only
 closes the icon; the AI keeps running. Windows may tuck a new icon under the

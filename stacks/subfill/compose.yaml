@@ -31,8 +31,8 @@
 # Two nodes share one queue, newest videos first:
 #   mini  the ollama stack on this CPU: about 45-60 minutes an episode, always
 #         on. ACTIVE_HOURS limits when it may start one; empty is any hour.
-#   pc    a second Ollama on the PC's GPU, just for subtitles, over the direct
-#         cable: a few minutes an episode, whenever the PC is awake and that
+#   pc    a second Ollama on the PC's GPU, just for subtitles, over the home
+#         network: a few minutes an episode, whenever the PC is awake and that
 #         Ollama answers. It is not part of pc/ollama yet (its own change, with
 #         the tray's switches); until it is installed, leave
 #         SUBFILL_PC_OLLAMA_URL empty, which means no PC node.
@@ -105,7 +105,7 @@
 #      POWER_CLIENT_APPS in ~/pc-power-client/.env, restart it, and put the same
 #      token in SUBFILL_POWER_CLIENT_TOKEN. For the Turn on button, also
 #      subfill:on in POWER_CLIENT_ALLOW: it may turn the PC on, never off.
-#  10. SUBFILL_PC_OLLAMA_URL=http://10.10.10.1:11435, and SUBFILL_API_TOKEN
+#  10. SUBFILL_PC_OLLAMA_URL=http://100.72.210.100:11435, and SUBFILL_API_TOKEN
 #      (openssl rand -hex 32) for Malak, then docker compose up -d.
 # ─────────────────────────────────────────────────────────────────────────────
 name: subfill

@@ -15,7 +15,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$
 foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
   if ($fn.Name -in 'Test-ModelThere', 'Install-OllamaZip') { . ([scriptblock]::Create($fn.Extent.Text)) }
 }
-$Listen = '10.10.10.1:11434'
+$Listen = '100.72.210.100:11434'
 
 Describe 'Test-ModelThere' {
   Context 'Ollama knows the model' {
@@ -23,7 +23,7 @@ Describe 'Test-ModelThere' {
     It 'says it is there, asking the paperless Ollama about that model' {
       Test-ModelThere 'translategemma:12b' | Should Be $true
       Assert-MockCalled Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
-        $Uri -eq 'http://10.10.10.1:11434/api/show' -and $Method -eq 'Post' -and $Body -match '"translategemma:12b"'
+        $Uri -eq 'http://100.72.210.100:11434/api/show' -and $Method -eq 'Post' -and $Body -match '"translategemma:12b"'
       }
     }
   }

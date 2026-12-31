@@ -14,7 +14,7 @@
 #       "ollama"            paperless, port 11434
 #       "ollama-subtitles"  subtitles, port 11435; stopped while paperless has
 #                           a model loaded (run-ollama.ps1 -YieldPort)
-#  3. Lets the mini (10.10.10.3) reach those two ports, and nothing else.
+#  3. Lets the mini (100.127.22.0) reach those two ports, and nothing else.
 #  4. Adds "Pause AI" and "Resume AI" to the Start menu and the desktop, and
 #     the tray icon (tray.ps1) to the Startup folder, starting it now.
 #  5. Starts both and pulls the models: paperless-gpt's two, and subfill's
@@ -22,9 +22,9 @@
 param(
   [string]$Version = 'v0.40.13',
   [string]$Base = 'I:\AI\ollama',
-  [string]$Listen = '10.10.10.1:11434',
-  [string]$SubtitlesListen = '10.10.10.1:11435',
-  [string]$MiniAddress = '10.10.10.3',
+  [string]$Listen = '100.72.210.100:11434',
+  [string]$SubtitlesListen = '100.72.210.100:11435',
+  [string]$MiniAddress = '100.127.22.0',
   [string[]]$Models = @('qwen2.5vl:7b', 'qwen2.5:14b'),
   [string[]]$SubtitleModels = @('translategemma:12b')
 )
@@ -158,7 +158,7 @@ do {
   try { $up = (Invoke-WebRequest -Uri "http://$Listen/api/version" -UseBasicParsing -TimeoutSec 3).StatusCode -eq 200 } catch { $up = $false }
 } until ($up -or (Get-Date) -gt $deadline)
 if (-not $up) {
-  Write-Host "Not done: Ollama is not answering on $Listen, so no models were downloaded. Is it paused, or the cable out? Log: $Base\run-ollama.log" -ForegroundColor Red
+  Write-Host "Not done: Ollama is not answering on $Listen, so no models were downloaded. Is it paused, or Tailscale off? Log: $Base\run-ollama.log" -ForegroundColor Red
   exit 1
 }
 # Pulled through the paperless Ollama; the subtitles one reads the same
