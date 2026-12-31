@@ -7,6 +7,8 @@ import { ago, button, esc, page, pageHeader } from './layout.ts';
 import type { View } from './view.ts';
 
 const SHOWN = 300;
+// Seconds of scenes without Arabic worth mentioning in a file that keeps time.
+const PARTIAL = 300;
 
 const FILTERS = {
   '': ['Out of sync', ['bad', 'queued', 'fixing']],
@@ -90,9 +92,11 @@ export function renderTimingBody(v: View, back: string): string {
     })
     .join('');
   const totals = v.timing.totals();
+  const partial = v.timing.partial(PARTIAL);
   const n = (x: number) => x.toLocaleString('en');
   const state = [
-    totals ? `${n(counts.ok)} keep time` : '',
+    totals ? `${n(counts.ok - partial)} keep time` : '',
+    partial ? `${n(partial)} keep time but leave more than ${PARTIAL / 60} minutes of scenes without Arabic` : '',
     counts.suspect ? `${n(counts.suspect)} look off and wait for the sound check` : '',
     counts.short ? `${n(counts.short)} have too few lines to tell` : '',
     totals?.unchecked ? `${n(totals.unchecked)} of ${n(totals.arabic)} could not be checked: no English subtitle file beside them` : '',

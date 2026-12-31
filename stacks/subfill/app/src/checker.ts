@@ -11,7 +11,10 @@
 //     under backups/subfill-timing in the media folder, and never deleted;
 //   - retiming changes the times and no other byte;
 //   - what comes out must pass the same check, or nothing is changed;
-//   - a fix cut off by a restart is put back at the next start;
+//   - a fix that does not work out, or is cut off, is put back; when Bazarr was
+//     asked for another subtitle, again once its jobs are done, because they
+//     write beside the video whenever they get to it;
+//   - a file a put-back replaces is moved in with the copies, never lost;
 //   - Undo puts the copy back, unless the file has changed since.
 import { createHash } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rename, stat, unlink, utimes } from 'node:fs/promises';
@@ -38,7 +41,7 @@ export type CheckerConfig = {
   jobTimeoutMs?: number;
 };
 
-type Bazarrs = Pick<Bazarr, 'search' | 'download' | 'jobs' | 'rescan'>;
+type Bazarrs = Pick<Bazarr, 'search' | 'download' | 'jobs' | 'rescan' | 'upgradesManual'>;
 
 const LARGEST = 5 << 20;
 // A fetched subtitle must fit at least this much of the video, with no more
@@ -59,11 +62,13 @@ async function readOrNull(p: string): Promise<Buffer | null> {
   }
 }
 
+let parts = 0;
+
 // Writes through a temporary file on the same disk, so the name always holds
 // either all of the old file or all of the new one.
 async function writeWhole(p: string, body: Buffer, mtime?: number): Promise<void> {
   const mode = await stat(p).then((s) => s.mode & 0o777, () => 0o644);
-  const part = `${p}.part`;
+  const part = `${p}.${++parts}.part`;
   try {
     const f = await open(part, 'w', mode);
     try {
@@ -113,6 +118,9 @@ function isArabic(text: string): boolean {
   return letters > 0 && (text.match(/\p{Script=Arabic}/gu)?.length ?? 0) / letters > 0.5;
 }
 
+// Bazarr may still write beside the video after this.
+class StillBusy extends Error {}
+
 export class Checker {
   private readonly store: Store;
   private readonly timing: TimingStore;
@@ -123,6 +131,7 @@ export class Checker {
   private stopping = false;
   private wake: (() => void) | null = null;
   private poked = false;
+  private undoing: Promise<unknown> = Promise.resolve();
   private due = false;
 
   constructor(opts: { store: Store; timing: TimingStore; library: LibraryStore; bazarr: Bazarrs; config: CheckerConfig; hear?: Listen }) {
@@ -229,6 +238,7 @@ export class Checker {
   requestFix(id: number): string | null {
     const c = this.timing.get(id);
     if (!c) return 'no such subtitle in the timing list';
+    if (c.state !== 'fixing' && this.timing.workingOn(c.video_path)) return 'another fix on this video is still finishing; try again in a few minutes';
     if (!this.timing.move(id, FIXABLE, 'queued', null)) return c.state === 'queued' || c.state === 'fixing' ? 'it is already being fixed' : 'there is nothing to fix there any more';
     this.store.log(c.key, 'you chose: fix the Arabic timing');
     this.poke();
@@ -236,20 +246,31 @@ export class Checker {
   }
 
   async fixNext(): Promise<boolean> {
+    // An Undo pressed first finishes first.
+    for (let u: Promise<unknown> | null = null; u !== this.undoing; ) await (u = this.undoing);
     const c = this.stopping ? undefined : this.timing.next('queued');
     if (!c || !this.timing.move(c.id, ['queued'], 'fixing')) return false;
     try {
       const what = await this.fix(c);
       this.store.log(c.key, `fixed the Arabic timing: ${what}`);
+    } catch (err) {
+      const message = (err as Error).message;
+      this.store.log(c.key, `did not fix the Arabic timing: ${message}`);
+      // One not put back yet keeps its row, so it cannot be fixed again on top.
+      const held = this.timing.workingOn(c.video_path);
+      this.timing.move(c.id, ['fixing'], held ? 'fixing' : (c.was ?? 'bad'), held ? `Not fixed: ${message}. Making sure the original stays in place` : `Not fixed: ${message}`);
+      return true;
+    }
+    try {
       // As it is on disk now, so the next pass need not look again.
       const sig = await this.sign(c.path, c.english_path, c.video_path);
       const found = diagnose(await this.spans(c.path), await this.spans(c.english_path));
+      if (!sig || found.kind !== 'ok') throw new Error('a file changed right after the fix');
       this.timing.move(c.id, ['fixing'], 'ok', null);
-      if (sig) this.timing.record({ ...c, sig, state: 'ok', found, note: null });
-    } catch (err) {
-      const message = (err as Error).message;
-      this.timing.move(c.id, ['fixing'], c.was ?? 'bad', `Not fixed: ${message}`);
-      this.store.log(c.key, `did not fix the Arabic timing: ${message}`);
+      this.timing.record({ ...c, sig, state: 'ok', found, note: null });
+    } catch {
+      this.timing.forget(c.path);
+      this.due = true;
     }
     return true;
   }
@@ -261,6 +282,7 @@ export class Checker {
       this.due = true;
       throw new Error('one of the files changed since it was checked; it will be checked again');
     }
+    if (this.timing.workingOn(c.video_path)) throw new Error('another fix on this video is still finishing');
     const before = await readFile(c.path);
     const english = await this.spans(c.english_path);
     const arabic = spansOf(before.toString('latin1'));
@@ -286,25 +308,29 @@ export class Checker {
       this.timing.endFix(fix.id, 'working', 'fixed', what, hashOf(body));
       return what;
     } catch (err) {
-      // If the original cannot be put back now, the fix stays 'working' and
-      // the next start tries again.
-      await this.putBack(fix, kept);
-      this.timing.endFix(fix.id, 'working', 'failed', (err as Error).message);
+      const message = (err as Error).message;
+      this.timing.setWhat(fix.id, message);
+      // Left 'working' when it cannot be put back now, or Bazarr may still
+      // write: settle() sees to it.
+      try {
+        await this.putBack(fix, kept);
+        if (!(err instanceof StillBusy)) this.timing.endFix(fix.id, 'working', 'failed', message);
+      } catch (problem) {
+        console.error(`timing fix ${fix.id} could not be put back yet: ${(problem as Error).message}`);
+      }
       throw err;
     }
   }
 
   // This file first, then the other Arabic ones beside the same video,
-  // subfill's own left out.
-  private async arabicBeside(p: string): Promise<string[]> {
-    const code = this.cfg.target;
-    const stem = path.basename(p).replace(new RegExp(`\\.${code}(\\.[a-z]+)?\\.srt$`, 'i'), '');
-    const names = await readdir(path.dirname(p));
-    const others = names
-      .filter((n) => n.startsWith(`${stem}.${code}.`) && /^([a-z]+\.)?srt$/i.test(n.slice(stem.length + code.length + 2)) && !n.endsWith(`.${MARKER}.srt`))
-      .map((n) => path.join(path.dirname(p), n))
-      .filter((n) => n !== p);
-    return names.includes(path.basename(p)) ? [p, ...others] : others;
+  // subfill's own left out. They go by the video's name, as Bazarr saves them;
+  // this one may be called something else ("<video>.srt").
+  private async arabicBeside(p: string, video: string): Promise<string[]> {
+    const start = `${path.basename(video, path.extname(video))}.${this.cfg.target}.`;
+    const dir = path.dirname(p);
+    const names = await readdir(dir);
+    const others = names.filter((n) => n.startsWith(start) && /^([a-z]+\.)?srt$/i.test(n.slice(start.length)) && !n.endsWith(`.${MARKER}.srt`) && n !== path.basename(p));
+    return [...(names.includes(path.basename(p)) ? [p] : []), ...others.map((n) => path.join(dir, n))];
   }
 
   private folderOf(fix: Fix): string {
@@ -316,7 +342,7 @@ export class Checker {
     const folder = this.folderOf(fix);
     await mkdir(folder, { recursive: true });
     const kept: Kept[] = [];
-    for (const file of await this.arabicBeside(p)) {
+    for (const file of await this.arabicBeside(p, fix.video_path)) {
       const mtime = Math.round((await stat(file)).mtimeMs);
       const body = await readFile(file);
       const backup = path.join(folder, path.basename(file));
@@ -329,20 +355,54 @@ export class Checker {
     return kept;
   }
 
-  // Leaves the Arabic files beside the video as they were before the fix. One
-  // that was not there is moved in with the copies, not deleted.
+  // Leaves the Arabic files beside the video as they were before the fix.
+  // Whatever is there instead is moved in with the copies, not deleted: it may
+  // be a subtitle that arrived meanwhile.
   private async putBack(fix: Fix, kept: Kept[]): Promise<void> {
     if (!kept.length) return;
+    const aside = (p: string) => path.join(this.folderOf(fix), `replaced-${Date.now()}-${++parts}-${path.basename(p)}`);
     for (const k of kept) {
       const now = await readOrNull(k.path);
       if (now && hashOf(now) === k.hash) continue;
       const body = await readFile(k.backup);
       if (hashOf(body) !== k.hash) throw new Error(`the backup of ${path.basename(k.path)} is damaged`);
+      if (now) await writeWhole(aside(k.path), now);
       await writeWhole(k.path, body, k.mtime);
     }
-    for (const extra of await this.arabicBeside(fix.path)) {
-      if (!kept.some((k) => k.path === extra)) await rename(extra, path.join(this.folderOf(fix), `tried-${Date.now()}-${path.basename(extra)}`));
+    for (const extra of await this.arabicBeside(fix.path, fix.video_path)) {
+      if (!kept.some((k) => k.path === extra)) await rename(extra, aside(extra));
     }
+  }
+
+  // Finishes the fixes that could not be put back for good when they ended, or
+  // were cut off by a restart. Each stays under way until Bazarr is quiet.
+  async settle(): Promise<void> {
+    for (const fix of this.timing.fixes('working', 1000).fixes) {
+      try {
+        if (fix.sent && !(await this.quiet(fix.video_path))) continue;
+        await this.putBack(fix, fix.kept);
+      } catch (err) {
+        console.error(`timing fix ${fix.id} could not be put back yet: ${(err as Error).message}`);
+        continue;
+      }
+      const why = fix.what ?? 'subfill restarted in the middle; press Fix to try again';
+      this.timing.endFix(fix.id, 'working', 'failed', why);
+      this.store.log(fix.key, 'the timing fix did not finish; the original is in place');
+      const row = this.timing.byPath(fix.path);
+      if (row) this.timing.move(row.id, ['fixing'], row.was ?? 'bad', `Not fixed: ${why}`);
+    }
+  }
+
+  // Two looks in a row at Bazarr's jobs with none that may write beside this
+  // video. Not being able to look is not quiet.
+  private async quiet(video: string): Promise<boolean> {
+    const stem = path.basename(video, path.extname(video));
+    for (let look = 0; look < 2; look++) {
+      await sleep(this.cfg.pollMs);
+      const jobs = await this.bazarr.jobs().catch(() => null);
+      if (!jobs || jobs.some((j) => ['pending', 'running'].includes(j.status) && (/manually download/i.test(j.name) || j.name.includes(stem)))) return false;
+    }
+    return true;
   }
 
   // Has Bazarr fetch other Arabic subtitles, best first, until one fits. Bazarr
@@ -350,12 +410,18 @@ export class Checker {
   // the one that fits is returned for the caller to write.
   private async another(c: Check, fix: Fix, kept: Kept[], english: Span[]): Promise<{ body: Buffer; what: string }> {
     const target = targetOf(c, this.library);
+    // Each try goes into Bazarr's history with its score, and with this on
+    // Bazarr would later swap what fits for one that scored higher and did not.
+    if (await this.bazarr.upgradesManual()) {
+      throw new Error('Bazarr would later replace the new subtitle with one that does not fit. In Bazarr, turn off Settings > Subtitles > "Upgrade Manually Downloaded or Translated Subtitles", then press Fix again');
+    }
     const candidates = rank(await this.bazarr.search(target, this.cfg.target), c.video_path).slice(0, this.cfg.maxTries);
     if (!candidates.length) throw new Error('no other Arabic subtitle was found for it');
     let tried = 0;
     try {
       for (const candidate of candidates) {
         if (this.stopping) throw new Error('subfill was stopped');
+        this.timing.markSent(fix.id);
         const got = await this.fetch(target, candidate, c, kept);
         await this.putBack(fix, kept);
         if (!got) continue;
@@ -373,21 +439,15 @@ export class Checker {
   // One download, waited out: Bazarr runs it as a job, and may then start
   // another that retimes the file. What it wrote, or null if it wrote nothing.
   private async fetch(target: Target, candidate: Candidate, c: Check, kept: Kept[]): Promise<Buffer | null> {
-    const last = Math.max(0, ...(await this.bazarr.jobs()).map((j) => j.id));
-    await this.bazarr.download(target, candidate);
-    const stem = path.basename(c.video_path, path.extname(c.video_path));
+    // An error here does not say it was not queued, so the jobs are watched
+    // all the same.
+    await this.bazarr.download(target, candidate).catch((err: Error) => console.error(`timing fix: ${err.message}`));
     const until = Date.now() + this.cfg.jobTimeoutMs;
-    let quiet = 0;
-    // Two looks in a row with nothing of ours pending or running.
-    while (quiet < 2) {
-      if (Date.now() > until) throw new Error('Bazarr took too long to download another subtitle');
-      await sleep(this.cfg.pollMs);
-      const busy = (await this.bazarr.jobs()).some(
-        (j) => j.id > last && ['pending', 'running'].includes(j.status) && (/manually download/i.test(j.name) || j.name.includes(stem)),
-      );
-      quiet = busy ? 0 : quiet + 1;
+    while (!(await this.quiet(c.video_path))) {
+      if (this.stopping) throw new StillBusy('subfill was stopped');
+      if (Date.now() > until) throw new StillBusy('Bazarr took too long to download another subtitle');
     }
-    for (const p of await this.arabicBeside(c.path)) {
+    for (const p of await this.arabicBeside(c.path, c.video_path)) {
       const body = await readOrNull(p);
       if (body && body.length <= LARGEST && hashOf(body) !== kept.find((k) => k.path === p)?.hash) return body;
     }
@@ -395,11 +455,16 @@ export class Checker {
   }
 
   // Puts the original back. Returns a problem, or null.
-  async undo(id: number): Promise<string | null> {
+  undo(id: number): Promise<string | null> {
+    const done = this.undoing.then(() => this.undoNow(id));
+    this.undoing = done.catch(() => undefined);
+    return done;
+  }
+
+  private async undoNow(id: number): Promise<string | null> {
     const fix = this.timing.fix(id);
     if (!fix || fix.state !== 'fixed') return 'there is no fix to undo there';
-    const row = this.timing.byPath(fix.path);
-    if (row && (row.state === 'queued' || row.state === 'fixing')) return 'it is being fixed again right now';
+    if (this.timing.busyWith(fix.video_path) || this.timing.workingOn(fix.video_path)) return 'a subtitle of this video is being fixed right now; try again when it is done';
     const kept = fix.kept[0];
     const now = await readOrNull(fix.path);
     if (!now || hashOf(now) !== fix.after_hash) return 'the subtitle has changed since it was fixed, so undoing would lose the newer one';
@@ -410,29 +475,20 @@ export class Checker {
     } catch (err) {
       return `could not put the original back: ${(err as Error).message}`;
     }
-    // A second press landing here wrote the same bytes and changes nothing.
-    if (!this.timing.endFix(id, 'fixed', 'undone', fix.what ?? '')) return null;
+    this.timing.endFix(id, 'fixed', 'undone', fix.what ?? '');
     this.store.log(fix.key, 'you chose: undo the timing fix; the original is back');
     this.timing.forget(fix.path);
     this.libraryRead();
     return null;
   }
 
-  // Puts back what a fix that was cut off left behind.
-  async recover(): Promise<void> {
-    for (const fix of this.timing.fixes('working', 1000).fixes) {
-      try {
-        await this.putBack(fix, fix.kept);
-        this.timing.endFix(fix.id, 'working', 'failed', 'cut off by a restart; the original was put back');
-        this.store.log(fix.key, 'the timing fix was cut off by a restart; the original is in place');
-      } catch (err) {
-        console.error(`timing fix ${fix.id} could not be put back: ${(err as Error).message}`);
-        this.store.log(fix.key, `a timing fix was cut off and could not be put back: ${(err as Error).message}`);
-      }
+  // At start: a row left 'fixing' whose fix is over is looked at afresh; the
+  // others are settle()'s, which the loop runs before anything else.
+  recover(): void {
+    for (const c of this.timing.list(['fixing'], 1000).checks) {
+      if (!this.timing.workingOn(c.video_path)) this.timing.forget(c.path);
     }
-    for (let c = this.timing.next('fixing'); c; c = this.timing.next('fixing')) {
-      this.timing.move(c.id, ['fixing'], c.was ?? 'bad', 'Not fixed: subfill restarted in the middle; press Fix to try again');
-    }
+    this.due = true;
   }
 
   poke(): void {
@@ -447,10 +503,11 @@ export class Checker {
   }
 
   async run(): Promise<void> {
-    await this.recover();
+    this.recover();
     while (!this.stopping) {
       this.poked = false;
       try {
+        if (this.timing.fixes('working', 0).total) await this.settle();
         if (await this.fixNext()) continue;
         if (this.due) {
           this.due = false;

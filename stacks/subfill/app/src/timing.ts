@@ -51,8 +51,16 @@ const NOTICEABLE = 0.7;
 // Lines judged together, and how far to look for their offset.
 const STRETCH = 60;
 const REACH = 90;
-// What a change of offset must earn, in lines that meet.
+// What a change of offset must earn, in lines that meet: more for a big jump,
+// which a short run of lines can match by chance.
 const CHANGE_COST = 6;
+const COST_PER_SECOND = 0.25;
+// Lines shorter than this are a credit typed out letter by letter, or an
+// animated sign. They say nothing about timing, and move with their neighbours.
+const SHORTEST = 0.3;
+// The share of stretches that must meet the English for retiming to be trusted,
+// and to call a file in time.
+const TRUSTED = 0.85;
 // Another cut: more than this many seconds of scenes with no Arabic, and the
 // lines after them moved by at least the second number. Scenes that were cut
 // pull everything after them along; lines merely left untranslated do not.
@@ -185,19 +193,27 @@ function fitAt(scale: number, arabic: number[], english: number[]): { score: num
   const offsets: number[] = [];
   for (const o of proposals.sort((a, b) => a - b)) if (!offsets.length || o - offsets[offsets.length - 1] > 0.15) offsets.push(o);
 
+  const cost = offsets.map((a) => offsets.map((b) => (a === b ? 0 : CHANGE_COST + COST_PER_SECOND * Math.abs(a - b))));
   let totals = offsets.map(() => 0);
   const from: Int16Array[] = [];
-  for (const t of lines) {
-    let best = 0;
-    for (let k = 1; k < totals.length; k++) if (totals[k] > totals[best]) best = k;
+  lines.forEach((t, i) => {
+    const gap = i ? Math.max(0, t - lines[i - 1]) : Infinity;
     const back = new Int16Array(offsets.length);
-    totals = totals.map((v, k) => {
-      const stay = v >= totals[best] - CHANGE_COST;
-      back[k] = stay ? k : best;
-      return (stay ? v : totals[best] - CHANGE_COST) + meets(english, t + offsets[k]);
+    totals = totals.map((stay, k) => {
+      let top = stay;
+      back[k] = k;
+      for (let j = 0; j < offsets.length; j++) {
+        // Lines keep their order: a change may not carry this one back past
+        // the one before it.
+        if (totals[j] - cost[j][k] > top && gap + offsets[k] - offsets[j] >= -0.5) {
+          top = totals[j] - cost[j][k];
+          back[k] = j;
+        }
+      }
+      return top + meets(english, t + offsets[k]);
     });
     from.push(back);
-  }
+  });
   let k = totals.indexOf(Math.max(...totals));
   const score = totals[k];
   const chosen = new Array<number>(lines.length);
@@ -259,24 +275,29 @@ export function missingScenes(arabic: Span[], english: Span[]): number {
 
 export function assess(arabic: Span[], english: Span[]): Assessment {
   const none: Plan = { scale: 1, pieces: [{ from: 0, offset: 0 }] };
-  if (arabic.length < MIN_LINES || english.length < MIN_LINES) {
+  // The lines judged, and where each is in the file.
+  const at = arabic.flatMap((s, i) => (s.end - s.start >= SHORTEST ? [i] : []));
+  const lines = at.map((i) => arabic[i].start);
+  const starts = english
+    .filter((s) => s.end - s.start >= SHORTEST)
+    .map((s) => s.start)
+    .sort((a, b) => a - b);
+  if (lines.length < MIN_LINES || starts.length < MIN_LINES) {
     return { kind: 'short', plan: none, coverage: 0, off: { typical: 0, worst: 0 }, missing: 0 };
   }
-  const lines = arabic.map((s) => s.start);
-  const starts = english.map((s) => s.start).sort((a, b) => a - b);
   let best = fitAt(1, lines, starts);
   for (const scale of SCALES.slice(1)) {
     const fit = fitAt(scale, lines, starts);
     // Another speed has to earn it: at the right one it wins by far.
     if (fit.score > best.score + Math.max(CHANGE_COST, lines.length * 0.03)) best = fit;
   }
-  const { plan } = best;
+  const plan: Plan = { scale: best.plan.scale, pieces: best.plan.pieces.map((p) => ({ ...p, from: p.from ? at[p.from] : 0 })) };
   const moved = retimed(arabic, plan);
   const coverage = agreement(
-    moved.map((s) => s.start),
+    at.map((i) => moved[i].start),
     starts,
   );
-  const offs = moved.map((s, i) => s.start - arabic[i].start);
+  const offs = at.map((i) => moved[i].start - arabic[i].start);
   const sizes = offs.map(Math.abs).sort((a, b) => a - b);
   const off = { typical: median(offs), worst: sizes[Math.floor(sizes.length * 0.98)] };
   const missing = missingScenes(moved, english);
@@ -284,7 +305,7 @@ export function assess(arabic: Span[], english: Span[]): Assessment {
   const jump = Math.max(...pieces) - Math.min(...pieces);
   const noticed = sizes.filter((d) => d > NOTICEABLE).length;
   const kind = ((): Kind => {
-    if (coverage < 0.7) return 'mismatch';
+    if (coverage < TRUSTED) return 'mismatch';
     if (noticed < Math.max(15, lines.length * 0.05)) return 'ok';
     if (missing > MISSING_CUT && jump >= CUT_JUMP) return 'cut';
     if (plan.scale !== 1) return 'speed';

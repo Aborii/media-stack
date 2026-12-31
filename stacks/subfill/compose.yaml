@@ -39,7 +39,10 @@
 #     fixed by moving the times; no other byte of the file changes;
 #   - one made for another cut or another video needs another subtitle: Bazarr
 #     is asked to fetch up to 5 others, and the first that fits is used. Each
-#     counts as a download at its provider and shows in Bazarr's history.
+#     counts as a download at its provider and shows in Bazarr's history. This
+#     needs Bazarr's Settings > Subtitles > "Upgrade Manually Downloaded or
+#     Translated Subtitles" off, or Bazarr would later swap the one that fits
+#     for a higher scored one that does not; Fix says so while it is on.
 # Before a fix, every Arabic file beside the video is copied to
 # backups/subfill-timing/ in the media folder. subfill never deletes those
 # copies; Undo on the page puts one back.

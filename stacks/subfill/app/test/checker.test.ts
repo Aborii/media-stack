@@ -21,7 +21,8 @@ const arabic = translated(english);
 const late = move(arabic, (t) => t + 5);
 const other = translated(film(500, 77));
 
-type Beside = { ar: Span[] | string; hi?: string; en?: Span[] | null };
+// `name` is the Arabic file's own name, when it is not Film.ar.srt.
+type Beside = { ar: Span[] | string; hi?: string; en?: Span[] | null; name?: string };
 
 class FakeBazarr {
   found: Candidate[] = [];
@@ -54,6 +55,10 @@ class FakeBazarr {
   async rescan() {
     this.rescans++;
   }
+  upgrades = false;
+  async upgradesManual() {
+    return this.upgrades;
+  }
   offer(id: string, body: string | null, name = 'Film.ar.srt', releases: string[] = []) {
     this.found.push({ id, provider: 'subs.example', hi: false, originalFormat: false, score: 90 - this.found.length, releases });
     this.files.set(id, body === null ? null : { name, body });
@@ -66,8 +71,9 @@ function setup(beside: Beside, hear: Listen = soundOf(english)) {
   mkdirSync(dir, { recursive: true });
   const at = (name: string) => path.join(dir, name);
   writeFileSync(at('Film.mkv'), 'video');
-  writeFileSync(at('Film.ar.srt'), typeof beside.ar === 'string' ? beside.ar : srt(beside.ar));
-  const subs: Subtitle[] = [{ code2: 'ar', path: at('Film.ar.srt'), forced: false, hi: false }];
+  const own = at(beside.name ?? 'Film.ar.srt');
+  writeFileSync(own, typeof beside.ar === 'string' ? beside.ar : srt(beside.ar));
+  const subs: Subtitle[] = [{ code2: 'ar', path: own, forced: false, hi: false }];
   if (beside.en !== null) {
     writeFileSync(at('Film.en.srt'), srt(beside.en ?? english, (i) => `Line ${i}`));
     subs.push({ code2: 'en', path: at('Film.en.srt'), forced: false, hi: false });
@@ -88,10 +94,15 @@ function setup(beside: Beside, hear: Listen = soundOf(english)) {
   const look = async () => {
     await checker.pass();
     while (await checker.soundNext());
-    return timing.byPath(at('Film.ar.srt'))!;
+    return timing.byPath(own)!;
   };
   const read = (name: string) => readFileSync(at(name), 'utf8');
-  return { root, dir, at, store, library, entry, timing, bazarr, checker, make, look, read };
+  // Presses Fix on a finding and runs it to its end.
+  const fix = async (c: { id: number }, by = checker) => {
+    assert.equal(by.requestFix(c.id), null);
+    await by.fixNext();
+  };
+  return { fix, root, dir, at, store, library, entry, timing, bazarr, checker, make, look, read };
 }
 
 test('a subtitle that keeps time is not listed, and the sound is never read for it', async () => {
@@ -218,25 +229,49 @@ test('when none fits, everything is as it was, and the row says so', async () =>
   assert.equal(s.checker.requestFix(c.id), null);
 });
 
-test('a Bazarr that never finishes, or is down, leaves the original in place', async () => {
+const BUSY: Job = { id: 9, name: 'Syncing /data/movies/Film/Film.ar.srt', status: 'running' };
+
+test('a Bazarr that is down leaves the original in place', async () => {
   const s = setup({ ar: other });
   const before = s.read('Film.ar.srt');
   const c = await s.look();
-  s.bazarr.offer('slow', srt(arabic));
-  s.bazarr.jobs = async () => [{ id: 9, name: 'Syncing Film.ar.srt', status: s.bazarr.fetched.length ? 'running' : 'completed' }, { id: 10 + s.bazarr.fetched.length, name: 'Syncing /x/Film.ar.srt', status: 'running' }];
-  s.bazarr.onDownload = () => writeFileSync(s.at('Film.ar.srt'), 'half written');
-  s.checker.requestFix(c.id);
-  await s.checker.fixNext();
-  assert.match(s.timing.byPath(c.path)!.note!, /took too long/);
-  assert.equal(s.read('Film.ar.srt'), before);
   s.bazarr.search = async () => Promise.reject(new Error('Bazarr unreachable'));
-  s.checker.requestFix(c.id);
-  await s.checker.fixNext();
+  await s.fix(c);
   assert.match(s.timing.byPath(c.path)!.note!, /unreachable/);
   assert.equal(s.read('Film.ar.srt'), before);
 });
 
-test('a fix cut off by a restart is put back at the next start, extra files moved aside', async () => {
+for (const [how, breaks] of [
+  ['runs past the time allowed', (b: FakeBazarr) => (b.jobs = async () => [BUSY])],
+  ['stops answering partway', (b: FakeBazarr) => (b.jobs = async () => Promise.reject(new Error('down')))],
+] as const) {
+  test(`when Bazarr ${how}, what it writes later does not stay`, async () => {
+    const s = setup({ ar: other });
+    const before = s.read('Film.ar.srt');
+    const c = await s.look();
+    s.bazarr.offer('slow', srt(arabic));
+    s.bazarr.onDownload = () => void breaks(s.bazarr);
+    await s.fix(c);
+    assert.equal(s.read('Film.ar.srt'), before);
+    // Still Bazarr's turn: the row is kept from being fixed or settled.
+    assert.match(s.timing.byPath(c.path)!.note!, /Making sure the original stays in place/);
+    await s.checker.settle();
+    assert.match(s.checker.requestFix(c.id)!, /already being fixed/);
+    // The job lands long after the fix ended.
+    writeFileSync(s.at('Film.ar.srt'), 'late from Bazarr');
+    writeFileSync(s.at('Film.ar.hi.srt'), 'late from Bazarr');
+    s.bazarr.jobs = async () => [{ ...BUSY, status: 'completed' }];
+    await s.checker.settle();
+    assert.equal(s.read('Film.ar.srt'), before);
+    assert.equal(existsSync(s.at('Film.ar.hi.srt')), false);
+    const row = s.timing.byPath(c.path)!;
+    assert.equal(row.state, 'bad');
+    assert.match(row.note!, /Not fixed: Bazarr took too long/);
+    assert.equal(s.timing.fixes('working', 5).total, 0);
+  });
+}
+
+test('a restart during a download is settled once Bazarr is done, not before', async () => {
   const s = setup({ ar: other });
   const before = s.read('Film.ar.srt');
   const c = await s.look();
@@ -245,21 +280,115 @@ test('a fix cut off by a restart is put back at the next start, extra files move
   // The process dies here: nothing after this line of the fix ever runs.
   await new Promise<void>((dead) => {
     s.bazarr.onDownload = () => {
-      writeFileSync(s.at('Film.ar.srt'), 'left by Bazarr');
-      writeFileSync(s.at('Film.ar.hi.srt'), 'left by Bazarr too');
-      dead();
-      s.bazarr.jobs = () => new Promise(() => undefined);
+      s.bazarr.jobs = () => (dead(), new Promise(() => undefined));
     };
     void s.checker.fixNext();
   });
+  const next = s.make();
+  next.recover();
+  s.bazarr.jobs = async () => [BUSY];
+  await next.settle();
   assert.equal(s.timing.byPath(c.path)!.state, 'fixing');
-  await s.make().recover();
+  writeFileSync(s.at('Film.ar.srt'), 'left by Bazarr');
+  writeFileSync(s.at('Film.ar.hi.srt'), 'left by Bazarr too');
+  s.bazarr.jobs = async () => [];
+  await next.settle();
   assert.equal(s.read('Film.ar.srt'), before);
   assert.equal(existsSync(s.at('Film.ar.hi.srt')), false);
   const row = s.timing.byPath(c.path)!;
   assert.equal(row.state, 'bad');
   assert.match(row.note!, /restarted/);
   assert.equal(s.timing.fixes('working', 5).total, 0);
+});
+
+test('a restart between the last write and the row leaves the file to be checked afresh', async () => {
+  const s = setup({ ar: late });
+  const c = await s.look();
+  s.timing.move(c.id, ['bad'], 'queued');
+  s.timing.move(c.id, ['queued'], 'fixing');
+  const next = s.make();
+  next.recover();
+  assert.equal(s.timing.byPath(c.path), undefined);
+  await next.pass();
+  assert.equal(s.timing.byPath(c.path)!.state, 'suspect');
+});
+
+test('a file that a put-back replaces is kept with the copies', async () => {
+  const s = setup({ ar: other });
+  const c = await s.look();
+  s.bazarr.offer('wrong', srt(translated(film(500, 90))));
+  await s.fix(c);
+  const backups = path.join(s.root, 'backups', 'subfill-timing');
+  const names = readdirSync(path.join(backups, readdirSync(backups)[0]));
+  assert.equal(names.length, 2);
+  assert.ok(names.some((n) => n.startsWith('replaced-') && n.endsWith('Film.ar.srt')));
+});
+
+test('an Arabic file named like the video is replaced in place, a good .ar.srt beside it untouched', async () => {
+  const s = setup({ ar: other, name: 'Film.srt' });
+  writeFileSync(s.at('Film.ar.srt'), 'a good one Bazarr has not listed yet');
+  const c = await s.look();
+  s.bazarr.offer('fits', srt(arabic));
+  await s.fix(c);
+  assert.equal(s.read('Film.srt'), srt(arabic));
+  assert.equal(s.read('Film.ar.srt'), 'a good one Bazarr has not listed yet');
+});
+
+test('an Arabic file named like the video leaves nothing behind when none fits', async () => {
+  const s = setup({ ar: other, name: 'Film.srt' });
+  const c = await s.look();
+  s.bazarr.offer('wrong', srt(translated(film(500, 90))));
+  await s.fix(c);
+  assert.equal(s.read('Film.srt'), srt(other));
+  assert.deepEqual(readdirSync(s.dir).sort(), ['Film.en.srt', 'Film.mkv', 'Film.srt']);
+  assert.match(s.timing.byPath(c.path)!.note!, /tried 1 other/);
+});
+
+test('nothing is fetched while Bazarr would later swap the result for a higher score', async () => {
+  const s = setup({ ar: other });
+  s.bazarr.upgrades = true;
+  s.bazarr.offer('fits', srt(arabic));
+  const c = await s.look();
+  await s.fix(c);
+  assert.deepEqual(s.bazarr.fetched, []);
+  assert.match(s.timing.byPath(c.path)!.note!, /Upgrade Manually Downloaded or Translated Subtitles/);
+});
+
+test('Undo waits its turn while another subtitle of the video is being fixed', async () => {
+  const s = setup({ ar: late, hi: srt(other) });
+  await s.look();
+  await s.fix(s.timing.byPath(s.at('Film.ar.srt'))!);
+  const fixed = s.read('Film.ar.srt');
+  const [first] = s.timing.fixes('fixed', 5).fixes;
+  let answer: string | null = null;
+  s.bazarr.offer('fits', srt(arabic), 'Film.ar.hi.srt');
+  s.bazarr.onDownload = () => void s.checker.undo(first.id).then((a) => (answer = a));
+  await s.fix(s.timing.byPath(s.at('Film.ar.hi.srt'))!);
+  assert.match(answer!, /being fixed right now/);
+  assert.equal(s.read('Film.ar.srt'), fixed);
+  assert.equal(s.read('Film.ar.hi.srt'), srt(arabic));
+  assert.equal(await s.checker.undo(first.id), null);
+});
+
+test('Undo pressed twice at once puts the original back once', async () => {
+  const s = setup({ ar: late });
+  await s.fix(await s.look());
+  const [fix] = s.timing.fixes('fixed', 5).fixes;
+  const answers = await Promise.all([s.checker.undo(fix.id), s.checker.undo(fix.id)]);
+  assert.equal(answers[0], null);
+  assert.match(answers[1]!, /no fix to undo/);
+  assert.equal(s.read('Film.ar.srt'), srt(late));
+});
+
+test('a fix that worked is not called failed because a file went away right after', async () => {
+  const s = setup({ ar: other });
+  const c = await s.look();
+  s.bazarr.offer('fits', srt(arabic));
+  s.bazarr.onDownload = () => unlinkSync(s.at('Film.en.srt'));
+  await s.fix(c);
+  assert.equal(s.read('Film.ar.srt'), srt(arabic));
+  assert.equal(s.timing.byPath(c.path), undefined);
+  assert.equal(s.timing.fixes('fixed', 5).total, 1);
 });
 
 test('a fix that fails on one listed as not sure leaves it as not sure', async () => {

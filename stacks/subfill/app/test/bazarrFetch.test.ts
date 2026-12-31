@@ -51,3 +51,11 @@ test('jobs are read, and a refusal is an error, not an empty answer', async () =
   await assert.rejects(bazarr({}, 500).api.download({ kind: 'movie', id: 5, seriesId: null }, { id: 'a', provider: 'p', hi: false, originalFormat: false, score: 1, releases: [] }), /500/);
   await assert.rejects(bazarr({}, 500).api.jobs(), /500/);
 });
+
+test('whether Bazarr swaps subtitles fetched by hand needs both settings on, and an answer', async () => {
+  const ask = (general: unknown) => bazarr({ '/api/system/settings': { general } }).api.upgradesManual();
+  assert.equal(await ask({ upgrade_subs: true, upgrade_manual: true }), true);
+  assert.equal(await ask({ upgrade_subs: true, upgrade_manual: false }), false);
+  assert.equal(await ask({ upgrade_subs: false, upgrade_manual: true }), false);
+  await assert.rejects(ask(undefined), /no settings/);
+});

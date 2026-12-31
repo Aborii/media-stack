@@ -98,3 +98,33 @@ test('lines never land before zero, out of order, or on top of the next at a joi
   const crossed = retimed(spans, { scale: 1, pieces: [{ from: 0, offset: 0 }, { from: 2, offset: -20 }] });
   assert.ok(crossed[2].start > crossed[1].start && crossed[2].end > crossed[2].start && crossed[1].end > crossed[1].start);
 });
+
+test('a credit typed out letter by letter does not make a good file look off', () => {
+  const credit: Span[] = Array.from({ length: 130 }, (_, i) => ({ start: 300 + i * 0.1, end: 300.08 + i * 0.1 }));
+  const withCredit = [...arabic, ...credit].sort((a, b) => a.start - b.start);
+  assert.equal(assess(withCredit, english).kind, 'ok');
+  assert.equal(assess(credit, english).kind, 'short');
+});
+
+test('retiming never carries lines past the ones after them', () => {
+  // 36 lines split unlike the English ones there, whose rhythm happens to be
+  // that of the lines a minute on: moving them there would leave the lines
+  // after them behind.
+  for (let seed = 1; seed <= 10; seed++) {
+    const e = film(700, seed);
+    const twin = e.slice(330, 366).map((s) => ({ start: s.start - 61.5, end: s.end - 61.5 }));
+    const [from, to] = [twin[0].start, twin[35].end];
+    const mixed = [...translated(e).filter((s) => s.end < from || s.start > to), ...twin].sort((x, y) => x.start - y.start);
+    const out = retimed(mixed, assess(mixed, e).plan);
+    out.forEach((s, i) => assert.ok(!i || s.start > out[i - 1].start - 1, `film ${seed}, line ${i}: ${out[i - 1]?.start} then ${s.start}`));
+  }
+});
+
+test('an ending too far off to follow is not called fine', () => {
+  for (let seed = 1; seed <= 10; seed++) {
+    const e = film(700, seed);
+    const from = e[Math.floor(e.length * 0.8)].start;
+    const a = translated(e, seed + 50).map((s) => (s.start > from ? { start: s.start - 200, end: s.end - 200 } : s));
+    assert.notEqual(assess(a, e).kind, 'ok', `film ${seed}`);
+  }
+});

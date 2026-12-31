@@ -53,6 +53,10 @@ export type Fix = {
   path: string;
   key: string;
   title: string;
+  video_path: string;
+  // Bazarr was asked for another subtitle, so a job of its own may still write
+  // beside the video after the fix has ended.
+  sent: number;
   // Every Arabic file beside the video, the fixed one first: fetching another
   // subtitle may write over any of them.
   kept: Kept[];
@@ -95,6 +99,8 @@ export class TimingStore {
         path TEXT NOT NULL,
         key TEXT NOT NULL,
         title TEXT NOT NULL,
+        video_path TEXT NOT NULL,
+        sent INTEGER NOT NULL DEFAULT 0,
         kept TEXT NOT NULL,
         after_hash TEXT,
         state TEXT NOT NULL,
@@ -174,13 +180,39 @@ export class TimingStore {
 
   startFix(c: Check): Fix {
     const r = this.db
-      .prepare(`INSERT INTO timing_fixes (path, key, title, kept, state, at) VALUES (?, ?, ?, '[]', 'working', ?)`)
-      .run(c.path, c.key, c.title, this.now());
+      .prepare(`INSERT INTO timing_fixes (path, key, title, video_path, kept, state, at) VALUES (?, ?, ?, ?, '[]', 'working', ?)`)
+      .run(c.path, c.key, c.title, c.video_path, this.now());
     return this.fix(Number(r.lastInsertRowid))!;
   }
 
   setKept(id: number, kept: Kept[]): void {
     this.db.prepare('UPDATE timing_fixes SET kept = ? WHERE id = ?').run(JSON.stringify(kept), id);
+  }
+
+  markSent(id: number): void {
+    this.db.prepare('UPDATE timing_fixes SET sent = 1 WHERE id = ?').run(id);
+  }
+
+  // Why a fix still under way did not work out, for when it has been put back.
+  setWhat(id: number, what: string): void {
+    this.db.prepare('UPDATE timing_fixes SET what = ? WHERE id = ?').run(what, id);
+  }
+
+  // A fix under way, or not yet put back, on any subtitle of this video.
+  workingOn(videoPath: string): boolean {
+    return this.db.prepare("SELECT 1 FROM timing_fixes WHERE state = 'working' AND video_path = ?").get(videoPath) !== undefined;
+  }
+
+  // Subtitles waiting for a fix or in one, of this video.
+  busyWith(videoPath: string): boolean {
+    return this.db.prepare("SELECT 1 FROM timing_checks WHERE state IN ('queued', 'fixing') AND video_path = ?").get(videoPath) !== undefined;
+  }
+
+  // Files in time that leave this many seconds of scenes without Arabic.
+  partial(seconds: number): number {
+    return Number(
+      (this.db.prepare("SELECT COUNT(*) AS n FROM timing_checks WHERE state = 'ok' AND json_extract(found, '$.missing') > ?").get(seconds) as { n: number }).n,
+    );
   }
 
   endFix(id: number, from: FixState, to: FixState, what: string, afterHash: string | null = null): boolean {

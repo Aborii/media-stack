@@ -133,6 +133,13 @@ export class Bazarr {
     return (await this.data('/system/jobs')).map((j) => ({ id: Number(j.job_id), name: String(j.job_name ?? ''), status: String(j.status ?? '') }));
   }
 
+  // Whether Bazarr swaps subtitles fetched by hand for higher scored ones.
+  async upgradesManual(): Promise<boolean> {
+    const s = (await this.get('/system/settings')) as { general?: { upgrade_subs?: unknown; upgrade_manual?: unknown } };
+    if (!s.general) throw new BazarrError('Bazarr sent no settings');
+    return s.general.upgrade_subs === true && s.general.upgrade_manual === true;
+  }
+
   // Has Bazarr look again at which subtitles are beside the video.
   async rescan(t: Target): Promise<void> {
     await this.send('PATCH', t.kind === 'movie' ? `/movies?radarrid=${t.id}&action=scan-disk` : `/series?seriesid=${t.seriesId}&action=scan-disk`);

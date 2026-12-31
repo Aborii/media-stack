@@ -754,7 +754,9 @@ test('the timing page lists what is off in words, with Fix, and the other lists 
   timing.record(finding('/data/b.ar.srt', 'bad', 'cut', { note: 'Not fixed: <i>none</i> fits' }));
   timing.record(finding('/data/c.ar.srt', 'unsure', 'speed'));
   timing.record(finding('/data/d.ar.srt', 'english_off', 'steps'));
+  timing.record(finding('/data/e.ar.srt', 'ok', 'ok'));
   const off = (await call('/timing', { cookie })).body;
+  assert.match(off, /1 keep time but leave more than 5 minutes of scenes without Arabic/);
   assert.match(off, /A Film &#60;b&#62;/);
   assert.match(off, /5\.0 s too late all the way through/);
   assert.match(off, /Made for another cut: about 22 min of scenes have no Arabic/);
