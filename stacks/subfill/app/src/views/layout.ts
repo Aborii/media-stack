@@ -188,6 +188,7 @@ const ICONS: Record<string, string> = {
   shows: '<rect x="2" y="7" width="20" height="14" rx="2"/><path d="m17 2-5 5-5-5"/>',
   movies: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 7.5h4M3 12h18M3 16.5h4M17 7.5h4M17 16.5h4"/>',
   items: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/>',
+  timing: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
   stats: '<path d="M3 3v18h18"/><path d="M8 17v-5M13 17V8M18 17v-9"/>',
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5M21 12H9"/>',
@@ -204,6 +205,7 @@ export const TABS = [
   ['shows', '/shows', 'Shows'],
   ['movies', '/movies', 'Films'],
   ['items', '/items', 'All items'],
+  ['timing', '/timing', 'Timing'],
   ['stats', '/stats', 'Stats'],
   ['activity', '/activity', 'Activity'],
 ] as const;
@@ -317,6 +319,7 @@ td a{color:var(--text);font-weight:500} td a:hover{color:var(--accent)}
 .badge::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--c,var(--off))}
 .s-human{--c:var(--human)} .s-machine{--c:var(--machine)} .s-translating{--c:var(--translating)} .s-ready{--c:var(--ready)} .s-retrying{--c:var(--retrying)} .s-waiting{--c:var(--waiting)} .s-failed{--c:var(--failed)} .s-skipped{--c:var(--skipped)} .s-no_source{--c:var(--no_source)} .s-missing{--c:var(--missing)} .s-not_wanted{--c:var(--not_wanted)} .s-excluded{--c:var(--excluded)}
 .st-done{--c:var(--machine)} .st-eligible{--c:var(--ready)} .st-translating{--c:var(--translating)} .st-waiting{--c:var(--waiting)} .st-failed{--c:var(--failed)} .st-skipped{--c:var(--skipped)} .st-no_source{--c:var(--no_source)} .st-replaced{--c:var(--human)} .st-gone{--c:var(--off)}
+.t-bad{--c:var(--failed)} .t-unsure{--c:var(--no_source)} .t-english_off{--c:var(--off)} .t-queued,.t-fixing{--c:var(--translating)} .t-fixed{--c:var(--ok)}
 .chips-inline{display:inline-flex;flex-wrap:wrap;gap:4px}
 .chip{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;border:1px solid var(--line2);background:transparent;border-radius:5px;padding:0 6px;line-height:19px;white-space:nowrap;color:var(--muted)}
 .chip.ar{color:var(--text);border-color:color-mix(in srgb,var(--human) 50%,var(--line2))} .chip.machine{color:var(--text);border-color:color-mix(in srgb,var(--machine) 55%,var(--line2))} .chip small{font-weight:500;color:var(--faint)}
@@ -409,8 +412,9 @@ export function page(opts: { title: string; tab?: Tab; body: string; v?: View; l
   const v = opts.v;
   const queued = v ? v.store.readyCount(v.now) : 0;
   const failed = v ? v.store.counts().failed : 0;
+  const off = v ? v.timing.counts().bad : 0;
   const nav = TABS.map(([id, href, label]) => {
-    const n = id === 'queue' && queued ? `<span class="n">${queued}</span>` : id === 'items' && failed ? `<span class="n bad" title="failed">${failed}</span>` : '';
+    const n = id === 'queue' && queued ? `<span class="n">${queued}</span>` : id === 'items' && failed ? `<span class="n bad" title="failed">${failed}</span>` : id === 'timing' && off ? `<span class="n" title="out of sync">${off}</span>` : '';
     return `<a href="${href}"${opts.tab === id ? ' class="on" aria-current="page"' : ''}>${icon(id)}${label}${n}</a>`;
   }).join('');
   const nodes = v ? `<div class="navlabel">Nodes</div><div data-live="side">${renderSideNodes(v)}</div>` : '';

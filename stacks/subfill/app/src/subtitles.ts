@@ -28,7 +28,7 @@ export type SubtitleDeps = {
   extract?: typeof extractEmbedded;
 };
 
-function inMedia(root: string, p: string): boolean {
+export function inMedia(root: string, p: string): boolean {
   const r = path.resolve(root);
   const full = path.resolve(p);
   return full.startsWith(r + path.sep);

@@ -3,6 +3,7 @@
 import type { LibraryStore } from '../library.ts';
 import type { NodeStatus } from '../nodes.ts';
 import type { Store } from '../store.ts';
+import type { TimingStore } from '../timingStore.ts';
 
 export type Status = {
   bazarrError: string | null;
@@ -11,4 +12,4 @@ export type Status = {
   model: string;
 };
 
-export type View = { store: Store; library: LibraryStore; status: Status; now: number };
+export type View = { store: Store; library: LibraryStore; timing: TimingStore; status: Status; now: number };

@@ -7,6 +7,7 @@ import { Bazarr, type Library, type Subtitle } from '../src/bazarr.ts';
 import { LibraryStore } from '../src/library.ts';
 import { renderOverview } from '../src/views/overview.ts';
 import { Store } from '../src/store.ts';
+import { TimingStore } from '../src/timingStore.ts';
 import { json } from './helpers.ts';
 
 const sub = (code2: string, extra: Partial<Subtitle> = {}): Subtitle => ({ code2, path: `/data/x.${code2}.srt`, forced: false, hi: false, ...extra });
@@ -232,7 +233,7 @@ test('a library that has never been read says so, with no empty date', async () 
   await library.refresh(async () => {
     throw new Error('Bazarr unreachable');
   }, 'ar');
-  const html = renderOverview({ store, library, now: Date.now(), status: { bazarrError: null, lastSync: null, model: 'm', nodes: [] } });
+  const html = renderOverview({ store, library, timing: new TimingStore(store.db), now: Date.now(), status: { bazarrError: null, lastSync: null, model: 'm', nodes: [] } });
   assert.match(html, /Could not read the library from Bazarr: Bazarr unreachable\./);
   assert.ok(!html.includes(' from -'));
   assert.match(html, /has not been read from Bazarr yet/);

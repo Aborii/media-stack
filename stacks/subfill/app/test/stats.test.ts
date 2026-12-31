@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { completions, dayBounds, dayEvents, dayKey, parseDay, perDay, perHour } from '../src/stats.ts';
 import { LibraryStore } from '../src/library.ts';
 import { Store } from '../src/store.ts';
+import { TimingStore } from '../src/timingStore.ts';
 import { renderStats } from '../src/views/stats.ts';
 
 function at(y: number, m: number, d: number, h = 12, min = 0) {
@@ -77,7 +78,7 @@ test('the page shows the totals, both charts with their tables, and the day, esc
     [at(2026, 11, 27, 9), 'wrote a.srt (700 cues in 3 min on the pc)'],
     [at(2026, 11, 27, 9, 30), 'failed, giving up: <boom>'],
   ]);
-  const html = renderStats({ store, library: new LibraryStore(store.db), now: at(2026, 11, 27, 15), status: { bazarrError: null, lastSync: null, model: 'm', nodes: [] } }, at(2026, 11, 27));
+  const html = renderStats({ store, library: new LibraryStore(store.db), timing: new TimingStore(store.db), now: at(2026, 11, 27, 15), status: { bazarrError: null, lastSync: null, model: 'm', nodes: [] } }, at(2026, 11, 27));
   assert.match(html, /Translated today<\/span><b>1<\/b><span class="sub">700 lines/);
   assert.equal(html.match(/<svg class="chart"/g)?.length, 2);
   assert.equal(html.match(/Show as a table/g)?.length, 2);
