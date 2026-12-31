@@ -126,12 +126,12 @@ pages:
             title: Internet load
             title-url: https://glances.home.almofleh.dev
             cache: 5s
-            url: http://172.28.10.1:61208/api/4/network
+            url: http://172.28.10.1:61208/api/5/network
             template: |
               {{ $down := 0.0 }}{{ $up := 0.0 }}{{ $names := "" }}
-              {{ range .JSON.Array `#(interface_name%"wl*")#` }}
-                {{ $down = add $down (.Float "bytes_recv_rate_per_sec") }}
-                {{ $up = add $up (.Float "bytes_sent_rate_per_sec") }}
+              {{ range .JSON.Array `data.#(interface_name%"wl*")#` }}
+                {{ $down = add $down (.Float "bytes_recv") }}
+                {{ $up = add $up (.Float "bytes_sent") }}
                 {{ $names = printf "%s %s" $names (.String "interface_name") }}
               {{ end }}
               <a data-live="net" href="https://glances.home.almofleh.dev" class="block" style="color:inherit;text-decoration:none">
@@ -153,12 +153,12 @@ pages:
             title: Disk I/O
             title-url: https://glances.home.almofleh.dev
             cache: 5s
-            url: http://172.28.10.1:61208/api/4/diskio
+            url: http://172.28.10.1:61208/api/5/diskio
             template: |
               {{ $r := 0.0 }}{{ $w := 0.0 }}{{ $names := "" }}
-              {{ range .JSON.Array `#(disk_name%"sd?")#` }}
-                {{ $r = add $r (.Float "read_bytes_rate_per_sec") }}
-                {{ $w = add $w (.Float "write_bytes_rate_per_sec") }}
+              {{ range .JSON.Array `data.#(disk_name%"sd?")#` }}
+                {{ $r = add $r (.Float "read_bytes") }}
+                {{ $w = add $w (.Float "write_bytes") }}
                 {{ $names = printf "%s %s" $names (.String "disk_name") }}
               {{ end }}
               <a data-live="disk" href="https://glances.home.almofleh.dev" class="block" style="color:inherit;text-decoration:none">
@@ -174,17 +174,17 @@ pages:
 
           # Homepage's two process tiles, ten rows each. Glances ignores a
           # limit in the query string and hands over every process, so the
-          # cut is made here. Two instances, because the sort order is a
-          # launch flag of the instance serving it - see stacks/monitoring/
-          # compose.yaml. Read the memory figure knowing qBittorrent's RSS is
+          # sort and the cut are made here. They read two instances, but
+          # either would do: the second one exists for the web page, see
+          # stacks/monitoring/compose.yaml. Read the memory figure knowing qBittorrent's RSS is
           # mostly page cache, as that file explains.
           - type: custom-api
             title: Top 10 by CPU
             cache: 10s
-            url: http://172.28.10.1:61209/api/4/processlist
+            url: http://172.28.10.1:61209/api/5/processlist
             template: |
               <ul data-live="cpu" class="list list-gap-4">
-              {{ range $i, $p := .JSON.Array "" }}{{ if lt $i 10 }}
+              {{ range $i, $p := sortByFloat "cpu_percent" "desc" (.JSON.Array "data") }}{{ if lt $i 10 }}
                 <li class="flex justify-between items-center">
                   <span class="text-truncate">{{ $p.String "name" }}</span>
                   <span class="flex gap-10" style="flex:none"><span><span class="color-highlight">{{ printf "%.1f" ($p.Float "cpu_percent") }}%</span> <span class="size-h6 color-paragraph">CPU</span></span><span><span class="color-paragraph">{{ printf "%.1f" ($p.Float "memory_percent") }}%</span> <span class="size-h6 color-paragraph">MEM</span></span></span>
@@ -194,10 +194,10 @@ pages:
           - type: custom-api
             title: Top 10 by memory
             cache: 10s
-            url: http://172.28.10.1:61208/api/4/processlist
+            url: http://172.28.10.1:61208/api/5/processlist
             template: |
               <ul data-live="mem" class="list list-gap-4">
-              {{ range $i, $p := .JSON.Array "" }}{{ if lt $i 10 }}
+              {{ range $i, $p := sortByFloat "memory_percent" "desc" (.JSON.Array "data") }}{{ if lt $i 10 }}
                 <li class="flex justify-between items-center">
                   <span class="text-truncate">{{ $p.String "name" }}</span>
                   <span class="flex gap-10" style="flex:none"><span><span class="color-highlight">{{ printf "%.1f" ($p.Float "memory_percent") }}%</span> <span class="size-h6 color-paragraph">MEM</span></span><span><span class="color-paragraph">{{ printf "%.1f" ($p.Float "cpu_percent") }}%</span> <span class="size-h6 color-paragraph">CPU</span></span></span>

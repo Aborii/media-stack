@@ -195,10 +195,9 @@ services:
     network_mode: host
     environment:
       - TZ=${TIMEZONE:?err}
-      # --sort-processes decides the order of /api/4/processlist, and the
-      # dashboard process tile simply shows the first few in the order glances
-      # hands them over - it does no sorting of its own and has no option to.
-      # So this flag is the only way to change what that tile shows.
+      # --sort-processes decides the order of /api/5/processlist. The dashboard
+      # tile sorts for itself too, because in Glances 5 anyone who clicks a
+      # column on the web page changes the order for every reader.
       #
       # Memory rather than CPU: CPU on this box is spiky and whatever is busy in
       # the instant the page loads wins, which is rarely what you want to know.
@@ -216,7 +215,11 @@ services:
       # So it heads this list on a gigabyte it is not really using. By private
       # memory the real leader is jellyfin at ~168MB and qBittorrent is not in
       # the top eight. There is no sort-by-private-memory option in glances.
-      - GLANCES_OPT=-w --bind 172.28.10.1 --sort-processes memory_percent
+      - GLANCES_OPT=-w --bind 172.28.10.1 --time 5 --disable-autodiscover --sort-processes memory_percent
+      # --time 5: Glances 5 measures all the time, not only when asked, and the
+      # dashboard asks every 5 s. The default of 2 s cost more CPU for nothing.
+      # --disable-autodiscover: nothing here looks for glances servers, so it
+      # does not announce this one on the network.
       # NO docker integration on purpose. dockerproxy publishes no host port -
       # it is reachable only from inside the mediastack network - and this
       # container is on host networking, so it cannot see it. Handing glances
@@ -226,12 +229,10 @@ services:
     volumes:
       - /:/rootfs:ro
 
-  # A SECOND glances, for exactly one reason: --sort-processes is a LAUNCH FLAG,
-  # not an API parameter. /api/4/processlist always comes back in the order the
-  # running instance was told to sort in, a ?sort= query string is ignored, and
-  # the dashboard process tile does no sorting of its own - it calls splice()
-  # on whatever order it is handed. So a CPU-ordered tile and a memory-ordered
-  # tile cannot share one instance. It is two processes or it is one tile.
+  # A SECOND glances, sorted by CPU, which is the one the browser page
+  # (glances-web) shows. It dates from when the process tiles could not sort for
+  # themselves and each needed an instance launched in its own order. They can
+  # now, but the page still wants CPU order and its own config file.
   #
   # Port 61209 because the instance above already owns the default 61208. Same
   # --bind 172.28.10.1 for the same reason given there: with host networking the
@@ -239,7 +240,7 @@ services:
   # wifi, which is an open network we do not control.
   #
   # Same image as above deliberately - it is already pulled, so this shares
-  # every layer and costs only the ~70MB the second process actually runs in.
+  # every layer and costs only the ~100MB the second process actually runs in.
   #
   # Read this tile knowing what the note above says about CPU being spiky: it
   # answers "what is burning a core RIGHT NOW", which is the question when the
@@ -253,7 +254,7 @@ services:
     network_mode: host
     environment:
       - TZ=${TIMEZONE:?err}
-      - GLANCES_OPT=-w --bind 172.28.10.1 --port 61209 --sort-processes cpu_percent
+      - GLANCES_OPT=-w --bind 172.28.10.1 --port 61209 --time 5 --disable-autodiscover --sort-processes cpu_percent
       # No docker integration here either - same reasoning as the instance above.
     volumes:
       - /:/rootfs:ro
