@@ -33,15 +33,15 @@ each node uses its own GPU. A flow set to `nvenc` fails on the mini's node.
 **Each node gets GPU transcode workers only** (Transcode CPU `0`). On a CPU worker, `auto` falls
 back to software encoding, which is slow and loads every core.
 
-The desktop node reads and writes the files through the Samba share at `\\10.10.10.3\storage`.
+The desktop node reads and writes the files through the Samba share at `\\aboriis-mini\storage`.
 It uses the network path, not a drive letter, because it runs before anyone signs in and drive
 letters like `T:` only exist after sign-in. So the server and that node see the same folders under
 different names:
 
 | What Tdarr shows (the mini) | The same folder for the desktop node | In Explorer |
 |---|---|---|
-| `/media` | `\\10.10.10.3\storage\media\library` | `T:\media\library` |
-| `/temp` | `\\10.10.10.3\storage\media\tdarr-cache` | `T:\media\tdarr-cache` |
+| `/media` | `\\aboriis-mini\storage\media\library` | `T:\media\library` |
+| `/temp` | `\\aboriis-mini\storage\media\tdarr-cache` | `T:\media\tdarr-cache` |
 
 When Tdarr shows `/media/tv/Hawaii Five-0/Season 07`, that is
 `T:\media\library\tv\Hawaii Five-0\Season 07` in Explorer on the desktop.
@@ -100,9 +100,9 @@ should only touch files Sonarr has finished importing.
 
 ### 4. Do not click the Tdarr update
 
-Tdarr sometimes shows a banner saying a new version is available. **Ignore it.** The server on
-the Pi and the node on the desktop must run exactly the same version. Updating only one of them
-stops all encoding until the other one is updated too.
+Tdarr sometimes shows a banner saying a new version is available. **Ignore it.** The server's
+version is set in `stacks/management/compose.yaml`, and it is changed there after a backup. The node
+on the desktop then follows by itself.
 
 ---
 
@@ -371,7 +371,7 @@ the time on the error. If it is from before the retry, it is old and can be igno
 - **Never convert files that are still seeding** if the point is to save space. While
   qBittorrent is seeding, the downloaded copy stays on disk next to the converted one, so no space
   is freed. Wait until the torrent is gone.
-- **Never update Tdarr on only one machine.** See
+- **Never update Tdarr from its own page.** See
   [the checklist](#4-do-not-click-the-tdarr-update).
 
 ---
@@ -405,16 +405,20 @@ The node settings file needs these path translators, or the node will not find a
 
 ```json
 "pathTranslators": [
-  { "server": "/media", "node": "//10.10.10.3/storage/media/library" },
-  { "server": "/temp",  "node": "//10.10.10.3/storage/media/tdarr-cache" }
+  { "server": "/media", "node": "//aboriis-mini/storage/media/library" },
+  { "server": "/temp",  "node": "//aboriis-mini/storage/media/tdarr-cache" }
 ]
 ```
 
-It also needs `"nodeType": "mapped"`, `"serverPort": "8266"`, and `serverIP` set to the mini's
-address.
+It also needs `"nodeType": "mapped"` and `"serverURL": "http://aboriis-mini:8266"`, with
+`serverIP` and `serverPort` set to match.
+
+Use the name `aboriis-mini`, not an address. Tailscale answers for it wherever the two machines
+are. The direct cable's address, `10.10.10.3`, was used before and stopped the node dead when the
+cable was unplugged.
 
 The Tdarr login is on, so the node also needs `"apiKey"` set to `TDARR_API_KEY` from
 `docker-compose.env` on the mini. Without it the node never shows up.
 
-The node's version must match the server's. The version is shown at the top of the Tdarr web
-page.
+The node's version must match the server's, which is shown at the top of the Tdarr web page. A node
+of another version updates itself when it connects.
