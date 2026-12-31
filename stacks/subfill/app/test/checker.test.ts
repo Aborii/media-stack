@@ -517,3 +517,13 @@ test('a waiting fix whose copy is damaged ends, and says so', async () => {
   assert.equal(row.state, 'bad');
   assert.match(row.note!, /backup of Film\.ar\.srt is damaged/);
 });
+
+test('a damaged copy does not keep the other file from being put back', async () => {
+  const s = await waiting('a second Arabic file, which is fine');
+  await s.checker.fixNext();
+  writeFileSync(s.timing.fixes('working', 5).fixes[0].kept[0].backup, 'damaged');
+  for (const f of ['Film.ar.srt', 'Film.ar.hi.srt']) writeFileSync(s.at(f), 'late from Bazarr');
+  s.bazarr.jobs = async () => [];
+  await s.checker.settle();
+  assert.equal(s.read('Film.ar.hi.srt'), 'a second Arabic file, which is fine');
+});

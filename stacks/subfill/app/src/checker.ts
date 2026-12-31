@@ -376,17 +376,22 @@ export class Checker {
   private async putBack(fix: Fix, kept: Kept[]): Promise<void> {
     if (!kept.length) return;
     const aside = (p: string) => path.join(this.folderOf(fix), `replaced-${Date.now()}-${++parts}-${path.basename(p)}`);
+    let damaged: Damaged | null = null;
     for (const k of kept) {
       const now = await readOrNull(k.path);
       if (now && hashOf(now) === k.hash) continue;
       const body = await readFile(k.backup);
-      if (hashOf(body) !== k.hash) throw new Damaged(`the backup of ${path.basename(k.path)} is damaged, so it was left as it is`);
+      if (hashOf(body) !== k.hash) {
+        damaged = new Damaged(`the backup of ${path.basename(k.path)} is damaged, so it was left as it is`);
+        continue;
+      }
       if (now) await writeWhole(aside(k.path), now);
       await writeWhole(k.path, body, k.mtime);
     }
     for (const extra of await this.arabicBeside(fix.path, fix.video_path)) {
       if (!kept.some((k) => k.path === extra)) await rename(extra, aside(extra));
     }
+    if (damaged) throw damaged;
   }
 
   // Finishes the fixes that could not be put back for good when they ended, or
