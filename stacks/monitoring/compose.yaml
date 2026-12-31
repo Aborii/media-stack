@@ -228,6 +228,12 @@ services:
       # Portainer; what glances is here for is HOST metrics.
     volumes:
       - /:/rootfs:ro
+    healthcheck:
+      # The image's own check asks localhost, where this does not listen.
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://172.28.10.1:61208/healthz"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
 
   # A SECOND glances, sorted by CPU, which is the one the browser page
   # (glances-web) shows. It dates from when the process tiles could not sort for
@@ -263,6 +269,12 @@ services:
       # list pushed the temperatures off the bottom of the page. Read the
       # file's header for the one line that differs from the stock config.
       - ./glances/glances.conf:/etc/glances/glances.conf:ro
+    healthcheck:
+      # Its own port, for the same reason as above.
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://172.28.10.1:61209/healthz"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
 
   # A password gate in front of glances, so its dashboard opens in a browser
   # rather than needing an ssh tunnel every time.
