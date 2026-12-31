@@ -40,18 +40,18 @@ services:
     #
     # The desktop node is a mapped node: it reaches the same files through the
     # Samba share and translates /media and /temp to its own paths. Server and
-    # node versions must match exactly, so a bump of this image means
-    # re-downloading the node package on the desktop.
+    # node versions must match exactly. The desktop node looks after its own:
+    # "Auto update/downgrade non-Docker nodes" is on in Tdarr's options, so once
+    # it reaches a server of another version it fetches that version by itself.
     #
     # Was parked behind a compose profile from 2026-08-27 until the node
     # existed (2026-09-03), since a server with no node does nothing.
     #
     # Pinned rather than :latest because the node on the desktop must run the
-    # exact same version: a silent server upgrade (WUD, or a fresh pull on a
-    # new host) would leave the node unable to connect. 2.86.01 is the digest
-    # that ran on the Pi (sha256:45742f00...) and ships an amd64 build too.
-    # To upgrade, bump this tag and the node package on the desktop together.
-    image: ghcr.io/haveagitgat/tdarr:2.86.01
+    # exact same version, and a silent server upgrade (WUD, or a fresh pull on
+    # a new host) would drag it along untested. To upgrade, back up
+    # tdarr/server, bump this tag, and check that the desktop node followed.
+    image: ghcr.io/haveagitgat/tdarr:3.14.00
     container_name: tdarr
     restart: unless-stopped
     volumes:
@@ -73,9 +73,9 @@ services:
       - serverPort=${TDARR_SERVER_PORT:?err}
       - webUIPort=${WEBUI_PORT_TDARR:?err}
       # Login on. seededApiKey is created at startup and apiKey hands the same
-      # key to the internal node. 2.86 does not make the first account from
-      # it (newer versions do), so on a fresh install sign up as admin at
-      # once: until then anyone who reaches the page can. The desktop node
+      # key to the internal node. On a fresh install with no accounts, Tdarr 3
+      # also makes an admin user whose password is that key: sign in and change
+      # it. An existing account is left alone. The desktop node
       # needs the key too, in its tray's API Key field, or it stops
       # connecting.
       - auth=true
