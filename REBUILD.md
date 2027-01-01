@@ -48,14 +48,27 @@ and not the other is why "SSH works but every web UI times out".
 `/usr/local/sbin/host-firewall` (root-owned, so a branch or a half-saved edit
 in the checkout never runs as root). `systemd/media-stack-firewall.service`
 runs it after every docker restart, and the hotspot, the watchdog and
-`home-net-sync` run it too. The uplink is named in
-`/etc/default/media-stack-firewall`; its subnet is read from the radio on
-every run (never pinned). At boot the unit's run often comes before the Wi-Fi
-has an address and fails, leaving no rules (nothing blocked); `home-net-sync`
-applies them within a minute of the address coming. Only a **home network** is
-let in: one ticked as home on the hotspot page (the network the mini was on at
-install is listed first, in `/etc/wifi-hotspot/home-networks`). Any other
-network, a café's, gets ssh and Tailscale only.
+`home-net-sync` run it too. It filters both uplinks, each on its own: the
+cable to the router (`enp131s0`) and the Wi-Fi (named in
+`/etc/default/media-stack-firewall`). Each port's subnet is read from its own
+routes on every run (never pinned). At boot the unit's run often comes before
+either has an address and fails, leaving no rules (nothing blocked);
+`home-net-sync` applies them within a minute of an address coming. Only a
+**home network** is let in. The cable always counts as home. On the Wi-Fi, a
+network ticked as home on the hotspot page counts (the network the mini was on
+at install is listed first, in `/etc/wifi-hotspot/home-networks`). Any other
+Wi-Fi network, a café's, gets ssh and Tailscale only.
+
+**The cable to the router.** `enp131s0` takes its address from the router
+(DHCP, route metric 100, below the Wi-Fi's 600), so while it is plugged in
+everything goes over it. The watchdog switches the Wi-Fi off once the cable has
+worked for two checks in a row, and back on at the first check it fails
+(unplugged, or its router not answering), so the hotspot can only start when
+the cable does not work. `home-net-sync` and home-dns both follow the default
+route, so the home names point at the cable's address while it works, then at
+the Wi-Fi's. Moving from one to the other takes up to about two minutes (the
+watchdog's next check, then the Wi-Fi joining), during which the mini is not
+reachable on the home network.
 
 `libnss-mdns` is worth installing on Ubuntu Server too, so `ssh pcswitch.local`
 and friends work from the host. `pcswitch` itself does not need it: it asks
@@ -227,7 +240,9 @@ The mini does something else: with one radio, it becomes an access point only
 a garden, or to a new flat before the password is known. Nothing shares the air
 with an uplink, so the Pi's finding does not apply.
 
-- **How it starts.** `wifi-watchdog` (every minute) counts failed checks: a
+- **How it starts.** Only while the cable to the router does not work (see
+  above): with the cable working, the Wi-Fi is off and none of this runs.
+  `wifi-watchdog` (every minute) counts failed checks: a
   check passes when the router answers, to ping or to ARP, or the internet
   (1.1.1.1) does through the radio, so a router that ignores ping is left
   alone even while the internet is down. Its first run is 30
@@ -314,8 +329,8 @@ with an uplink, so the Pi's finding does not apply.
   once a network answers is from a join cut off half-way (a power cut): the
   new file stays only if the mini is on that network, and otherwise the copy
   from before comes back. Only a phone with a hotspot address may
-  post the form: containers, LXD guests and the cable to the PC can route to
-  10.42.0.1 too.
+  post the form: containers, LXD guests and devices on the cable's network can
+  route to 10.42.0.1 too.
 - **Getting back.** Every minute with nobody on the hotspot, the watchdog
   stops it and looks for a saved network: with none in range the hotspot is
   back within about 20 seconds. If one is in range but nothing answers on it
@@ -363,19 +378,22 @@ with an uplink, so the Pi's finding does not apply.
   before; the `home-mini` tunnel's route moves the same way, for a home
   network only (routes set by hand, on either, stay; the cloudflared step
   runs as aborii, never root); and `home.<domain>` and `*.home.<domain>`
-  point at the mini's address (the same token as home-dns). Only a private
+  point at the mini's address (the same token as home-dns). It follows the
+  cable while the cable has a route, else the Wi-Fi: the default route with
+  the lower metric, as the kernel and home-dns do, so the two never fight over
+  the records. Only a private
   subnet of `/30` or wider gets the Tailscale and tunnel routes. Tailscale is
   checked every run, the tunnel and the DNS every half hour, so a route or a
-  record changed by hand is put back. A network not marked as home, and one
-  that overlaps the cable to the PC (`10.10.10.0/24`), each get one Telegram
-  note. On
+  record changed by hand is put back. A Wi-Fi network not marked as home gets
+  one Telegram note. On
   its first run it keeps routes it did not add, so a route left from a move
   done by hand before install (an old `192.168.x.0/24`) is removed by hand
   once, in Tailscale's route settings or `cloudflared tunnel route ip delete`.
   A part that fails is
   tried the next minute; a crash still saves what was done. Nothing runs while
-  the hotspot is up (told by its marker, not its range: a real router can use
-  `10.42.0.0/24`). A new Tailscale range is approved by hand in the admin page.
+  the hotspot is up and the cable has no route (told by its marker, not its
+  range: a real router can use `10.42.0.0/24`). A new Tailscale range is
+  approved by hand in the admin page.
 - **The storage disk (`home-net-sync` too).** Docker and every app need
   `/srv/storage`. When it is missing, or still mounted from a disk pulled out
   (the kernel marks it `shutdown`; on 2026-12-30 it sat like that, Docker down,
@@ -430,7 +448,8 @@ python3 -I scripts/test_home_net_sync.py
 
 To try it without leaving: `sudo wifi-hotspot start`, then `sudo wifi-hotspot
 stop` from the hotspot or a screen (the mini has no other way in while it
-runs, unless the cable to the PC is plugged in). Run by hand, start and stop
+runs, unless the cable to the router is plugged in, in which case the watchdog
+stops the hotspot at its next check with no phone on it). Run by hand, start and stop
 take the watchdog's lock, so its every-minute check cannot stop a hotspot
 that is still coming up. With no phone on it, the watchdog takes the mini
 home again a minute or two after the start.

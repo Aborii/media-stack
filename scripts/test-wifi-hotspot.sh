@@ -16,7 +16,8 @@ setup() {
   : > "$T/log"
   export LOG=$T/log
   stub() { printf '#!/bin/sh\n%s\n' "$2" > "$T/bin/$1"; chmod +x "$T/bin/$1"; }
-  stub ping       'echo "ping $*" >> "$LOG"; case "$*" in *1.1.1.1*) exit ${PING_INTERNET_RC:-${PING_RC:-1}} ;; esac; exit ${PING_RC:-1}'
+  # The cable (eth) answers only when WIRED_PING_RC says so.
+  stub ping       'echo "ping $*" >> "$LOG"; case "$*" in *"-I eth"*) exit ${WIRED_PING_RC:-1} ;; *1.1.1.1*) exit ${PING_INTERNET_RC:-${PING_RC:-1}} ;; esac; exit ${PING_RC:-1}'
   stub sleep      'exit 0'
   stub modprobe   'echo "modprobe $*" >> "$LOG"'
   # As on the mini: networkd held no D-Bus name, so networkctl's reload and
@@ -47,8 +48,11 @@ exit 0'
   *"station dump"*) i=0; while [ $i -lt ${STATIONS:-0} ]; do echo "Station aa:bb:cc:dd:ee:0$i (on wlan)"; i=$((i+1)); done ;;
   *" link"*) [ -n "${LINK_SSID+x}" ] && printf "Connected to aa:bb:cc:dd:ee:ff (on wlan)\n\tSSID: %s\n\tfreq: 2437\n" "$LINK_SSID" ;;
 esac'
+  # The cable (eth) has a default route only when WIRED_GW is set (plugged in).
   stub ip         'echo "ip $*" >> "$LOG"
 case "$*" in
+  *"route show default dev eth"*) [ -n "${WIRED_GW:-}" ] && echo "default via $WIRED_GW dev eth proto dhcp" ;;
+  *"neigh show dev eth"*) ;;
   *"route show default"*) gw=${DEFAULT_GW-192.168.70.1}; [ -n "$gw" ] && echo "default via $gw dev wlan proto dhcp" ;;
   *"addr show"*) [ -e "$T/addr" ] && echo "    inet 10.42.0.1/24 brd 10.42.0.255 scope global wlan" ;;
   *"neigh show"*) [ -n "${NEIGH_REACHABLE:-}" ] && echo "${DEFAULT_GW-192.168.70.1} lladdr aa:bb:cc:dd:ee:ff REACHABLE" ;;
@@ -67,6 +71,7 @@ case "$*" in
   "start wifi-hotspot-page.service") exit ${PAGE_RC:-0} ;;
   "start wifi-hotspot-ap.service") exit ${AP_RC:-0} ;;
   *"is-active wifi-hotspot-ap.service"*) exit ${AP_ACTIVE_RC:-0} ;;
+  *"is-active netplan-wpa-wlan.service"*) exit ${CLIENT_ACTIVE_RC:-0} ;;
   *is-enabled*) [ -n "${FW_OFF:-}" ] && exit 1; exit 0 ;;
 esac
 exit 0'
@@ -81,13 +86,13 @@ exit ${HOTSPOT_RC:-0}'
   export PATH="$T/bin:$PATH" T
   export RUN_DIR=$T/run STATE_DIR=$T/state HOTSPOT_DIR=$T/hs HOTSPOT=$T/bin/hotspot
   export IF=wlan SETTLE=0 CLIENT_WAIT=0 SCAN_WAIT=0 JOIN_DELAY=0 NETPLAN_DIR=$T/netplan
-  export HOTSPOT_NET_FILE=$T/net/05-wifi-hotspot.network HOME_LIST=$T/home-networks
+  export HOTSPOT_NET_FILE=$T/net/05-wifi-hotspot.network HOME_LIST=$T/home-networks WIRED_IF=eth
   # The firewall script, run directly: logs, and fails when FW_RC says so.
   stub firewall   'echo "firewall WAN_IF=$WAN_IF" >> "$LOG"; exit ${FW_RC:-0}'
   export FIREWALL=$T/bin/firewall
   # Booted 100 s ago unless a test says otherwise, so no reboot is allowed.
   echo "100.00 200.00" > "$T/uptime"; export UPTIME_FILE=$T/uptime
-  unset FW_OFF SCAN_FAIL_ONCE NO_ADDR RELOAD_FAILS FW_RC PAGE_RC NO_DNS_LISTEN NO_WEB_LISTEN GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN NEIGH_REACHABLE LINK_SSID CUR_SSID
+  unset FW_OFF SCAN_FAIL_ONCE NO_ADDR RELOAD_FAILS FW_RC PAGE_RC NO_DNS_LISTEN NO_WEB_LISTEN GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN NEIGH_REACHABLE LINK_SSID CUR_SSID WIRED_GW WIRED_PING_RC CLIENT_ACTIVE_RC
 }
 
 teardown() { rm -rf "$T"; }
@@ -740,6 +745,67 @@ teardown
 setup; hs_env; joined
 hotspot join "$T/netplan/../password"; rc=$?
 check "join: a path that climbs out of the folder is refused" test "$rc" -ne 0
+teardown
+
+# ----------------------------------------------------- the cable to the router
+
+setup
+WIRED_GW=192.168.71.1 WIRED_PING_RC=0 watchdog
+check "cable works, first check: the Wi-Fi left on (two in a row first)" not_logged "systemctl stop netplan-wpa-wlan.service"
+check "... counted" test "$(cat "$T/run/wired-ok")" = 1
+WIRED_GW=192.168.71.1 WIRED_PING_RC=0 watchdog
+check "cable works twice: the Wi-Fi switched off" logged "systemctl stop netplan-wpa-wlan.service"
+check "... marked as turned off by the watchdog" test -e "$T/run/wifi-off"
+teardown
+
+setup
+echo 1 > "$T/run/wired-ok"; echo 5 > "$T/run/fails"; WIRED_GW=192.168.71.1 WIRED_PING_RC=0 KNOWN_RC=1 watchdog
+check "cable works, Wi-Fi failing: no hotspot" not_logged "hotspot start"
+check "... no Wi-Fi healing either" not_logged "modprobe"
+check "... the Wi-Fi's failure count cleared" test "$(cat "$T/run/fails")" = 0
+teardown
+
+setup
+echo 5 > "$T/run/wired-ok"; CLIENT_ACTIVE_RC=3 WIRED_GW=192.168.71.1 WIRED_PING_RC=0 watchdog
+check "cable works, Wi-Fi already off: nothing to do" not_logged "systemctl stop netplan-wpa-wlan.service"
+teardown
+
+setup
+echo 5 > "$T/run/wired-ok"; : > "$T/run/wifi-off"; echo 9 > "$T/run/fails"; WIRED_GW=192.168.71.1 PING_RC=1 watchdog
+check "cable router stops answering: the Wi-Fi back on at once" logged "systemctl start netplan-wpa-wlan.service"
+check "... the mark cleared" test ! -e "$T/run/wifi-off"
+check "... the cable's count reset" test "$(cat "$T/run/wired-ok")" = 0
+check "... no hotspot in the same minute" not_logged "hotspot start"
+teardown
+
+setup
+echo 5 > "$T/run/wired-ok"; : > "$T/run/wifi-off"; watchdog
+check "cable unplugged (no route): the Wi-Fi back on" logged "systemctl start netplan-wpa-wlan.service"
+teardown
+
+setup
+echo 1 > "$T/run/fails"; KNOWN_RC=1 watchdog
+check "no cable at all: as before, the hotspot at the 2nd failure" logged "hotspot start"
+check "... the Wi-Fi never switched off" not_logged "systemctl stop netplan-wpa-wlan.service"
+teardown
+
+setup
+: > "$T/hs/active"; echo 1 > "$T/run/wired-ok"; STATIONS=0 WIRED_GW=192.168.71.1 WIRED_PING_RC=0 watchdog
+check "cable starts working while the hotspot runs, nobody on it: the hotspot stops" logged "hotspot stop"
+check "... and does not come back" not_logged "hotspot start"
+check "... the Wi-Fi off" logged "systemctl stop netplan-wpa-wlan.service"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; echo 1 > "$T/run/wired-ok"; STATIONS=1 WIRED_GW=192.168.71.1 WIRED_PING_RC=0 watchdog
+check "cable works, a phone on the hotspot: the hotspot stays for now" not_logged "hotspot stop"
+check "... the Wi-Fi radio left to the hotspot" not_logged "systemctl stop netplan-wpa-wlan.service"
+teardown
+
+setup
+: > "$T/hs/firewall-stale"; echo 1 > "$T/run/wired-ok"; WIRED_GW=192.168.71.1 WIRED_PING_RC=0 watchdog
+check "cable works after the hotspot: the firewall re-read" logged "firewall WAN_IF=wlan"
+check "... the mark cleared" test ! -e "$T/hs/firewall-stale"
 teardown
 
 # ------------------------------------------------- the network audit, 2026-12-31

@@ -23,9 +23,11 @@ setup() {
   stub iptables  'echo "iptables $*" >> "$LOG"; case "$*" in *" -C "*) exit 1 ;; esac; exit 0'
   stub ip6tables 'echo "ip6tables $*" >> "$LOG"; case "$*" in *" -C "*) exit 1 ;; esac; exit 0'
   stub id 'echo 0'
-  # DEFAULT: the default route line; ROUTES: the kernel routes, \n-separated.
-  # ADDRS: the radio's addresses (ip -4 -o addr), \n-separated.
-  stub ip 'case "$*" in
+  # The Wi-Fi (wlan): DEFAULT, the default route line; ROUTES, the kernel
+  # routes; ADDRS, its addresses (ip -4 -o addr); \n-separated. The cable
+  # (eth): the same as EDEFAULT, EROUTES, EADDRS, empty (unplugged) unless set.
+  stub ip 'case "$*" in *"dev eth"*) DEFAULT=${EDEFAULT:-}; ROUTES=${EROUTES:-}; ADDRS=${EADDRS:-} ;; esac
+case "$*" in
   *"route show default"*) [ -n "${DEFAULT:-}" ] && printf "%s\n" "$DEFAULT" ;;
   *"proto kernel"*) printf "%b" "${ROUTES:-}" ;;
   *"addr show"*) printf "%b" "${ADDRS:-}" ;;
@@ -33,9 +35,9 @@ esac
 exit 0'
   # wifi-hotspot is-home: HOME_RC 0 home, 1 another network, 2 cannot tell.
   stub homecheck 'echo "is-home $* IF=$IF" >> "$LOG"; exit ${HOME_RC:-0}'
-  export PATH="$T/bin:$PATH" HOME_CHECK=$T/bin/homecheck FIREWALL_LOCK=$T/fw.lock WAN_IF=wlan
+  export PATH="$T/bin:$PATH" HOME_CHECK=$T/bin/homecheck FIREWALL_LOCK=$T/fw.lock WAN_IF=wlan WIRED_IF=eth
   export DEFAULT=$HOME_DEFAULT ROUTES=$HOME_ROUTES
-  unset HOME_RC LAN_CIDR
+  unset HOME_RC LAN_CIDR EDEFAULT EROUTES EADDRS
 }
 
 teardown() { rm -rf "$T"; }
@@ -58,17 +60,20 @@ before() { # $1 comes before $2 in the log
 fw() { bash "$HERE/host-firewall.sh" > "$T/out" 2>&1; echo $? > "$T/rc"; }
 
 setup; fw
-check "home network: let in" logged "iptables -A HOST-IN -s 192.168.71.0/24 -j ACCEPT"
+check "home network: let in" logged "iptables -A HOST-IN -i wlan -s 192.168.71.0/24 -j ACCEPT"
 check "home network: its devices reach published container ports" logged "iptables -A DOCKER-USER -i wlan -s 192.168.71.0/24 -j RETURN"
 check "home network: the home check is asked about the uplink" logged "is-home is-home IF=wlan"
-check "home network: ssh before the drop" before "iptables -A HOST-IN -p tcp --dport 22 -j ACCEPT" "iptables -A HOST-IN -j DROP"
+check "home network: ssh before the drop" before "iptables -A HOST-IN -i wlan -p tcp --dport 22 -j ACCEPT" "iptables -A HOST-IN -i wlan -j DROP"
+check "cable unplugged: still filtered, ready for when it comes" logged "iptables -A HOST-IN -i eth -j DROP"
+check "cable unplugged: no LAN let in on it" not_logged "iptables -A HOST-IN -i eth -s "
+check "nothing else (Tailscale, Docker's bridges) is dropped" not_logged "iptables -A HOST-IN -j DROP"
 teardown
 
 setup; HOME_RC=1 fw
 check "another network (a café): not let in" not_logged "-s 192.168.71.0/24 -j ACCEPT"
 check "another network: no container ports" not_logged "DOCKER-USER -i wlan -s 192.168.71.0/24 -j RETURN"
-check "another network: ssh still gets in" logged "iptables -A HOST-IN -p tcp --dport 22 -j ACCEPT"
-check "another network: Tailscale still gets in" logged "iptables -A HOST-IN -p udp --dport 41641 -j ACCEPT"
+check "another network: ssh still gets in" logged "iptables -A HOST-IN -i wlan -p tcp --dport 22 -j ACCEPT"
+check "another network: Tailscale still gets in" logged "iptables -A HOST-IN -i wlan -p udp --dport 41641 -j ACCEPT"
 check "another network: applied" test "$(cat "$T/rc")" = 0
 check "another network: says why" said "not a home network"
 teardown
@@ -103,9 +108,9 @@ teardown
 setup; DEFAULT='default via 100.64.0.1 proto dhcp src 100.64.3.9 metric 600' ROUTES= \
   ADDRS='3: wlan    inet 100.64.3.9/32 scope global dynamic wlan\n' fw
 check "a /32 lease (no subnet of its own): applied" test "$(cat "$T/rc")" = 0
-check "a /32 lease: nothing let in but ssh and Tailscale" not_logged "iptables -A HOST-IN -s "
+check "a /32 lease: nothing let in but ssh and Tailscale" not_logged "iptables -A HOST-IN -i wlan -s "
 check "a /32 lease: no container ports either" not_logged "DOCKER-USER -i wlan -s "
-check "a /32 lease: still ends in a drop" logged "iptables -A HOST-IN -j DROP"
+check "a /32 lease: still ends in a drop" logged "iptables -A HOST-IN -i wlan -j DROP"
 teardown
 
 # The default route's address with no subnet route yet, and not a /32 (a new
@@ -127,8 +132,48 @@ teardown
 
 # The hotspot itself: no default route, the radio's one subnet.
 setup; DEFAULT= ROUTES='10.42.0.0/24 proto kernel scope link src 10.42.0.1\n' fw
-check "hotspot: its subnet let in" logged "iptables -A HOST-IN -s 10.42.0.0/24 -j ACCEPT"
-check "hotspot: DHCP to it let in before the drop" before "iptables -A HOST-IN -p udp --sport 68 --dport 67 -j ACCEPT" "iptables -A HOST-IN -j DROP"
+check "hotspot: its subnet let in" logged "iptables -A HOST-IN -i wlan -s 10.42.0.0/24 -j ACCEPT"
+check "hotspot: DHCP to it let in before the drop" before "iptables -A HOST-IN -i wlan -p udp --sport 68 --dport 67 -j ACCEPT" "iptables -A HOST-IN -i wlan -j DROP"
+teardown
+
+# ------------------------------------------------------- the cable to the router
+
+CABLE_DEFAULT='default via 192.168.71.1 proto dhcp src 192.168.71.50 metric 100'
+CABLE_ROUTES='192.168.71.0/24 proto kernel scope link src 192.168.71.50 metric 100\n'
+
+# The cable working, the Wi-Fi off (no address): the usual state now.
+setup; DEFAULT= ROUTES= EDEFAULT=$CABLE_DEFAULT EROUTES=$CABLE_ROUTES fw
+check "cable, Wi-Fi off: applied" test "$(cat "$T/rc")" = 0
+check "cable, Wi-Fi off: the home network let in on the cable" logged "iptables -A HOST-IN -i eth -s 192.168.71.0/24 -j ACCEPT"
+check "cable, Wi-Fi off: its devices reach published container ports" logged "iptables -A DOCKER-USER -i eth -s 192.168.71.0/24 -j RETURN"
+check "cable: filtered, not left open as the old PC cable was" logged "iptables -A HOST-IN -i eth -j DROP"
+check "cable: new connections to containers from elsewhere dropped" logged "iptables -A DOCKER-USER -i eth -m conntrack --ctstate NEW -j DROP"
+check "cable: ssh and Tailscale in on it" logged "iptables -A HOST-IN -i eth -p tcp --dport 22 -j ACCEPT"
+check "cable, Wi-Fi off: the Wi-Fi still filtered" logged "iptables -A HOST-IN -i wlan -j DROP"
+check "cable, Wi-Fi off: the home check is not asked (nothing on the Wi-Fi)" not_logged "is-home"
+teardown
+
+setup; HOME_RC=1 DEFAULT= ROUTES= EDEFAULT=$CABLE_DEFAULT EROUTES=$CABLE_ROUTES fw
+check "the cable always counts as home (the home list is for Wi-Fi)" logged "iptables -A HOST-IN -i eth -s 192.168.71.0/24 -j ACCEPT"
+teardown
+
+# Both up at once (the minute before the watchdog turns the Wi-Fi off): each
+# port lets in its own subnet.
+setup; EDEFAULT=$CABLE_DEFAULT EROUTES=$CABLE_ROUTES fw
+check "cable and Wi-Fi both up: each lets in its own network" \
+  sh -c 'grep -qF "HOST-IN -i eth -s 192.168.71.0/24 -j ACCEPT" "$1" && grep -qF "HOST-IN -i wlan -s 192.168.71.0/24 -j ACCEPT" "$1"' _ "$T/log"
+teardown
+
+setup; HOME_RC=1 EDEFAULT=$CABLE_DEFAULT EROUTES=$CABLE_ROUTES fw
+check "cable plus a café Wi-Fi: the Wi-Fi's network not let in on the Wi-Fi" not_logged "iptables -A HOST-IN -i wlan -s "
+check "... the cable's still is" logged "HOST-IN -i eth -s 192.168.71.0/24 -j ACCEPT"
+teardown
+
+# The cable's lease settling (an address with no subnet route yet): the rules stay.
+setup; EDEFAULT='default via 192.168.71.1 proto dhcp src 192.168.71.51 metric 100' EROUTES= \
+  EADDRS='2: eth    inet 192.168.71.51/24 scope global dynamic eth\n' fw
+check "cable's lease settling: refuses, rules left as they are" test "$(cat "$T/rc")" -ne 0
+check "... touches no chain" not_logged "iptables"
 teardown
 
 echo

@@ -5,8 +5,9 @@ the storage disk, and nothing here may wait for it (2026-12-30: the disk was
 missing after a move, Docker stayed down, and home-dns, the DNS updater in
 Docker, never moved the record).
 
-Each run reads the network the Wi-Fi is on and, for anything not yet done for
-that network, does it:
+Each run reads the network the mini is on, through the cable to the router
+while it has a route, else through the Wi-Fi (the default route the kernel
+uses), and, for anything not yet done for that network, does it:
 
   firewall   host-firewall.sh re-reads the network, or devices on a new one
              are locked out; first, as it is local and lockouts matter most
@@ -17,16 +18,17 @@ that network, does it:
              put right within a minute
   tunnel     the Cloudflare tunnel's private route moves to the subnet, for
              the phone abroad (Cloudflare One Agent). Home networks only (the
-             setup page's "home network" box): a café's network gets none
-  dns        home.<domain> and *.home.<domain> point at the mini's address
+             cable always; on Wi-Fi the setup page's "home network" box): a
+             café's network gets none
+  dns        home.<domain> and *.home.<domain> point at the mini's address on
+             that network: the cable's while it works, else the Wi-Fi's
 
 The tunnel and the DNS are checked again every half hour, so a route or a
 record changed by hand is put back. Only a private subnet of /30 or wider gets
 the Tailscale and tunnel routes. Each step that fails is tried again the next
 minute; a step is only marked done when it worked. Nothing runs while the
-mini's own hotspot is up (no internet, and no home network). A network not
-marked as home, and a network that overlaps the cable to the PC, each get one
-Telegram note.
+mini's own hotspot is up and the cable has no route (no internet, and no home
+network). A Wi-Fi network not marked as home gets one Telegram note.
 
 It also watches the storage disk. When /srv/storage is missing, or still
 mounted from a device that is gone, a Telegram message says so. When the disk
@@ -55,7 +57,8 @@ import urllib.request
 # By name: this module's own http() below would hide the http package.
 from http.client import HTTPException
 
-IF = os.environ.get("IF", "wlp132s0f0")
+IF = os.environ.get("IF", "wlp132s0f0")          # the Wi-Fi
+WIRED_IF = os.environ.get("WIRED_IF", "enp131s0")  # the cable to the router
 ENV_FILE = os.environ.get("ENV_FILE", "/home/aborii/media-stack/docker-compose.env")
 STATE_FILE = os.environ.get("STATE_FILE", "/var/lib/home-net-sync/state.json")
 HOTSPOT_ACTIVE = os.environ.get("HOTSPOT_ACTIVE", "/run/wifi-hotspot/active")
@@ -65,9 +68,6 @@ CF_USER = os.environ.get("CF_USER", "aborii")
 TUNNEL = os.environ.get("TUNNEL", "home-mini")
 FIREWALL = os.environ.get("FIREWALL", "/usr/local/sbin/host-firewall")
 HOTSPOT = os.environ.get("HOTSPOT", "/usr/local/sbin/wifi-hotspot")
-# The cable to the PC (static in netplan): a home network over it would send
-# its devices' replies down the cable while the PC is on.
-CABLE_NET = os.environ.get("CABLE_NET", "10.10.10.0/24")
 RECHECK = {"tailscale": 0, "tunnel": 1800, "dns": 1800}
 # Seconds a join's pending home change holds back the "not home" note.
 CHANGE_FRESH = 600
@@ -671,29 +671,53 @@ def sync(state, env_text):
     return state
 
 
-def sync_network(state, env_text):
-    if os.path.exists(HOTSPOT_ACTIVE):
-        return state
-    _, addrs = run(["ip", "-4", "-o", "addr", "show", "dev", IF])
-    _, route = run(["ip", "-4", "route", "show", "default", "dev", IF])
+def uplink():
+    """(interface, address, subnet) the mini is reached by, or None: of the
+    cable and the Wi-Fi, the one whose default route has the lowest metric,
+    as the kernel picks (and home-dns, which points the names the same way),
+    the cable on a tie. The cable while it has a route, so, then the Wi-Fi.
+    None while the Wi-Fi would be it and the hotspot runs (no home network)."""
+    best = None
+    for dev in (WIRED_IF, IF):
+        _, route = run(["ip", "-4", "route", "show", "default", "dev", dev])
+        if not route.strip():
+            continue
+        m = re.search(r"\bmetric (\d+)", route)
+        metric = int(m.group(1)) if m else 0
+        if best is None or metric < best[0]:
+            best = (metric, dev, route)
+    if best is None:
+        return None
+    _, dev, route = best
+    if dev == IF and os.path.exists(HOTSPOT_ACTIVE):
+        return None
+    _, addrs = run(["ip", "-4", "-o", "addr", "show", "dev", dev])
     net = home_network(addrs, route)
-    if not net:
+    return (dev,) + net if net else None
+
+
+def sync_network(state, env_text):
+    link = uplink()
+    if not link:
         return state
-    address, subnet = net
+    dev, address, subnet = link
     done = state.setdefault("done", {})
     checked = state.setdefault("checked", {})
     now = time.time()
     # The firewall's rules go with every reboot (its unit can fail at boot,
-    # before the Wi-Fi has an address), so it is due once per boot as well as
-    # per network, and again when the network is ticked as home or unticked.
+    # before there is an address), so it is due once per boot as well as per
+    # network and per interface (each lets in its own subnet: moving from the
+    # cable to the Wi-Fi on the same router needs a new rule), and again when
+    # the network is ticked as home or unticked.
     boot = read(BOOT_ID_FILE).strip()
-    home = is_home()
+    # The cable always counts as home; the home list is for Wi-Fi networks.
+    home = dev == WIRED_IF or is_home()
     # Seeded from the last route recorded before this list existed.
     tunnel_added = state.setdefault(
         "tunnel_added", [done["tunnel"]] if done.get("tunnel") else [])
     # The firewall first: it is local, and a lockout matters most. A route for
     # a subnet nothing else can use (public, or a /31 or /32) is left out.
-    steps = {"firewall": (f"{boot}:{subnet}:{'home' if home else 'away'}", sync_firewall)}
+    steps = {"firewall": (f"{boot}:{dev}:{subnet}:{'home' if home else 'away'}", sync_firewall)}
     if routable(subnet):
         steps["tailscale"] = (subnet, lambda: sync_tailscale(subnet, done.get("tailscale")))
         if home:
@@ -710,31 +734,14 @@ def sync_network(state, env_text):
             checked[name] = now
         else:
             log(f"{name}: not done for {key}; trying again next minute")
-    # The notes last: each can wait on Telegram, and none may hold back the
+    # The note last: it can wait on Telegram, and must not hold back the
     # firewall or a route.
-    note_cable_overlap(state, subnet, env_text)
     if home:
         state.pop("away_noted", None)
         state.pop("away_unnamed", None)
     else:
         note_away(state, subnet, env_text)
     return state
-
-
-def note_cable_overlap(state, subnet, env_text):
-    """One Telegram note per network that overlaps the cable to the PC: its
-    devices in that range would be answered down the cable while the PC is
-    on. Nothing to fix by itself: the cable's address is a choice."""
-    if not ipaddress.ip_network(subnet).overlaps(ipaddress.ip_network(CABLE_NET)):
-        return
-    if state.get("cable_noted") == subnet:
-        return
-    log(f"network {subnet} overlaps the cable to the PC ({CABLE_NET})")
-    if telegram(env_text, f"aboriis-mini: this Wi-Fi network ({subnet}) overlaps the cable to "
-                          f"the PC ({CABLE_NET}). While the PC is on, devices in that range may "
-                          f"not reach the mini. To fix it, give the cable another range in "
-                          f"/etc/netplan/00-installer-config.yaml."):
-        state["cable_noted"] = subnet
 
 
 def main():

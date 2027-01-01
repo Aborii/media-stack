@@ -25,9 +25,13 @@ class Fake:
 
     def __init__(self, ts_routes=None, tunnel_routes=None, dns_content="192.168.70.240",
                  mounted=True, fail=(), firewall_off=False, disk=None, device=None,
-                 docker=True, home=0, addr=None, route=None, ssid=b"Flat 2"):
+                 docker=True, home=0, addr=None, route=None, ssid=b"Flat 2",
+                 wired_addr="", wired_route=""):
         self.calls = []
         self.ssid = ssid
+        # The cable to the router: unplugged (no address, no route) unless set.
+        self.wired_addr = wired_addr
+        self.wired_route = wired_route
         # wifi-hotspot is-home's exit: 0 home, 1 another network, 2 cannot tell.
         self.home = home
         self.addr = ADDR if addr is None else addr
@@ -56,9 +60,9 @@ class Fake:
             if f in line:
                 return 1, ""
         if cmd[:4] == ["ip", "-4", "-o", "addr"]:
-            return 0, self.addr
+            return 0, self.wired_addr if cmd[-1] == "enp131s0" else self.addr
         if cmd[:4] == ["ip", "-4", "route", "show"]:
-            return 0, self.route
+            return 0, self.wired_route if cmd[-1] == "enp131s0" else self.route
         if cmd[-1:] == ["current-ssid"]:
             return 0, "Flat 2"
         if cmd[:3] == ["tailscale", "debug", "prefs"]:
@@ -222,7 +226,8 @@ class Move(unittest.TestCase):
         self.assertEqual(set(f.dns.values()), {"192.168.71.182"})
         self.assertTrue(f.ran("env", "WAN_IF=wlp132s0f0"))
         self.assertEqual(state["done"], {"tailscale": "192.168.71.0/24", "tunnel": "192.168.71.0/24",
-                                         "dns": "192.168.71.182", "firewall": "boot-1:192.168.71.0/24:home"})
+                                         "dns": "192.168.71.182",
+                                         "firewall": "boot-1:wlp132s0f0:192.168.71.0/24:home"})
 
     def test_first_run_keeps_routes_it_did_not_add(self):
         # No record yet: the routes already there may be set by hand.
@@ -296,7 +301,7 @@ class Move(unittest.TestCase):
                   dns_content="192.168.71.182") as f:
             state = hns.sync(state, ENV)
         self.assertTrue(f.ran("env", "WAN_IF=wlp132s0f0"))
-        self.assertEqual(state["done"]["firewall"], "boot-1:192.168.71.0/24:home")
+        self.assertEqual(state["done"]["firewall"], "boot-1:wlp132s0f0:192.168.71.0/24:home")
 
     def test_second_run_changes_nothing(self):
         # Tailscale's settings are read every run (cheap, and a reset of them
@@ -390,7 +395,7 @@ class Hardening(unittest.TestCase):
             state = hns.sync({}, ENV)
         self.assertFalse(f.ran("tunnel", "route", "ip", "add"))
         self.assertEqual(f.tunnel, ["192.168.70.0/24"])
-        self.assertEqual(state["done"]["firewall"], "boot-1:192.168.71.0/24:away")
+        self.assertEqual(state["done"]["firewall"], "boot-1:wlp132s0f0:192.168.71.0/24:away")
         # Tailscale's route needs the owner's approval, and lets their own
         # devices reach the mini there; the DNS follows too.
         self.assertIn("192.168.71.0/24", f.ts_routes)
@@ -438,13 +443,6 @@ class Hardening(unittest.TestCase):
 
     def test_the_away_note_comes_after_the_firewall(self):
         with Fake(home=1) as f:
-            fw, note = self.note_order(f)
-        self.assertLess(fw, note)
-
-    def test_the_cable_note_comes_after_the_firewall(self):
-        addr = "7: wlp132s0f0    inet 10.10.10.50/24 scope global dynamic wlp132s0f0"
-        route = "default via 10.10.10.1 proto dhcp src 10.10.10.50 metric 600"
-        with Fake(addr=addr, route=route) as f:
             fw, note = self.note_order(f)
         self.assertLess(fw, note)
 
@@ -607,19 +605,73 @@ class Hardening(unittest.TestCase):
                 state = hns.sync({}, ENV)
             self.assertNotIn("dns", state["done"])
 
-    def test_a_network_over_the_cable_to_the_pc_is_noted_once(self):
+    def test_the_old_pc_cable_range_gets_no_note_any_more(self):
         addr = "7: wlp132s0f0    inet 10.10.10.50/24 scope global dynamic wlp132s0f0"
         route = "default via 10.10.10.1 proto dhcp src 10.10.10.50 metric 600"
         with Fake(addr=addr, route=route):
-            state = hns.sync({}, ENV)
-            state = hns.sync(state, ENV)
-            self.assertEqual(len(texts()), 1)
-            self.assertIn("cable", texts()[0])
-
-    def test_the_home_network_overlaps_nothing(self):
-        with Fake():
             hns.sync({}, ENV)
             self.assertEqual(texts(), [])
+
+
+WIRED_ADDR = "2: enp131s0    inet 192.168.71.50/24 metric 100 brd 192.168.71.255 scope global dynamic enp131s0"
+WIRED_ROUTE = "default via 192.168.71.1 proto dhcp src 192.168.71.50 metric 100"
+
+
+class Cable(unittest.TestCase):
+    """The cable to the router, beside the Wi-Fi."""
+
+    def test_the_cable_is_followed_while_it_has_a_route(self):
+        # The Wi-Fi off (the watchdog turns it off while the cable works).
+        with Fake(addr="", route="", wired_addr=WIRED_ADDR, wired_route=WIRED_ROUTE) as f:
+            state = hns.sync({}, ENV)
+        self.assertEqual(set(f.dns.values()), {"192.168.71.50"})
+        self.assertEqual(state["done"]["firewall"], "boot-1:enp131s0:192.168.71.0/24:home")
+        self.assertIn("192.168.71.0/24", f.ts_routes)
+
+    def test_with_both_up_the_cable_wins_on_its_lower_metric(self):
+        with Fake(wired_addr=WIRED_ADDR, wired_route=WIRED_ROUTE) as f:
+            hns.sync({}, ENV)
+        self.assertEqual(set(f.dns.values()), {"192.168.71.50"})
+
+    def test_a_lower_wifi_metric_wins_as_the_kernel_would(self):
+        route = "default via 192.168.71.1 proto dhcp src 192.168.71.182 metric 50"
+        with Fake(route=route, wired_addr=WIRED_ADDR, wired_route=WIRED_ROUTE) as f:
+            hns.sync({}, ENV)
+        self.assertEqual(set(f.dns.values()), {"192.168.71.182"})
+
+    def test_the_cable_always_counts_as_home(self):
+        with Fake(home=1, addr="", route="", wired_addr=WIRED_ADDR, wired_route=WIRED_ROUTE) as f:
+            state = hns.sync({}, ENV)
+            self.assertEqual(texts(), [])
+        self.assertTrue(f.ran("tunnel", "route", "ip", "add"))
+        self.assertTrue(state["done"]["firewall"].endswith(":home"))
+
+    def test_unplugged_the_wifi_takes_over_and_the_firewall_runs_again(self):
+        with Fake(addr="", route="", wired_addr=WIRED_ADDR, wired_route=WIRED_ROUTE) as f:
+            state = hns.sync({}, ENV)
+        with Fake(dns_content="192.168.71.50", ts_routes=["192.168.71.0/24"],
+                  tunnel_routes=["192.168.71.0/24"]) as f:
+            state = hns.sync(state, ENV)
+        # Same router, same subnet: but the Wi-Fi needs its own rule, and the
+        # names move to the Wi-Fi's address.
+        self.assertTrue(f.ran("env", "WAN_IF"))
+        self.assertEqual(state["done"]["firewall"], "boot-1:wlp132s0f0:192.168.71.0/24:home")
+        self.assertEqual(set(f.dns.values()), {"192.168.71.182"})
+        self.assertFalse(f.ran("tailscale", "set"))
+
+    def test_the_cable_is_followed_while_the_hotspot_runs(self):
+        # A phone kept the hotspot up after the cable came back: the cable is
+        # still the way in.
+        with Fake(wired_addr=WIRED_ADDR, wired_route=WIRED_ROUTE) as f:
+            open(hns.HOTSPOT_ACTIVE, "w").close()
+            hns.sync({}, ENV)
+        self.assertEqual(set(f.dns.values()), {"192.168.71.50"})
+
+    def test_nothing_with_neither_route(self):
+        with Fake(addr="", route="") as f:
+            state = hns.sync({}, ENV)
+        self.assertEqual(state.get("done", {}), {})
+        self.assertFalse(f.ran("env", "WAN_IF"))
 
 
 def texts():
