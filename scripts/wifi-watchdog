@@ -158,7 +158,16 @@ reboot_allowed() {
   [ "$up" -ge "$MIN_UPTIME" ] && [ $(($(date +%s) - last_boot)) -ge "$REBOOT_GAP" ]
 }
 
-start_hotspot() { "$HOTSPOT" start; }
+# The hotspot's start runs the firewall itself, in its own process. In the
+# minute the cable was bounced that run may see the cable with no address and
+# leave its home network out, so the next check runs it again.
+start_hotspot() {
+  "$HOTSPOT" start || return 1
+  if [ "$bounced_now" = 1 ]; then
+    touch "$HOTSPOT_DIR/firewall-retry"
+  fi
+  return 0
+}
 stop_hotspot() { "$HOTSPOT" stop; }
 
 # The hotspot let 10.42.0.0/24 through the firewall; the home network it is

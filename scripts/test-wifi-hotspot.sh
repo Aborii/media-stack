@@ -825,6 +825,24 @@ setup
 check "cable bounced while the hotspot's firewall waits for a retry: not this minute" test -e "$T/hs/firewall-retry"
 teardown
 
+# The hotspot's start runs the firewall itself, in its own process: in the
+# minute the cable was bounced that run may see the cable with no address, so
+# it is marked to be re-read next minute.
+setup
+: > "$T/hs/active"; STATIONS=0 KNOWN_RC=1 WIRED_GW=192.168.71.1 PING_RC=0 watchdog
+check "hotspot restarted in the minute the cable was bounced: firewall marked to retry" test -e "$T/hs/firewall-retry"
+teardown
+
+setup
+echo 1 > "$T/run/fails"; KNOWN_RC=1 WIRED_GW=192.168.71.1 watchdog
+check "hotspot started after failed checks, cable bounced: firewall marked to retry" test -e "$T/hs/firewall-retry"
+teardown
+
+setup
+echo 1 > "$T/run/fails"; KNOWN_RC=1 watchdog
+check "hotspot started with no bounce: no extra retry mark" test ! -e "$T/hs/firewall-retry"
+teardown
+
 setup
 : > "$T/hs/broken"; : > "$T/state/rebooted-before-hotspot"; : > "$T/hs/join-error"; echo 1 > "$T/run/wired-ok"
 WIRED_GW=192.168.71.1 WIRED_PING_RC=0 watchdog
