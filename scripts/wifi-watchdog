@@ -29,7 +29,8 @@
 IF=${IF:-wlp132s0f0}
 WIRED_IF=${WIRED_IF:-enp131s0}
 WIRED_AFTER=2              # checks in a row the cable works before the Wi-Fi goes off
-WIRED_BOUNCE_GAP=600       # seconds between bounces of a cable that carries nothing
+WIRED_BOUNCE_GAP=600       # seconds of uptime between bounces of a cable that carries nothing
+bounced_now=0              # set once this run bounces the cable
 # The router is read from the default route each run, so a new home network
 # (2026-12-02: 192.168.0.x -> 10.123.1.x) needs no edit here.
 GW=${GW:-$(ip -4 route show default dev "$IF" 2>/dev/null | awk '{print $3; exit}')}
@@ -167,6 +168,13 @@ reload_firewall() {
   # Missing is a failure, so the mark stays and it is tried again: counted as
   # done, the rules would keep the hotspot's subnet and lock home out.
   [ -x "$FIREWALL" ] || { echo "no firewall script at $FIREWALL"; return 1; }
+  # Not in the minute the cable was bounced: for a few seconds it has no
+  # address, and a run then would leave its home network out of the rules
+  # with the mark gone. The mark stays for the next check.
+  if [ "${bounced_now:-0}" = 1 ]; then
+    echo "the cable was just bounced; the firewall is re-read at the next check"
+    return 1
+  fi
   timeout "$FIREWALL_WAIT" env WAN_IF="$IF" "$FIREWALL"
 }
 
@@ -238,13 +246,18 @@ else
   # for a new lease: a dead path gets none, so the Wi-Fi carries the traffic;
   # a working one has its lease back in seconds. At most every
   # WIRED_BOUNCE_GAP, so a path that stays dead is not bounced every minute.
+  # Counted in uptime, which only moves forward (and /run starts empty at
+  # boot): a clock set back would hold the next bounce off for as long.
   if [ -n "$(ip -4 route show default dev "$WIRED_IF" 2>/dev/null)" ]; then
-    now=$(date +%s)
-    bounced=$(cat "$RUN_DIR/wired-bounced" 2>/dev/null || echo 0)
-    if [ $((now - bounced)) -ge "$WIRED_BOUNCE_GAP" ]; then
+    up=$(cut -d. -f1 "$UPTIME_FILE")
+    bounced=$(cat "$RUN_DIR/wired-bounced" 2>/dev/null) || bounced=
+    # Never bounced this boot, a time from before it (or from the clock), or
+    # a gap gone by.
+    if [ -z "$bounced" ] || [ "$bounced" -gt "$up" ] || [ $((up - bounced)) -ge "$WIRED_BOUNCE_GAP" ]; then
       echo "the cable has a route but nothing answers on it; bouncing its link"
-      [ "$DRY_RUN" = 1 ] || echo "$now" > "$RUN_DIR/wired-bounced"
+      [ "$DRY_RUN" = 1 ] || echo "$up" > "$RUN_DIR/wired-bounced"
       act bounce_wired
+      bounced_now=1
     fi
   fi
   if [ -e "$RUN_DIR/wifi-off" ]; then

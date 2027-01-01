@@ -794,8 +794,35 @@ check "... not bounced again within 10 minutes" not_logged "ip link set dev eth 
 teardown
 
 setup
-echo $(( $(date +%s) - 700 )) > "$T/run/wired-bounced"; WIRED_GW=192.168.71.1 PING_RC=0 watchdog
-check "cable still dead 10 minutes later: bounced again" logged "ip link set dev eth down"
+echo "1000.00 1.00" > "$T/uptime"; echo 300 > "$T/run/wired-bounced"; WIRED_GW=192.168.71.1 PING_RC=0 watchdog
+check "cable still dead 10 minutes (of uptime) later: bounced again" logged "ip link set dev eth down"
+teardown
+
+# The gap is counted in uptime: a clock set back (NTP fixing a fast clock)
+# must not hold the next bounce off.
+setup
+echo "1000.00 1.00" > "$T/uptime"; echo $(( $(date +%s) + 3600 )) > "$T/run/wired-bounced"; WIRED_GW=192.168.71.1 PING_RC=0 watchdog
+check "a bounce time from a clock that ran ahead: bounced anyway" logged "ip link set dev eth down"
+teardown
+
+setup
+echo "1000.00 1.00" > "$T/uptime"; echo 900 > "$T/run/wired-bounced"; WIRED_GW=192.168.71.1 PING_RC=0 watchdog
+check "bounced 100 s of uptime ago: not again yet" not_logged "ip link set dev eth down"
+teardown
+
+# In the minute the cable is bounced it has no address for a few seconds: a
+# firewall run then would leave its home network out, and clear the mark.
+setup
+: > "$T/hs/firewall-stale"; WIRED_GW=192.168.71.1 PING_RC=0 watchdog
+check "cable bounced, Wi-Fi connected, firewall marked stale: not re-read this minute" not_logged "firewall WAN_IF=wlan"
+check "... the mark kept for the next check" test -e "$T/hs/firewall-stale"
+: > "$T/log"; echo "9999.00 1.00" > "$T/uptime"; rm -f "$T/run/wired-bounced"; PING_RC=0 watchdog
+check "... next check, no bounce: re-read" logged "firewall WAN_IF=wlan"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; : > "$T/hs/firewall-retry"; STATIONS=1 WIRED_GW=192.168.71.1 watchdog
+check "cable bounced while the hotspot's firewall waits for a retry: not this minute" test -e "$T/hs/firewall-retry"
 teardown
 
 setup
