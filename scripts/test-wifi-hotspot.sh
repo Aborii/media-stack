@@ -781,6 +781,29 @@ teardown
 setup
 echo 5 > "$T/run/wired-ok"; : > "$T/run/wifi-off"; watchdog
 check "cable unplugged (no route): the Wi-Fi back on" logged "systemctl start netplan-wpa-wlan.service"
+check "... no link bounce (nothing to drop)" not_logged "ip link set dev eth down"
+teardown
+
+setup
+echo 5 > "$T/run/wired-ok"; : > "$T/run/wifi-off"; WIRED_GW=192.168.71.1 watchdog
+check "cable plugged in but carrying nothing: its link bounced, so its routes go" logged "ip link set dev eth down"
+check "... and brought back up" logged "ip link set dev eth up"
+check "... the Wi-Fi back on too" logged "systemctl start netplan-wpa-wlan.service"
+: > "$T/log"; WIRED_GW=192.168.71.1 watchdog
+check "... not bounced again within 10 minutes" not_logged "ip link set dev eth down"
+teardown
+
+setup
+echo $(( $(date +%s) - 700 )) > "$T/run/wired-bounced"; WIRED_GW=192.168.71.1 PING_RC=0 watchdog
+check "cable still dead 10 minutes later: bounced again" logged "ip link set dev eth down"
+teardown
+
+setup
+: > "$T/hs/broken"; : > "$T/state/rebooted-before-hotspot"; : > "$T/hs/join-error"; echo 1 > "$T/run/wired-ok"
+WIRED_GW=192.168.71.1 WIRED_PING_RC=0 watchdog
+check "cable works: a given-up hotspot may be tried again later" test ! -e "$T/hs/broken"
+check "... and the one reboot before the hotspot is free again" test ! -e "$T/state/rebooted-before-hotspot"
+check "... the page's old error gone" test ! -e "$T/hs/join-error"
 teardown
 
 setup

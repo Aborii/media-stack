@@ -21,12 +21,15 @@
 # The cable to the router comes first: once it has worked for two checks in a
 # row, the Wi-Fi is switched off (and the hotspot cannot start) for as long as
 # it keeps working. When it stops (unplugged, or its router gone), the Wi-Fi is
-# switched back on at once, and everything above applies again.
+# switched back on at once, and everything above applies again. A cable still
+# plugged in but carrying nothing has its link bounced, so its routes go and
+# the Wi-Fi carries the traffic.
 # Stop it with: sudo systemctl disable --now wifi-watchdog.timer
 
 IF=${IF:-wlp132s0f0}
 WIRED_IF=${WIRED_IF:-enp131s0}
 WIRED_AFTER=2              # checks in a row the cable works before the Wi-Fi goes off
+WIRED_BOUNCE_GAP=600       # seconds between bounces of a cable that carries nothing
 # The router is read from the default route each run, so a new home network
 # (2026-12-02: 192.168.0.x -> 10.123.1.x) needs no edit here.
 GW=${GW:-$(ip -4 route show default dev "$IF" 2>/dev/null | awk '{print $3; exit}')}
@@ -141,6 +144,13 @@ wifi_on() {
   rm -f "$RUN_DIR/wifi-off"
 }
 
+# Down and up again: networkd drops a link's lease and routes when its carrier
+# goes, and asks for a new lease when it comes back.
+bounce_wired() {
+  ip link set dev "$WIRED_IF" down
+  ip link set dev "$WIRED_IF" up
+}
+
 reboot_allowed() {
   up=$(cut -d. -f1 "$UPTIME_FILE")
   last_boot=$(cat "$STATE_DIR/last-reboot" 2>/dev/null || echo 0)
@@ -202,6 +212,11 @@ if wired_ok; then
     fi
   fi
   if [ "$wired_done" = 1 ]; then
+    # A network works: as in the Wi-Fi's own branch below, the next trouble
+    # may reboot before the hotspot once more, and the hotspot may be tried
+    # again (a hotspot given up before the cable must not stay given up).
+    [ "$DRY_RUN" = 1 ] || rm -f "$STATE_DIR/rebooted-before-hotspot" "$HOTSPOT_DIR/broken" \
+      "$HOTSPOT_DIR/ap-drops" "$HOTSPOT_DIR/join-error"
     if systemctl -q is-active "netplan-wpa-$IF.service"; then
       echo "the cable works; the Wi-Fi is off while it does"
       act wifi_off
@@ -216,6 +231,22 @@ if wired_ok; then
   fi
 else
   echo 0 > "$RUN_DIR/wired-ok"
+  # Plugged in but carrying nothing (a frozen router port, a switch that lost
+  # its uplink): networkd keeps the cable's lease and its routes, below the
+  # Wi-Fi's metric, for up to a day, so everything would still go down the
+  # dead cable. A bounce of the link drops them (the carrier goes) and asks
+  # for a new lease: a dead path gets none, so the Wi-Fi carries the traffic;
+  # a working one has its lease back in seconds. At most every
+  # WIRED_BOUNCE_GAP, so a path that stays dead is not bounced every minute.
+  if [ -n "$(ip -4 route show default dev "$WIRED_IF" 2>/dev/null)" ]; then
+    now=$(date +%s)
+    bounced=$(cat "$RUN_DIR/wired-bounced" 2>/dev/null || echo 0)
+    if [ $((now - bounced)) -ge "$WIRED_BOUNCE_GAP" ]; then
+      echo "the cable has a route but nothing answers on it; bouncing its link"
+      [ "$DRY_RUN" = 1 ] || echo "$now" > "$RUN_DIR/wired-bounced"
+      act bounce_wired
+    fi
+  fi
   if [ -e "$RUN_DIR/wifi-off" ]; then
     echo "the cable stopped working; the Wi-Fi is back on"
     act wifi_on

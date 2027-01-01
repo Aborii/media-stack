@@ -69,8 +69,9 @@ services:
     container_name: home-dns
     image: favonia/cloudflare-ddns:1
     restart: unless-stopped
-    # `local` reads the address the host would use to reach the internet,
-    # which is the Wi-Fi's LAN address. Inside a bridge network it would see
+    # `local` reads the address the host would use to reach the internet:
+    # the cable's LAN address while the cable has a route, else the Wi-Fi's
+    # (home-net-sync follows the same route). Inside a bridge network it would see
     # the container's own address instead.
     network_mode: host
     user: '1000:1000'

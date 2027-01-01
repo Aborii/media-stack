@@ -64,11 +64,15 @@ Wi-Fi network, a café's, gets ssh and Tailscale only.
 everything goes over it. The watchdog switches the Wi-Fi off once the cable has
 worked for two checks in a row, and back on at the first check it fails
 (unplugged, or its router not answering), so the hotspot can only start when
-the cable does not work. `home-net-sync` and home-dns both follow the default
-route, so the home names point at the cable's address while it works, then at
-the Wi-Fi's. Moving from one to the other takes up to about two minutes (the
-watchdog's next check, then the Wi-Fi joining), during which the mini is not
-reachable on the home network.
+the cable does not work. A cable still plugged in but carrying nothing keeps
+its lease and routes for up to a day, below the Wi-Fi's metric, so everything
+would still go down it: the watchdog then bounces its link (down and up, at
+most every 10 minutes), networkd drops those routes, and the Wi-Fi carries the
+traffic until the cable gets a lease again. `home-net-sync` and home-dns both
+follow the default route, so the home names point at the cable's address
+while it has one, then at the Wi-Fi's. Moving from one to the other takes up to
+about two minutes (the watchdog's next check, then the Wi-Fi joining), during
+which the mini is not reachable on the home network.
 
 `libnss-mdns` is worth installing on Ubuntu Server too, so `ssh pcswitch.local`
 and friends work from the host. `pcswitch` itself does not need it: it asks
