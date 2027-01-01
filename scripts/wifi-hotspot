@@ -9,7 +9,13 @@
 #                               failure put back what was there before (the
 #                               page's .bak, or nothing) and bring the hotspot back
 #   wifi-hotspot known-visible  exit 0 if a saved network is in range, 1 if not,
-#                               2 if the scan itself failed
+#                               2 if the scan itself failed (or cannot tell),
+#                               3 if none is seen but a hidden one is saved
+#                               (it never shows its name, so it may be)
+#   wifi-hotspot is-home        exit 0 if the radio is on a home network (one
+#                               ticked as home on the page) or runs the
+#                               hotspot, 1 if on another, 2 if it cannot tell
+#   wifi-hotspot current-ssid   print the name of the network the radio is on
 #
 # The wifi-watchdog decides when to start and stop it; the setup page calls
 # join. Everything that marks the hotspot as running lives in /run, so a reboot
@@ -38,8 +44,11 @@ DNS_PORT=${HOTSPOT_DNS_PORT:-5300}
 PAGE_PORT=${HOTSPOT_PAGE_PORT:-8099}
 LISTEN_WAIT=${LISTEN_WAIT:-10}
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
-FIREWALL=${FIREWALL:-/home/aborii/media-stack/scripts/host-firewall.sh}
+FIREWALL=${FIREWALL:-/usr/local/sbin/host-firewall}
 FIREWALL_WAIT=${FIREWALL_WAIT:-30}
+# The networks ticked as home on the setup page, one name per line (raw
+# bytes). Only those get the LAN let in by the firewall and a tunnel route.
+HOME_LIST=${HOME_LIST:-/etc/wifi-hotspot/home-networks}
 
 NET_FILE=$NET_DIR/05-wifi-hotspot.network
 
@@ -61,8 +70,49 @@ reload_firewall() {
   # Always re-run, even when its unit is disabled: disabling the unit does not
   # take the rules out (oneshot, no ExecStop), and rules left with the old
   # home subnet would lock the hotspot's phones out of the page and DNS.
-  [ -x "$FIREWALL" ] || return 0
+  # Missing is a failure, never "done": the rules would keep the old subnet.
+  [ -x "$FIREWALL" ] || { say "no firewall script at $FIREWALL"; return 1; }
   timeout "$FIREWALL_WAIT" env WAN_IF="$IF" "$FIREWALL"
+}
+
+# The network the radio is on now, from iw (which writes other bytes as
+# \xNN), as raw bytes; with the home list as $1, exit 0 if it is on it and 1
+# if not. Exit 2 when there is no network or it cannot be read.
+SSID_PY='
+import codecs, sys
+
+def current():
+    for line in sys.stdin.buffer.read().splitlines():
+        line = line.strip()
+        if line.startswith(b"SSID: "):
+            try:
+                return codecs.escape_decode(line[6:])[0] or None
+            except ValueError:
+                return None
+    return None
+
+name = current()
+if name is None:
+    sys.exit(2)
+if len(sys.argv) < 2:
+    sys.stdout.buffer.write(name)
+    sys.exit(0)
+try:
+    with open(sys.argv[1], "rb") as f:
+        home = {line.rstrip(b"\n") for line in f}
+except OSError:
+    sys.exit(2)
+sys.exit(0 if name in home else 1)
+'
+
+current_ssid() { iw dev "$IF" link 2>/dev/null | python3 -I -c "$SSID_PY"; }
+
+# The hotspot is always home: only phones with its password are on it. With
+# no list yet, "cannot tell" (2), which the firewall takes as home.
+is_home() {
+  [ -e "$RUN_DIR/active" ] && return 0
+  [ -f "$HOME_LIST" ] || return 2
+  iw dev "$IF" link 2>/dev/null | python3 -I -c "$SSID_PY" "$HOME_LIST"
 }
 
 # The saved networks, one SSID per line, read from the file netplan generated
@@ -122,6 +172,15 @@ if {s for s in saved if s} & visible:
     sys.exit(0)
 sys.exit(2 if None in saved else 1)
 ' "$RUN_DIR/saved"
+  rc=$?
+  # A hidden network never shows its name in a scan: with one saved and
+  # nothing else in range, say so (3). The watchdog heals as for a saved
+  # network in range, and while the hotspot runs tries the hidden one only
+  # every 10 minutes.
+  if [ "$rc" -eq 1 ] && grep -q '^[[:space:]]*scan_ssid=1' "$WPA_CONF" 2>/dev/null; then
+    return 3
+  fi
+  return "$rc"
 }
 
 write_ap_config() {
@@ -159,8 +218,14 @@ network={
 }
 EOF
   )
-  # Wins over netplan's 10-netplan-$IF.network while it exists: networkd uses
-  # the first file, by name, that matches.
+}
+
+# Wins over netplan's 10-netplan-$IF.network while it exists: networkd uses
+# the first file, by name, that matches. Written only once the hotspot is
+# marked active, so nothing that stops a start half-way (a Ctrl-C during the
+# scan) can leave it behind: at home it would give the radio 10.42.0.1 and a
+# DHCP server handing that out as everyone's router.
+write_net_file() {
   cat > "$NET_FILE" <<EOF
 [Match]
 Name=$IF
@@ -273,6 +338,11 @@ start() {
   # that stop (and the watchdog) will act on.
   touch "$RUN_DIR/active" || { say "cannot write $RUN_DIR"; return 1; }
   mark_firewall_stale
+  if ! write_net_file; then
+    say "cannot write $NET_FILE"
+    stop
+    return 1
+  fi
   systemctl stop "netplan-wpa-$IF.service"
   reload_network
   # Without its address the hotspot hands out nothing and the page cannot
@@ -306,7 +376,16 @@ start() {
   # watchdog runs the firewall again once a network answers. A run that
   # never left the firewall in place (no rules at all, as after a failed
   # boot run) lets the hotspot in too: HOST-IN drops nothing it does not have.
-  reload_firewall || say "WARNING: the firewall did not take the hotspot's network; only ssh will get through"
+  # firewall-retry has the watchdog try again every minute while the hotspot
+  # runs, so the page is reachable once the firewall run works. Marked before
+  # the run, so a start killed during it (the watchdog's time limit) still
+  # leaves it.
+  touch "$RUN_DIR/firewall-retry"
+  if reload_firewall; then
+    rm -f "$RUN_DIR/firewall-retry"
+  else
+    say "WARNING: the firewall did not take the hotspot's network; only ssh will get through until it does (retried every minute)"
+  fi
   say "running as $SSID at $ADDR"
 }
 
@@ -327,7 +406,7 @@ stop() {
   fi
   ip -4 addr del "$ADDR/24" dev "$IF" 2>/dev/null
   systemctl start "netplan-wpa-$IF.service"
-  rm -f "$RUN_DIR/active"
+  rm -f "$RUN_DIR/active" "$RUN_DIR/firewall-retry"
   # The page's list of networks belongs to this hotspot; a later one scans
   # afresh. Its last error stays, so a phone that comes back after a minute's
   # recheck still reads why a join failed: join and retry clear it when they
@@ -336,29 +415,64 @@ stop() {
   say "stopped; back to the saved networks"
 }
 
-# The default route through the radio, and the router on it answering, or the
-# internet through it for a router that ignores ping.
+# The default route through the radio, and the router on it answering: to
+# ping, or to ARP (a router that ignores ping still answers the ARP the ping
+# just sent, even with the internet down), or the internet through it.
 online() {
   gw=$(ip -4 route show default dev "$IF" 2>/dev/null | awk '{print $3; exit}')
   [ -n "$gw" ] || return 1
   ping -c 1 -W 2 -I "$IF" "$gw" >/dev/null 2>&1 ||
+    ip -4 neigh show dev "$IF" "$gw" 2>/dev/null | grep -qw REACHABLE ||
     ping -c 1 -W 2 -I "$IF" 1.1.1.1 >/dev/null 2>&1
 }
 
 # What the page set aside comes back (a network joined earlier), or the new
-# file goes.
+# file goes. The page's change to the home list goes too: a failed try
+# changes nothing.
 restore_previous() {
   if [ -f "$1.bak" ]; then mv -f "$1.bak" "$1"; else rm -f "$1"; fi
+  rm -f "$RUN_DIR/home-change"
+}
+
+# The page's tick or untick of "home network" for the network just joined,
+# applied only now that it answers: one line, +name, -name, or = (only make
+# the list, so the box counts from now on).
+apply_home_change() {
+  [ -f "$RUN_DIR/home-change" ] || return 0
+  python3 -I -c '
+import os, sys
+change, path = sys.argv[1], sys.argv[2]
+with open(change, "rb") as f:
+    line = f.read().rstrip(b"\n")
+op, name = line[:1], line[1:]
+try:
+    with open(path, "rb") as f:
+        names = {n.rstrip(b"\n") for n in f if n.rstrip(b"\n")}
+except FileNotFoundError:
+    names = set()
+if op == b"+" and name:
+    names.add(name)
+elif op == b"-":
+    names.discard(name)
+tmp = path + ".tmp"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "wb") as f:
+    f.write(b"".join(n + b"\n" for n in sorted(names)))
+os.replace(tmp, path)
+' "$RUN_DIR/home-change" "$HOME_LIST" || say "could not update the home list $HOME_LIST"
+  rm -f "$RUN_DIR/home-change"
 }
 
 join() {
   file=$1
+  # Refused before anything is tried: the page's home change goes too, or a
+  # leftover would hold back home-net-sync's "not home" note for good.
   case $file in
-    */../*) say "not a joined-network file: $file"; return 1 ;;
+    */../*) rm -f "$RUN_DIR/home-change"; say "not a joined-network file: $file"; return 1 ;;
     "$NETPLAN_DIR"/70-joined-*.yaml) ;;
-    *) say "not a joined-network file: $file"; return 1 ;;
+    *) rm -f "$RUN_DIR/home-change"; say "not a joined-network file: $file"; return 1 ;;
   esac
-  [ -f "$file" ] || { say "no such file: $file"; return 1; }
+  [ -f "$file" ] || { rm -f "$RUN_DIR/home-change"; say "no such file: $file"; return 1; }
   # The watchdog takes this lock too, so it never restarts the radio while a
   # join is waiting for the new network.
   exec 9>"$RUN_DIR/lock"
@@ -377,16 +491,26 @@ join() {
   if netplan generate && netplan apply; then
     waited=0
     while [ "$waited" -lt "$JOIN_WAIT" ]; do
-      if online; then rm -f "$file.bak"; say "joined"; return 0; fi
+      if online; then rm -f "$file.bak"; apply_home_change; say "joined"; return 0; fi
       sleep 5
       waited=$((waited + 5))
     done
+    why="no answer within $JOIN_WAIT seconds; check the password and that the network is in range"
+  else
+    why="the mini could not apply its settings"
   fi
-  ssid=$(sed -n 's/^ *"\(.*\)":\( {}\)\{0,1\}$/\1/p' "$file" | head -n 1)
+  # The page writes the name as a JSON string (non-ASCII as \uXXXX): read
+  # back as JSON, so the message shows the real name.
+  ssid=$(sed -n 's/^ *\("[^"\\]*\(\\.[^"\\]*\)*"\):\( {}\)\{0,1\}$/\1/p' "$file" | head -n 1 |
+    python3 -I -c 'import json, sys
+try:
+    sys.stdout.write(json.loads(sys.stdin.read()))
+except ValueError:
+    pass')
   restore_previous "$file"
   netplan generate && netplan apply
   rm -f "$RUN_DIR/scan"
-  printf 'Could not join %s. Nothing changed; check the password and try again.\n' "$ssid" > "$RUN_DIR/join-error"
+  printf 'Could not join %s: %s. Nothing changed; try again.\n' "${ssid:-the network}" "$why" > "$RUN_DIR/join-error"
   if start; then say "could not join; hotspot back"; else say "could not join, and the hotspot did not come back"; fi
   return 1
 }
@@ -436,5 +560,7 @@ case ${1:-} in
   join) join "${2:-}" ;;
   retry) retry ;;
   known-visible) known_visible ;;
-  *) echo "usage: wifi-hotspot start|stop|join <file>|retry|known-visible" >&2; exit 2 ;;
+  is-home) is_home ;;
+  current-ssid) current_ssid ;;
+  *) echo "usage: wifi-hotspot start|stop|join <file>|retry|known-visible|is-home|current-ssid" >&2; exit 2 ;;
 esac

@@ -20,9 +20,15 @@ Standard library only, so it runs on the host's own Python with nothing to
 install. Installed to /usr/local/lib/wifi-hotspot/page.py and run by
 wifi-hotspot-page.service; started and stopped with the hotspot.
 
-Only phones that know the hotspot's password reach it: it listens on the
-hotspot's address alone, and the firewall only lets that address in while the
-hotspot runs.
+It listens on the hotspot's address alone, and the firewall lets the hotspot's
+phones in only while it runs. Containers and LXD guests on the mini can also
+load the page (the firewall leaves the mini's own bridges alone), but only a
+phone on the hotspot can post the join or retry forms (may_join).
+
+A network joined here counts as home only when its "home network" box is
+ticked: its name goes on HOME_LIST once the join works, and only home
+networks get their devices let in to the mini's apps and Samba, and a tunnel
+route (host-firewall.sh, home_net_sync.py, `wifi-hotspot is-home`).
 """
 
 import codecs
@@ -34,7 +40,9 @@ import os
 import re
 import socket
 import struct
+import shutil
 import subprocess
+import tempfile
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,7 +63,9 @@ CADDYFILE = os.environ.get(
 RUN_DIR = os.environ.get("RUN_DIR", "/run/wifi-hotspot")
 NETPLAN_DIR = os.environ.get("NETPLAN_DIR", "/etc/netplan")
 HOTSPOT = os.environ.get("HOTSPOT", "/usr/local/sbin/wifi-hotspot")
+HOME_LIST = os.environ.get("HOME_LIST", "/etc/wifi-hotspot/home-networks")
 HOTSPOT_NET = ipaddress.ip_network(f"{ADDR}/24", strict=False)
+NETPLAN_CHECK_WAIT = 30
 JOIN_UNIT = "wifi-hotspot-join"
 MAX_BODY = 4096
 
@@ -241,10 +251,14 @@ def validate(ssid, password):
     return None
 
 
-def netplan_yaml(iface, ssid, password):
+def netplan_yaml(iface, ssid, password, hidden=False):
     """The netplan file for one network. Strings are written as JSON, which is
-    valid YAML, so quotes and backslashes in a name or password stay data."""
-    name = json.dumps(ssid, ensure_ascii=False)
+    valid YAML, so quotes and backslashes in a name or password stay data;
+    ASCII-only, so no character YAML refuses raw (U+0080 to U+009F, U+2028)
+    reaches the file: one would make netplan reject every file at boot, and
+    the mini would come up with no network at all. A hidden network has to be
+    asked for by name (wpa_supplicant's scan_ssid)."""
+    name = json.dumps(ssid)
     lines = [
         "network:",
         "  version: 2",
@@ -253,11 +267,84 @@ def netplan_yaml(iface, ssid, password):
         "      dhcp4: true",
         "      access-points:",
     ]
+    settings = []
+    if hidden:
+        settings.append("          hidden: true")
     if password:
-        lines += [f"        {name}:", f"          password: {json.dumps(password)}"]
+        settings.append(f"          password: {json.dumps(password)}")
+    if settings:
+        lines += [f"        {name}:"] + settings
     else:
         lines += [f"        {name}: {{}}"]
     return "\n".join(lines) + "\n"
+
+
+def netplan_accepts(path, text):
+    """Whether netplan takes every saved file with `text` in place of `path`,
+    checked on copies in a scratch folder before anything is written to
+    /etc/netplan: a file it refuses there makes it refuse them all, at the
+    next join and at boot, and a join cut off before it could remove one
+    (a power cut) would leave the mini with no network."""
+    with tempfile.TemporaryDirectory(dir=RUN_DIR) as root:
+        etc = os.path.join(root, "etc", "netplan")
+        os.makedirs(etc)
+        for entry in os.listdir(NETPLAN_DIR):
+            src = os.path.join(NETPLAN_DIR, entry)
+            if entry.endswith(".yaml") and src != path and os.path.isfile(src):
+                shutil.copy2(src, os.path.join(etc, entry))
+        fd = os.open(os.path.join(etc, os.path.basename(path)), os.O_WRONLY | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            r = subprocess.run(["netplan", "generate", "--root-dir", root], check=False,
+                               capture_output=True, text=True, timeout=NETPLAN_CHECK_WAIT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"netplan check could not run: {e}", flush=True)
+            return False
+        if r.returncode != 0:
+            print(f"netplan refused the new network: {r.stderr.strip()}", flush=True)
+        return r.returncode == 0
+
+
+def read_home():
+    """The names on HOME_LIST, as bytes (as `wifi-hotspot is-home` compares
+    them; the installer writes the network's name as the radio has it). An
+    unreadable list shows no box ticked; it never stops the page."""
+    try:
+        with open(HOME_LIST, "rb") as f:
+            return {line.rstrip(b"\n") for line in f if line.rstrip(b"\n")}
+    except FileNotFoundError:
+        return set()
+    except OSError as e:
+        print(f"cannot read {HOME_LIST}: {e}", flush=True)
+        return set()
+
+
+def home_change_path():
+    """The join's pending change to HOME_LIST: `wifi-hotspot join` applies it
+    once the network answers, and drops it if not."""
+    return os.path.join(RUN_DIR, "home-change")
+
+
+def home_change(ssid, home, was_home):
+    """What a join should do to HOME_LIST once it works, as the line
+    `wifi-hotspot join` applies (b"+name", b"-name", b"=" to only create the
+    list), or None for nothing. Written to HOME_CHANGE, never to the list
+    itself: a join that fails must change nothing.
+
+    The box only ever adds. It takes a network off only when it was shown
+    ticked (a listed network tapped) and then unticked: a home network typed
+    by name, with the box left as it starts, must never lose its place.
+    With no list yet, the first join creates one, so the box means what it
+    says from then on (with no list, every network counts as home)."""
+    name = ssid.encode("utf-8")
+    if home:
+        return b"+" + name
+    if was_home:
+        return b"-" + name
+    if not os.path.exists(HOME_LIST):
+        return b"="
+    return None
 
 
 def joined_path(ssid):
@@ -267,13 +354,18 @@ def joined_path(ssid):
     return os.path.join(NETPLAN_DIR, f"70-joined-{digest}.yaml")
 
 
-def write_private(path, text):
-    """Write through a temp file and rename, mode 600: netplan refuses files
-    others can read, and a half-written file must never be picked up."""
+def write_private(path, data):
+    """Write text or bytes through a temp file and rename, mode 600: netplan
+    refuses files others can read, and a half-written file must never be
+    picked up."""
     tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
+    if isinstance(data, bytes):
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    else:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
     os.replace(tmp, path)
 
 
@@ -348,6 +440,9 @@ details.card{background:var(--card);border:1px solid var(--line);border-radius:.
 details.card summary{cursor:pointer;font-weight:600}
 details.card p{color:var(--muted);margin:.6rem 0}
 label{display:block;margin-top:.7rem;font-size:.9rem;color:var(--muted)}
+label.check{color:var(--text)}
+label.check input{width:auto;margin:0 .45rem 0 0;vertical-align:middle}
+label.check span{display:block;margin:.15rem 0 0 1.6rem;font-size:.8rem;color:var(--muted)}
 input{width:100%;padding:.65rem .75rem;font-size:1rem;border:1px solid var(--line);border-radius:.5rem;background:var(--bg);color:var(--text)}
 button{margin-top:1rem;padding:.65rem 1.4rem;font-size:1rem;border:0;border-radius:.5rem;background:var(--accent);color:#fff;font-weight:600}
 #find{margin:1rem 0 .25rem}
@@ -400,6 +495,9 @@ document.querySelectorAll('.net').forEach(function(n){
     n.classList.add('picked');
     var ssid=document.getElementById('ssid'),pw=document.getElementById('password');
     ssid.value=n.dataset.ssid;
+    document.getElementById('home').checked=n.dataset.home==='1';
+    document.getElementById('was_home').value=n.dataset.home;
+    document.getElementById('hidden').checked=false;
     pw.placeholder=n.dataset.open==='1'?'Open network: leave empty':'';
     (n.dataset.open==='1'?ssid:pw).focus();
   });
@@ -407,7 +505,7 @@ document.querySelectorAll('.net').forEach(function(n){
 """
 
 
-def render_networks(networks):
+def render_networks(networks, home=frozenset()):
     esc = html.escape
     if not networks:
         return ('<p class="empty">No networks were seen before the hotspot started. '
@@ -417,8 +515,9 @@ def render_networks(networks):
         bars = signal_bars(level)
         lit = "".join(f'<i class="{"on" if i < bars else ""}"></i>' for i in range(4))
         tag = "open" if is_open else ""
+        is_home = 1 if ssid.encode("utf-8") in home else 0
         items.append(
-            f'<button type="button" class="net" data-ssid="{esc(ssid)}" data-open="{1 if is_open else 0}">'
+            f'<button type="button" class="net" data-ssid="{esc(ssid)}" data-open="{1 if is_open else 0}" data-home="{is_home}">'
             f'<span class="ssid">{esc(ssid)}</span>'
             f'<span class="meta">{tag}<span class="bars" aria-label="signal {bars} of 4">{lit}</span></span>'
             f'</button>'
@@ -426,7 +525,7 @@ def render_networks(networks):
     return f'<div class="nets">{"".join(items)}</div>'
 
 
-def render_page(services, ports, domain, networks, error):
+def render_page(services, ports, domain, networks, error, home=frozenset()):
     esc = html.escape
     # Port 80 on the hotspot is sent to this page (the sign-in redirect), so
     # the dashboard is reached by name only; port 0 marks a site with no single
@@ -471,10 +570,15 @@ below work. To get back online, join a Wi-Fi.
 <p>Tap a network the mini saw before the hotspot started, or type its name.
 The hotspot turns off while the mini tries it. If it cannot join within about
 two minutes, the hotspot comes back and this page says why.</p>
-{render_networks(networks)}
+{render_networks(networks, home)}
 <form method="post" action="/join">
 <label>Network name<input id="ssid" name="ssid" required maxlength="32" autocomplete="off"></label>
 <label>Password (empty for an open network)<input id="password" name="password" type="password" maxlength="64" autocomplete="off"></label>
+<label class="check"><input id="home" name="home" type="checkbox" value="1"> This is my home network
+<span>Everyone on it can reach the mini's apps and shared folders. Leave it off at a café or a friend's: there only ssh and Tailscale get in.</span></label>
+<input id="was_home" name="was_home" type="hidden" value="">
+<label class="check"><input id="hidden" name="hidden" type="checkbox" value="1"> Hidden network
+<span>Only for a network that does not show its name.</span></label>
 <button type="submit">Join</button>
 </form></details>
 <input id="find" type="search" placeholder="Find a service" autocomplete="off" aria-label="Find a service">
@@ -533,6 +637,7 @@ class Handler(BaseHTTPRequestHandler):
             HOME_DOMAIN,
             read_scan(read_text(os.path.join(RUN_DIR, "scan"))),
             read_text(os.path.join(RUN_DIR, "join-error")).strip(),
+            read_home(),
         )
         self.send_html(200, page, head)
 
@@ -564,7 +669,9 @@ class Handler(BaseHTTPRequestHandler):
         )
         ssid = form.get("ssid", [""])[0]
         password = form.get("password", [""])[0]
-        status, message = handle_join(ssid, password)
+        status, message = handle_join(
+            ssid, password, hidden="hidden" in form, home="home" in form,
+            was_home=form.get("was_home", [""])[0] == "1")
         self.send_html(status, render_message(message))
 
     def log_message(self, fmt, *args):
@@ -609,15 +716,15 @@ def handle_retry():
     )
 
 
-def handle_join(ssid, password):
+def handle_join(ssid, password, hidden=False, home=False, was_home=False):
     """(HTTP status, message) for one join request. One at a time: the check
     for a running join and the file writes must not interleave between two
     requests."""
     with JOIN_LOCK:
-        return _handle_join(ssid, password)
+        return _handle_join(ssid, password, hidden, home, was_home)
 
 
-def _handle_join(ssid, password):
+def _handle_join(ssid, password, hidden, home, was_home):
     error = validate(ssid, password)
     if error:
         return 400, error
@@ -625,22 +732,43 @@ def _handle_join(ssid, password):
     # running join would be applied by it without ever being tried.
     if join_running():
         return 409, "The mini is already trying a network. Wait for it to finish."
+    # Hidden only when ticked: a saved hidden network means the watchdog can
+    # never be sure none is in range, so it is not set behind anyone's back.
     path = joined_path(ssid)
+    text = netplan_yaml(IFACE, ssid, password, hidden)
+    if not netplan_accepts(path, text):
+        return 400, ("The mini could not save that network: its Wi-Fi settings refused it. "
+                     "Nothing changed; check the name and try again.")
     # A network joined before is kept aside, so a failed retry (a typo, out of
     # range) puts it back instead of losing it. `wifi-hotspot join` restores
     # or drops this; netplan ignores the name, as it does not end in .yaml.
     # A .bak already there is older and was last known good (a join cut off by
     # a power cut leaves the untried file beside it): keep it, never replace it
     # with the untried one.
+    # The home box's change waits beside the join, applied only once the
+    # network answers; written first, so one that cannot be saved leaves
+    # nothing half-done.
+    change = home_change(ssid, home, was_home)
+    try:
+        if change is None:
+            if os.path.exists(home_change_path()):
+                os.remove(home_change_path())
+        else:
+            write_private(home_change_path(), change + b"\n")
+    except OSError as e:
+        print(f"cannot write {home_change_path()}: {e}", flush=True)
+        return 500, "Could not save whether this is a home network. Nothing changed."
     backup = path + ".bak"
     if os.path.exists(path) and not os.path.exists(backup):
         os.replace(path, backup)
-    write_private(path, netplan_yaml(IFACE, ssid, password))
+    write_private(path, text)
     if not start_join(path):
         if os.path.exists(backup):
             os.replace(backup, path)
         else:
             os.remove(path)
+        if os.path.exists(home_change_path()):
+            os.remove(home_change_path())
         return 500, "Could not start joining. Nothing changed."
     return 202, (
         f"Joining {ssid}. The hotspot turns off now. If the mini joins, reach it "

@@ -44,10 +44,18 @@ never traverse `INPUT` because Docker routes them through `FORWARD`. Doing one
 and not the other is why "SSH works but every web UI times out".
 
 **On the mini (Ubuntu Server)** the same rules come from this repo instead:
-`scripts/host-firewall.sh`, run at boot and after every docker restart by
-`systemd/media-stack-firewall.service` (install steps in that file). The uplink
-is named in `/etc/default/media-stack-firewall`, since at boot the Wi-Fi may not
-have a route to guess it from yet.
+`scripts/host-firewall.sh`, installed by `scripts/install-wifi-hotspot.sh` as
+`/usr/local/sbin/host-firewall` (root-owned, so a branch or a half-saved edit
+in the checkout never runs as root). `systemd/media-stack-firewall.service`
+runs it after every docker restart, and the hotspot, the watchdog and
+`home-net-sync` run it too. The uplink is named in
+`/etc/default/media-stack-firewall`; its subnet is read from the radio on
+every run (never pinned). At boot the unit's run often comes before the Wi-Fi
+has an address and fails, leaving no rules (nothing blocked); `home-net-sync`
+applies them within a minute of the address coming. Only a **home network** is
+let in: one ticked as home on the hotspot page (the network the mini was on at
+install is listed first, in `/etc/wifi-hotspot/home-networks`). Any other
+network, a café's, gets ssh and Tailscale only.
 
 `libnss-mdns` is worth installing on Ubuntu Server too, so `ssh pcswitch.local`
 and friends work from the host. `pcswitch` itself does not need it: it asks
@@ -220,8 +228,9 @@ a garden, or to a new flat before the password is known. Nothing shares the air
 with an uplink, so the Pi's finding does not apply.
 
 - **How it starts.** `wifi-watchdog` (every minute) counts failed checks: a
-  check passes when the router answers, or the internet (1.1.1.1) does through
-  the radio, so a router that ignores ping is left alone. Its first run is 30
+  check passes when the router answers, to ping or to ARP, or the internet
+  (1.1.1.1) does through the radio, so a router that ignores ping is left
+  alone even while the internet is down. Its first run is 30
   seconds after boot. From the second failure (about a minute and a half
   after a boot with no Wi-Fi), it asks `wifi-hotspot known-visible`: if no saved network is in the
   scan, it runs `wifi-hotspot start` instead of the usual restart, driver
@@ -236,7 +245,12 @@ with an uplink, so the Pi's finding does not apply.
   start, falls back to the usual healing. netplan 1.2
   writes saved names as `ssid=P"..."` with octal escapes, `wpa_cli` with hex
   ones; both are decoded to bytes before comparing, so a name like `café`
-  still matches.
+  still matches. A hidden network never shows its name in a scan: with one
+  saved and nothing else in range, it may still be there, so the usual
+  healing comes first (restart, driver reload, the one reboot) and the
+  hotspot from the 10th failed check. While the hotspot runs, the hidden
+  network is tried every 10 minutes (instead of every minute, so the hotspot
+  is not down half the time), and kept if the radio rejoined it meanwhile.
 - **What runs.** wpa_supplicant in access-point mode (`aboriis-mini`, WPA2,
   2.4 GHz channel 6; the card will not start an AP on 5 GHz under its
   regulatory rules) and a systemd-networkd file in `/run` that gives the radio
@@ -246,10 +260,14 @@ with an uplink, so the Pi's finding does not apply.
   name, and `networkctl`'s reload and reconfigure failed. The hotspot checks
   that the radio really has `10.42.0.1` before it starts the access point,
   and goes back to the saved networks if not. A firewall that does not take
-  the hotspot's network only gets a warning: ssh still gets through, and
-  tearing the hotspot down would leave no way in. Stopping checks that
-  networkd dropped the hotspot's settings (restarting it if a reload did not
-  take), so the hotspot's DHCP server never comes back on the home network.
+  the hotspot's network gets a warning and is tried again every minute while
+  the hotspot runs: ssh still gets through meanwhile, and tearing the hotspot
+  down would leave no way in. Stopping checks that networkd dropped the
+  hotspot's settings (restarting it if a reload did not take), so the
+  hotspot's DHCP server never comes back on the home network. The networkd
+  file is written only once the hotspot is marked running, the access point's
+  unit removes it whenever it stops, and the watchdog removes one it finds
+  with no hotspot running.
 - **What phones get.** `http://10.42.0.1:8099` says plainly that the phone is
   offline, lists every service by name grouped under the Caddyfile's own
   headings (hand-written sites like Coming Manager's too; `*-api` names and
@@ -257,7 +275,18 @@ with an uplink, so the Pi's finding does not apply.
   switch (auto, dark, light, kept on the phone) and a form to join a Wi-Fi.
   The networks the radio saw just before the hotspot started are listed
   strongest first, with signal bars and "open" marked, to tap instead of
-  typing; a hidden network can still be typed. A service whose port is open
+  typing. A hidden network is typed, with its "Hidden network" box ticked
+  (only then is it saved as hidden). The "This is my home network" box
+  decides whether the network's devices may reach the mini's apps and Samba
+  (see the firewall above); tapping a network already listed as home ticks
+  it. The list changes only once the join works. The box only adds: a network
+  leaves the list only when it was shown ticked and then unticked, so a home
+  network typed by name never loses its place. With no list yet, the first
+  join makes one. A network joined without the box gets one Telegram note
+  from `home-net-sync`, with the command that marks it as home:
+  `printf '%b\n' 'name' | sudo tee -a /etc/wifi-hotspot/home-networks`
+  (a name with odd characters comes as `\0nnn` escapes, byte for byte)
+  (it opens up within a minute). A service whose port is open
   to every address also gets a link by address. The page answers the hotspot's DNS itself (port 53 from hotspot
   phones is redirected to its port 5300; AdGuard keeps `*:53`): every name is
   `10.42.0.1`. The home names reach Caddy, whose wildcard certificate is real,
@@ -272,12 +301,19 @@ with an uplink, so the Pi's finding does not apply.
   sign-in network and may keep sending Chrome over mobile data: in the
   sign-in window's menu choose "Use this network as is", or turn mobile data
   off, or the home names may go out over mobile data and not reach the mini.
-- **Joining.** The form writes `/etc/netplan/70-joined-<id>.yaml` and runs
+- **Joining.** The form checks the new file with netplan first, on copies of
+  every saved file in a scratch folder: a file netplan refuses makes it refuse
+  them all, at boot too, so one is never written. Names are written ASCII-only
+  (`\uXXXX` for the rest), so no character YAML refuses raw gets in. Then it
+  writes `/etc/netplan/70-joined-<id>.yaml` and runs
   `wifi-hotspot join`, which stops the hotspot and tries the network for 90
   seconds. If it cannot get online, the settings from before come back (a
-  network joined earlier is kept as `.bak` meanwhile; the watchdog drops any
-  `.bak` once a network answers, so an old copy never comes back over working
-  settings), and the hotspot comes back with the reason on the page. Only a phone with a hotspot address may
+  network joined earlier is kept as `.bak` meanwhile), and the hotspot comes
+  back with the reason on the page: no answer (check the password and the
+  range), or settings that could not be applied. A `.bak` the watchdog finds
+  once a network answers is from a join cut off half-way (a power cut): the
+  new file stays only if the mini is on that network, and otherwise the copy
+  from before comes back. Only a phone with a hotspot address may
   post the form: containers, LXD guests and the cable to the PC can route to
   10.42.0.1 too.
 - **Getting back.** Every minute with nobody on the hotspot, the watchdog
@@ -297,11 +333,19 @@ with an uplink, so the Pi's finding does not apply.
   reboots only when the uptime itself is past 6 hours, so it neither loops
   nor stops healing. The one reboot before the hotspot needs its marker saved
   too; without it (read-only disk) it waits for 24 hours of uptime. A reboot always comes back as a normal client: everything that marks
-  the hotspot lives in `/run`, and the page's network list and last error go
-  with each stop.
-- **Firewall.** `host-firewall.sh` takes the home network from the radio's own
-  route, which on the hotspot is `10.42.0.0/24`. The hotspot re-runs it when it
-  starts, and the watchdog re-runs it once a router answers again. It also lets
+  the hotspot lives in `/run`. The page's network list goes with each stop;
+  its last error stays until the next join or retry, or a working network, so
+  a phone back after a recheck still reads it.
+- **Firewall.** `host-firewall.sh` takes the network from the radio's own
+  route: the subnet the default route's address is on, so an address left
+  behind beside it is never taken for it; on the hotspot, with no default
+  route, `10.42.0.0/24`, always counted as home. A lease with no subnet of its
+  own (a `/32`) gets ssh and Tailscale only; any other address with no
+  subnet route yet leaves the rules as they are until the next run. The home
+  check has 5 seconds (it asks the radio), and out of time counts as home.
+  The hotspot re-runs it when it
+  starts, and the watchdog re-runs it once a router answers again; a missing
+  script counts as a failure, tried again, never as done. It also lets
   in DHCP requests (UDP 68 → 67) at all times: they come from `0.0.0.0`, before
   a phone has a hotspot address, and nothing listens on 67 while the mini is a
   client. The hotspot and the watchdog run the script itself with a 30-second
@@ -311,20 +355,27 @@ with an uplink, so the Pi's finding does not apply.
   with no page and no redirects. The page and its redirects also start before
   the firewall step. Runs of the script take a lock, one at a time.
 - **Following a move (`home-net-sync`).** Every minute, outside Docker, it
-  reads the network the Wi-Fi is on and, for each part not yet done for that
-  network: Tailscale advertises that subnet in place of the one it advertised
-  before, the `home-mini` tunnel's route moves the same way (routes set by
-  hand, on either, stay; the cloudflared step runs as aborii, never root),
-  `home.<domain>` and `*.home.<domain>` point at the mini's address (the same
-  token as home-dns), and the firewall re-reads the subnet (once per boot as
-  well, even with its unit disabled, since that leaves its rules loaded). On
+  reads the network the Wi-Fi is on (the address its default route uses) and,
+  for each part not yet done for that network: first the firewall re-reads
+  the subnet (once per boot as well, and again when the network is ticked as
+  home or unticked, even with its unit disabled, since that leaves its rules
+  loaded); Tailscale advertises that subnet in place of the one it advertised
+  before; the `home-mini` tunnel's route moves the same way, for a home
+  network only (routes set by hand, on either, stay; the cloudflared step
+  runs as aborii, never root); and `home.<domain>` and `*.home.<domain>`
+  point at the mini's address (the same token as home-dns). Only a private
+  subnet of `/30` or wider gets the Tailscale and tunnel routes. Tailscale is
+  checked every run, the tunnel and the DNS every half hour, so a route or a
+  record changed by hand is put back. A network not marked as home, and one
+  that overlaps the cable to the PC (`10.10.10.0/24`), each get one Telegram
+  note. On
   its first run it keeps routes it did not add, so a route left from a move
   done by hand before install (an old `192.168.x.0/24`) is removed by hand
   once, in Tailscale's route settings or `cloudflared tunnel route ip delete`.
   A part that fails is
   tried the next minute; a crash still saves what was done. Nothing runs while
-  the hotspot is up. A new Tailscale range still needs approving in the admin
-  page, unless an `autoApprovers` rule covers the mini's ranges.
+  the hotspot is up (told by its marker, not its range: a real router can use
+  `10.42.0.0/24`). A new Tailscale range is approved by hand in the admin page.
 - **The storage disk (`home-net-sync` too).** Docker and every app need
   `/srv/storage`. When it is missing, or still mounted from a disk pulled out
   (the kernel marks it `shutdown`; on 2026-12-30 it sat like that, Docker down,
@@ -372,6 +423,7 @@ Tests, with every system command stubbed (safe anywhere):
 
 ```bash
 scripts/test-wifi-hotspot.sh
+scripts/test-host-firewall.sh
 python3 -I scripts/test_wifi_hotspot_page.py
 python3 -I scripts/test_home_net_sync.py
 ```

@@ -2,9 +2,9 @@
 # Wi-Fi watchdog for aboriis-mini, run every minute by wifi-watchdog.timer.
 # The mini is only reachable over Wi-Fi, so when it loses the router it heals itself:
 # restart the Wi-Fi service, then reload the driver, then reboot (at most once per 6 h).
-# A check passes when the router answers, so an ISP outage triggers nothing, or
-# when the internet (1.1.1.1) answers through the radio, for a router that
-# ignores ping.
+# A check passes when the router answers, to ping or to ARP (a router that
+# ignores ping still answers ARP), so an ISP outage triggers nothing; or when
+# the internet (1.1.1.1) answers through the radio.
 #
 # When none of the saved networks is in range at all (the mini was carried
 # somewhere new), healing cannot help, so it starts the mini's own hotspot
@@ -12,7 +12,10 @@
 # minute and a half after a boot with no Wi-Fi (the timer's first run is 30 s
 # in). While the hotspot runs, every minute with no phone on it (or after 3
 # hours with one), it looks for a saved network and goes back to it; with
-# none in range the hotspot is back within about 20 seconds.
+# none in range the hotspot is back within about 20 seconds. A saved hidden
+# network never shows in a scan, so with one saved the usual healing comes
+# first and the hotspot from the 10th check; while it runs, the hidden
+# network is tried every 10 minutes.
 # Stop it with: sudo systemctl disable --now wifi-watchdog.timer
 
 IF=${IF:-wlp132s0f0}
@@ -31,6 +34,7 @@ HOTSPOT_AFTER=2            # failed checks before looking for a saved network
 HOTSPOT_ANYWAY=10          # failed checks before the hotspot, saved network or not
 HOTSPOT_RECHECK=60         # seconds between looks for a saved network, no phone on
 HOTSPOT_FORCE=$((3 * 3600)) # recheck even with a phone on the hotspot after this
+HIDDEN_RECHECK=600         # seconds between tries of a saved hidden network, hotspot up
 AP_DROPS_MAX=3             # access point drops in a row before giving it up
 REBOOT_NO_MARK=$((24 * 3600)) # uptime before a reboot-before-hotspot on a read-only disk
 NETPLAN_DIR=${NETPLAN_DIR:-/etc/netplan}
@@ -40,8 +44,10 @@ SETTLE=${SETTLE:-30}
 # Long enough for the client service to be up before its scan (the scan itself
 # waits for results), so a recheck with nothing in range is short.
 CLIENT_WAIT=${CLIENT_WAIT:-5}
-FIREWALL=${FIREWALL:-/home/aborii/media-stack/scripts/host-firewall.sh}
+FIREWALL=${FIREWALL:-/usr/local/sbin/host-firewall}
 FIREWALL_WAIT=${FIREWALL_WAIT:-30}
+# The hotspot's networkd file (see wifi-hotspot), only ever wanted while it runs.
+HOTSPOT_NET_FILE=${HOTSPOT_NET_FILE:-/run/systemd/network/05-wifi-hotspot.network}
 
 act() {
   echo "action: $1"
@@ -93,11 +99,15 @@ reboot_box() {
 internet_ok() { ping -c 2 -W 2 -I "$IF" 1.1.1.1 >/dev/null 2>&1; }
 
 # The router answers, or the internet does through the radio (a router that
-# ignores ping on a network that works is not a failure to heal).
+# ignores ping on a network that works is not a failure to heal). A router
+# that ignores ping still answers the ARP the ping just sent: a REACHABLE
+# neighbour entry, so an internet outage on such a router is no failure either.
 connected() {
   gw=$(ip -4 route show default dev "$IF" 2>/dev/null | awk '{print $3; exit}')
   [ -n "$gw" ] || return 1
-  ping -c 3 -i 1 -W 2 -I "$IF" "$gw" >/dev/null 2>&1 || internet_ok
+  ping -c 3 -i 1 -W 2 -I "$IF" "$gw" >/dev/null 2>&1 ||
+    ip -4 neigh show dev "$IF" "$gw" 2>/dev/null | grep -qw REACHABLE ||
+    internet_ok
 }
 
 reboot_allowed() {
@@ -113,7 +123,9 @@ stop_hotspot() { "$HOTSPOT" stop; }
 # back on gets its own rule once the router answers. The script itself with a
 # time limit, never its unit, which waits for Docker (see wifi-hotspot).
 reload_firewall() {
-  [ -x "$FIREWALL" ] || return 0
+  # Missing is a failure, so the mark stays and it is tried again: counted as
+  # done, the rules would keep the hotspot's subnet and lock home out.
+  [ -x "$FIREWALL" ] || { echo "no firewall script at $FIREWALL"; return 1; }
   timeout "$FIREWALL_WAIT" env WAN_IF="$IF" "$FIREWALL"
 }
 
@@ -124,8 +136,27 @@ mkdir -p "$RUN_DIR" "$STATE_DIR" "$HOTSPOT_DIR"
 exec 9>"$HOTSPOT_DIR/lock"
 flock -n 9 || { echo "a join or another check is running"; exit 0; }
 
+# The hotspot's networkd file with no hotspot running (left by a start or stop
+# cut off half-way): at the next networkd reload it would give the radio
+# 10.42.0.1 and a DHCP server on the home network. This holds the lock, so no
+# start is half-way now.
+if [ ! -e "$HOTSPOT_DIR/active" ] && [ -e "$HOTSPOT_NET_FILE" ]; then
+  echo "the hotspot's network file was left behind; removing it"
+  if [ "$DRY_RUN" != 1 ]; then
+    rm -f "$HOTSPOT_NET_FILE"
+    systemctl reload systemd-networkd
+  fi
+fi
+
 if [ -e "$HOTSPOT_DIR/active" ]; then
   echo 0 > "$RUN_DIR/fails"
+  # The hotspot started but its firewall run failed: phones reach only ssh,
+  # not the page. Tried again every minute until it works.
+  if [ -e "$HOTSPOT_DIR/firewall-retry" ]; then
+    if act reload_firewall && [ "$DRY_RUN" != 1 ]; then
+      rm -f "$HOTSPOT_DIR/firewall-retry"
+    fi
+  fi
   now=$(date +%s)
   last=$(cat "$HOTSPOT_DIR/last-recheck" 2>/dev/null || echo 0)
   # The access point can go without the hotspot being stopped: a networkd
@@ -175,6 +206,18 @@ if [ -e "$HOTSPOT_DIR/active" ]; then
   case $? in
     1) echo "no saved network in range"; act start_hotspot; exit 0 ;;
     0) echo "a saved network is in range; trying it" ;;
+    # A hidden network never shows in a scan: tried only every
+    # HIDDEN_RECHECK, so the hotspot is not down half of every few minutes.
+    3) tried=$(cat "$HOTSPOT_DIR/hidden-tried" 2>/dev/null || echo 0)
+       if [ $((now - tried)) -lt "$HIDDEN_RECHECK" ]; then
+         # The client may have rejoined the hidden network already, in the
+         # seconds since the stop: keep it then.
+         if connected; then echo "back on a saved network"; exit 0; fi
+         echo "no saved network in range (a hidden one was tried $((now - tried)) s ago)"
+         act start_hotspot; exit 0
+       fi
+       [ "$DRY_RUN" = 1 ] || echo "$now" > "$HOTSPOT_DIR/hidden-tried"
+       echo "nothing saved in range but a hidden network; trying it" ;;
     *) echo "could not scan; trying the saved networks" ;;
   esac
   [ "$DRY_RUN" = 1 ] || sleep "$SETTLE"
@@ -195,10 +238,29 @@ if connected; then
       rm -f "$HOTSPOT_DIR/firewall-stale"
     fi
   fi
-  # The settings the setup page set aside are only needed while a join is
-  # being tried (this holds the lock, so none is). The ones live now work, so
-  # an older copy must never come back over them.
-  [ "$DRY_RUN" = 1 ] || rm -f "$NETPLAN_DIR"/70-joined-*.yaml.bak
+  # A copy the setup page set aside is only there while a join is tried; this
+  # holds the lock, so none is: it is left by a join cut off half-way (a power
+  # cut), beside a file that was never tried. That file is kept only when the
+  # mini is on its network now, which proves it works; otherwise the copy
+  # from before comes back over it, never lost to a typo. Files are named by
+  # the network's name (the setup page's joined_path).
+  if [ "$DRY_RUN" != 1 ]; then
+    on=
+    for bak in "$NETPLAN_DIR"/70-joined-*.yaml.bak; do
+      [ -e "$bak" ] || continue
+      # A name that cannot be read now (mid-roam) proves nothing either way:
+      # both files wait for a later minute.
+      if [ -z "$on" ]; then
+        name=$("$HOTSPOT" current-ssid 2>/dev/null) || { echo "cannot read the network's name; the setup page's copies wait"; break; }
+        on=$(printf '%s' "$name" | sha256sum | cut -c1-12)
+      fi
+      if [ "$bak" = "$NETPLAN_DIR/70-joined-$on.yaml.bak" ]; then
+        rm -f "$bak"
+      else
+        mv -f "$bak" "${bak%.bak}"
+      fi
+    done
+  fi
   # A network works again: the next trouble may reboot before the hotspot
   # once more, and the hotspot may be tried again.
   rm -f "$STATE_DIR/rebooted-before-hotspot" "$HOTSPOT_DIR/broken" "$HOTSPOT_DIR/ap-drops" \
@@ -225,6 +287,13 @@ echo "router ${GW:-(none)} unreachable on $IF ($fails checks in a row)"
 if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
   "$HOTSPOT" known-visible
   seen=$?
+  # Only a hidden network could be in range (3): it may well be (at home it
+  # never shows in a scan), so heal as for a saved network in range: the
+  # restart, driver reload and one reboot come first, and the hotspot from
+  # the 10th check. While the hotspot runs, the hidden network is tried every
+  # HIDDEN_RECHECK.
+  hidden_only=0
+  if [ "$seen" = 3 ]; then seen=2; hidden_only=1; fi
   if [ "$fails" -ge "$HOTSPOT_ANYWAY" ]; then
     reason="still nothing after $fails checks"
     want_hotspot=1
@@ -247,7 +316,12 @@ if [ "$fails" -ge "$HOTSPOT_AFTER" ]; then
   else
     case $seen in
       1) reason="no saved network in range"; want_hotspot=1 ;;
-      2) echo "could not scan; healing as usual"; want_hotspot=0 ;;
+      2) if [ "$hidden_only" = 1 ]; then
+           echo "only a saved hidden network could be in range; healing as usual"
+         else
+           echo "could not scan; healing as usual"
+         fi
+         want_hotspot=0 ;;
       *) want_hotspot=0 ;;
     esac
   fi

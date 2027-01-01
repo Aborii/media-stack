@@ -43,11 +43,15 @@ case "$*" in
   *is-enabled*) exit 0 ;;
 esac
 exit 0'
-  stub iw         'case "$*" in *"station dump"*) i=0; while [ $i -lt ${STATIONS:-0} ]; do echo "Station aa:bb:cc:dd:ee:0$i (on wlan)"; i=$((i+1)); done ;; esac'
+  stub iw         'case "$*" in
+  *"station dump"*) i=0; while [ $i -lt ${STATIONS:-0} ]; do echo "Station aa:bb:cc:dd:ee:0$i (on wlan)"; i=$((i+1)); done ;;
+  *" link"*) [ -n "${LINK_SSID+x}" ] && printf "Connected to aa:bb:cc:dd:ee:ff (on wlan)\n\tSSID: %s\n\tfreq: 2437\n" "$LINK_SSID" ;;
+esac'
   stub ip         'echo "ip $*" >> "$LOG"
 case "$*" in
   *"route show default"*) gw=${DEFAULT_GW-192.168.70.1}; [ -n "$gw" ] && echo "default via $gw dev wlan proto dhcp" ;;
   *"addr show"*) [ -e "$T/addr" ] && echo "    inet 10.42.0.1/24 brd 10.42.0.255 scope global wlan" ;;
+  *"neigh show"*) [ -n "${NEIGH_REACHABLE:-}" ] && echo "${DEFAULT_GW-192.168.70.1} lladdr aa:bb:cc:dd:ee:ff REACHABLE" ;;
 esac
 exit 0'
   # A networkd reload gives the radio the hotspot address while the hotspot's
@@ -71,16 +75,19 @@ exit 0'
   *scan*) if [ -n "${SCAN_FAIL_ONCE:-}" ] && [ ! -e "$T/scanned-once" ]; then touch "$T/scanned-once"; exit 1; fi; exit ${SCAN_RC:-0} ;;
 esac'
   # The hotspot as the watchdog sees it: logs, and answers known-visible.
-  stub hotspot    'echo "hotspot $*" >> "$LOG"; [ "$1" = known-visible ] && exit ${KNOWN_RC:-1}; exit ${HOTSPOT_RC:-0}'
+  stub hotspot    'echo "hotspot $*" >> "$LOG"; [ "$1" = known-visible ] && exit ${KNOWN_RC:-1}
+[ "$1" = current-ssid ] && { [ -n "${CUR_SSID:-}" ] || exit 2; printf "%s" "$CUR_SSID"; exit 0; }
+exit ${HOTSPOT_RC:-0}'
   export PATH="$T/bin:$PATH" T
   export RUN_DIR=$T/run STATE_DIR=$T/state HOTSPOT_DIR=$T/hs HOTSPOT=$T/bin/hotspot
   export IF=wlan SETTLE=0 CLIENT_WAIT=0 SCAN_WAIT=0 JOIN_DELAY=0 NETPLAN_DIR=$T/netplan
+  export HOTSPOT_NET_FILE=$T/net/05-wifi-hotspot.network HOME_LIST=$T/home-networks
   # The firewall script, run directly: logs, and fails when FW_RC says so.
   stub firewall   'echo "firewall WAN_IF=$WAN_IF" >> "$LOG"; exit ${FW_RC:-0}'
   export FIREWALL=$T/bin/firewall
   # Booted 100 s ago unless a test says otherwise, so no reboot is allowed.
   echo "100.00 200.00" > "$T/uptime"; export UPTIME_FILE=$T/uptime
-  unset FW_OFF SCAN_FAIL_ONCE NO_ADDR RELOAD_FAILS FW_RC PAGE_RC NO_DNS_LISTEN NO_WEB_LISTEN GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN
+  unset FW_OFF SCAN_FAIL_ONCE NO_ADDR RELOAD_FAILS FW_RC PAGE_RC NO_DNS_LISTEN NO_WEB_LISTEN GW PING_RC PING_INTERNET_RC LOCK_WAIT AP_ACTIVE_RC KNOWN_RC STATIONS AP_RC NETPLAN_RC SCAN_RC DEFAULT_GW SCAN_FILE HOTSPOT_RC DRY_RUN NEIGH_REACHABLE LINK_SSID CUR_SSID
 }
 
 teardown() { rm -rf "$T"; }
@@ -327,8 +334,9 @@ check "access point up a full recheck period: drops forgotten" test ! -e "$T/hs/
 teardown
 
 setup
-printf 'old\n' > "$T/netplan/70-joined-abc.yaml.bak"; PING_RC=0 watchdog
-check "connected: a leftover backup of the setup page is dropped" test ! -e "$T/netplan/70-joined-abc.yaml.bak"
+printf 'new\n' > "$T/netplan/70-joined-abc.yaml"; printf 'old\n' > "$T/netplan/70-joined-abc.yaml.bak"; PING_RC=0 watchdog
+check "connected, the network's name cannot be read: the setup page's copy waits" test -e "$T/netplan/70-joined-abc.yaml.bak"
+check "... and the file beside it is left as it is" grep -qx 'new' "$T/netplan/70-joined-abc.yaml"
 teardown
 
 setup
@@ -620,19 +628,7 @@ setup
 check "hotspot recheck, scan failed: stays a client" not_logged "hotspot start"
 teardown
 
-# ------------------------------------------------------------------ firewall
-
-setup
-stub() { printf '#!/bin/sh\n%s\n' "$2" > "$T/bin/$1"; chmod +x "$T/bin/$1"; }
-stub iptables  'echo "iptables $*" >> "$LOG"; case "$*" in *" -C "*|*"-L DOCKER-USER"*) exit 1 ;; esac; exit 0'
-stub ip6tables 'echo "ip6tables $*" >> "$LOG"; case "$*" in *" -C "*|*"-L DOCKER-USER"*) exit 1 ;; esac; exit 0'
-stub id 'echo 0'
-FIREWALL_LOCK=$T/fw.lock WAN_IF=wlan LAN_CIDR=10.42.0.0/24 bash "$HERE/host-firewall.sh" > "$T/out" 2>&1
-check "firewall: DHCP to the hotspot let in before the drop" \
-  sh -c 'grep -n "" "$1" | grep -F "iptables -A HOST-IN -p udp --sport 68 --dport 67 -j ACCEPT" >/dev/null &&
-         [ "$(grep -nF "iptables -A HOST-IN -p udp --sport 68 --dport 67 -j ACCEPT" "$1" | head -1 | cut -d: -f1)" -lt "$(grep -nF "iptables -A HOST-IN -j DROP" "$1" | head -1 | cut -d: -f1)" ]' _ "$T/log"
-check "firewall: hotspot subnet let in" logged "iptables -A HOST-IN -s 10.42.0.0/24 -j ACCEPT"
-teardown
+# The firewall script's own tests are in scripts/test-host-firewall.sh.
 
 # Boot with Docker down (2026-12-30): the firewall step hung, the watchdog's
 # time limit killed the start, and phones got no page and no redirects. A
@@ -706,7 +702,7 @@ setup; hs_env; joined
 check "join, never online: fails" test "$rc" -ne 0
 check "join, never online: file deleted" test ! -e "$J"
 check "join, never online: hotspot back" test -e "$T/hs/active"
-check "join, never online: says which network" grep -qF 'Could not join Cafe \"5G\"' "$T/hs/join-error"
+check "join, never online: says which network, by its real name" grep -qF 'Could not join Cafe "5G": no answer within 10 seconds' "$T/hs/join-error"
 teardown
 
 setup; hs_env; joined
@@ -744,6 +740,229 @@ teardown
 setup; hs_env; joined
 hotspot join "$T/netplan/../password"; rc=$?
 check "join: a path that climbs out of the folder is refused" test "$rc" -ne 0
+teardown
+
+# ------------------------------------------------- the network audit, 2026-12-31
+
+setup
+echo 3 > "$T/run/fails"; KNOWN_RC=0 PING_RC=1 PING_INTERNET_RC=1 NEIGH_REACHABLE=1 watchdog
+check "router ignores ping, internet down, router answers ARP: no failure" test "$(cat "$T/run/fails")" = 0
+check "... no driver reload" not_logged "modprobe"
+teardown
+
+setup
+echo 3 > "$T/run/fails"; KNOWN_RC=0 PING_RC=1 PING_INTERNET_RC=1 watchdog
+check "nothing answers, not even ARP: still a failure" test "$(cat "$T/run/fails")" = 4
+check "... healed as usual" logged "modprobe -r"
+teardown
+
+setup
+: > "$T/net/05-wifi-hotspot.network"; PING_RC=0 watchdog
+check "hotspot's network file left with no hotspot: removed" test ! -e "$T/net/05-wifi-hotspot.network"
+check "... and networkd told" logged "systemctl reload systemd-networkd"
+teardown
+
+setup
+: > "$T/net/05-wifi-hotspot.network"; : > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; STATIONS=1 watchdog
+check "hotspot's network file while the hotspot runs: kept" test -e "$T/net/05-wifi-hotspot.network"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; : > "$T/hs/firewall-retry"; STATIONS=1 watchdog
+check "hotspot whose firewall run failed: tried again" logged "firewall WAN_IF=wlan"
+check "... and the mark cleared once it works" test ! -e "$T/hs/firewall-retry"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/last-recheck"; : > "$T/hs/firewall-retry"; STATIONS=1 FW_RC=1 watchdog
+check "hotspot firewall still failing: the mark stays for next minute" test -e "$T/hs/firewall-retry"
+teardown
+
+setup
+: > "$T/hs/firewall-stale"; PING_RC=0 FIREWALL=$T/none watchdog
+check "firewall script missing: not taken as done (the mark stays)" test -e "$T/hs/firewall-stale"
+check "... and says so" said "no firewall script"
+teardown
+
+id12() { printf '%s' "$1" | sha256sum | cut -c1-12; }
+
+setup
+f=$T/netplan/70-joined-$(id12 Cafe).yaml
+printf 'untried\n' > "$f"; printf 'last good\n' > "$f.bak"
+PING_RC=0 CUR_SSID=Cafe watchdog
+check "cut-off join, the mini is on that network now: the new file is kept" grep -qx 'untried' "$f"
+check "... the copy from before dropped" test ! -e "$f.bak"
+teardown
+
+setup
+f=$T/netplan/70-joined-$(id12 Cafe).yaml
+printf 'untried\n' > "$f"; printf 'last good\n' > "$f.bak"
+PING_RC=0 CUR_SSID=Home watchdog
+check "cut-off join, the mini is on another network: the settings from before come back" grep -qx 'last good' "$f"
+check "... no copy left" test ! -e "$f.bak"
+teardown
+
+setup
+PING_RC=0 watchdog
+check "connected, no copy waiting: the network's name is not even asked" not_logged "hotspot current-ssid"
+teardown
+
+# A hand-run start stopped during its scan (Ctrl-C), before it marked itself
+# active: the hotspot's network file must not be left for networkd to find.
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"
+stub wpa_cli 'case "$*" in *scan*) exec /bin/sleep 5 ;; esac'
+timeout 2 sh "$HERE/wifi-hotspot" start > "$T/out" 2>&1
+check "start stopped during its scan: no hotspot network file left behind" test ! -e "$T/net/05-wifi-hotspot.network"
+check "... and not marked active" test ! -e "$T/hs/active"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; FW_RC=1 hotspot start
+check "start, firewall fails: marked to be tried every minute" test -e "$T/hs/firewall-retry"
+hotspot stop
+check "stop: that mark goes with the hotspot" test ! -e "$T/hs/firewall-retry"
+teardown
+
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"; FIREWALL=$T/none hotspot start
+check "start, firewall script missing: a failure, retried" test -e "$T/hs/firewall-retry"
+check "... and says so" said "no firewall script"
+teardown
+
+setup; hs_env
+printf 'Home Net\n' > "$HOME_LIST"
+LINK_SSID='Home Net' hotspot is-home; rc=$?
+check "is-home: on a listed network → 0" test "$rc" = 0
+LINK_SSID='Cafe' hotspot is-home; rc=$?
+check "is-home: on another network → 1" test "$rc" = 1
+hotspot is-home; rc=$?
+check "is-home: not on any network → 2 (cannot tell)" test "$rc" = 2
+: > "$T/hs/active"; LINK_SSID='Cafe' hotspot is-home; rc=$?
+check "is-home: the hotspot itself → 0" test "$rc" = 0
+rm "$T/hs/active" "$HOME_LIST"; LINK_SSID='Cafe' hotspot is-home; rc=$?
+check "is-home: no list yet → 2" test "$rc" = 2
+printf 'caf\303\251\n' > "$HOME_LIST"; LINK_SSID='caf\xc3\xa9' hotspot is-home; rc=$?
+check "is-home: a non-ASCII name (iw's \\xNN) matches the list's bytes" test "$rc" = 0
+teardown
+
+setup; hs_env
+LINK_SSID='caf\xc3\xa9 \x5c' sh "$HERE/wifi-hotspot" current-ssid > "$T/name"
+check "current-ssid: iw's escapes decoded to the real name" test "$(cat "$T/name")" = 'café \'
+teardown
+
+setup; hs_env
+printf 'network={\n  ssid=P"Home Net"\n  scan_ssid=1\n}\n' > "$WPA_CONF"
+printf 'aa\tbb\tcc\tdd\tCafe\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: a hidden network saved, nothing else seen → 3 (it never shows its name)" test "$rc" = 3
+printf 'aa\tbb\tcc\tdd\tHome Net\n' > "$T/scanres"; SCAN_FILE=$T/scanres hotspot known-visible; rc=$?
+check "known-visible: ... and it is still 0 when it is seen" test "$rc" = 0
+teardown
+
+setup
+echo 1 > "$T/run/fails"; KNOWN_RC=3 watchdog
+check "only a hidden network saved could be in range: healed as usual (it may be there)" logged "systemctl restart netplan-wpa-wlan.service"
+check "... no hotspot at the 2nd failure" not_logged "hotspot start"
+check "... and the log says why, not 'could not scan'" said "only a saved hidden network could be in range"
+teardown
+
+setup
+echo 3 > "$T/run/fails"; KNOWN_RC=3 watchdog
+check "only a hidden network saved, 4th failure: the driver reload" logged "modprobe -r"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; echo "99999.00 1.00" > "$T/uptime"; KNOWN_RC=3 watchdog
+check "only a hidden network saved, 10th failure, reboot allowed: the one reboot first" logged "systemctl reboot"
+teardown
+
+setup
+echo 9 > "$T/run/fails"; KNOWN_RC=3 watchdog
+check "only a hidden network saved, 10th failure, no reboot allowed: the hotspot" logged "hotspot start"
+teardown
+
+setup
+: > "$T/hs/active"; STATIONS=0 KNOWN_RC=3 PING_RC=1 watchdog
+check "hotspot recheck, only a hidden network could be in range: tried once" not_logged "hotspot start"
+check "... and when" test -s "$T/hs/hidden-tried"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/hidden-tried"; STATIONS=0 KNOWN_RC=3 watchdog
+check "hotspot recheck, hidden network tried under 10 min ago: hotspot back at once (no on and off)" logged "hotspot start"
+teardown
+
+setup
+: > "$T/hs/active"; date +%s > "$T/hs/hidden-tried"; STATIONS=0 KNOWN_RC=3 PING_RC=0 watchdog
+check "hotspot recheck, hidden network already rejoined since the stop: kept, no hotspot" not_logged "hotspot start"
+teardown
+
+setup; hs_env
+: > "$T/hs/home-change"; hotspot join /etc/passwd
+check "join refuses a file: the page's home change goes too" test ! -e "$T/hs/home-change"
+: > "$T/hs/home-change"; hotspot join "$T/netplan/70-joined-gone.yaml"
+check "join of a file that is gone: the page's home change goes too" test ! -e "$T/hs/home-change"
+teardown
+
+setup; hs_env; joined
+printf 'Home\n' > "$HOME_LIST"; printf '+Cafe "5G"\n' > "$T/hs/home-change"
+: > "$T/hs/active"; DEFAULT_GW=192.168.1.1 PING_RC=0 hotspot join "$J"
+check "join works: the page's home change is applied" test "$(cat "$HOME_LIST")" = "$(printf 'Cafe "5G"\nHome')"
+check "... and gone" test ! -e "$T/hs/home-change"
+check "... the list readable by root only" test "$(stat -c %a "$HOME_LIST")" = 600
+teardown
+
+setup; hs_env; joined
+printf 'Cafe "5G"\nHome\n' > "$HOME_LIST"; printf -- '-Cafe "5G"\n' > "$T/hs/home-change"
+DEFAULT_GW=192.168.1.1 PING_RC=0 hotspot join "$J"
+check "join works with the box unticked from ticked: taken off the list" test "$(cat "$HOME_LIST")" = "Home"
+teardown
+
+setup; hs_env; joined
+printf '=\n' > "$T/hs/home-change"
+DEFAULT_GW=192.168.1.1 PING_RC=0 hotspot join "$J"
+check "join works with no list yet: an empty list is made, so the box counts from now on" test -f "$HOME_LIST" -a ! -s "$HOME_LIST"
+teardown
+
+setup; hs_env; joined
+printf 'Home\n' > "$HOME_LIST"; printf -- '-Home\n' > "$T/hs/home-change"
+JOIN_WAIT=10 hotspot join "$J"
+check "join fails: the home list is untouched (nothing changed, as the page says)" test "$(cat "$HOME_LIST")" = "Home"
+check "... and the change dropped" test ! -e "$T/hs/home-change"
+teardown
+
+setup; hs_env; joined
+printf 'Home\n' > "$HOME_LIST"; printf -- '-Home\n' > "$T/hs/home-change"
+( exec 9>"$T/hs/lock"; flock 9; LOCK_WAIT=1 hotspot join "$J" )
+check "join never got the lock: the home list is untouched" test "$(cat "$HOME_LIST")" = "Home"
+check "... and the change dropped" test ! -e "$T/hs/home-change"
+teardown
+
+# Killed by the watchdog's time limit while its firewall runs: the retry mark
+# must already be there.
+setup; hs_env
+printf 'longenough\n' > "$PASS_FILE"
+stub firewall 'echo "firewall started" >> "$LOG"; exec /bin/sleep 30'
+timeout 3 sh "$HERE/wifi-hotspot" start > "$T/out" 2>&1
+check "start killed during its firewall run: still marked to retry" test -e "$T/hs/firewall-retry"
+teardown
+
+setup; hs_env; joined
+: > "$T/hs/active"; DEFAULT_GW=192.168.1.1 PING_RC=1 PING_INTERNET_RC=1 NEIGH_REACHABLE=1 hotspot join "$J"; rc=$?
+check "join, router ignores ping, no internet, answers ARP: joined" test "$rc" = 0
+teardown
+
+setup; hs_env; joined
+NETPLAN_RC=1 hotspot join "$J"
+check "join, netplan refuses: the page blames the settings, not the password" grep -qF 'could not apply its settings' "$T/hs/join-error"
+check "... never 'check the password'" not_in_file 'check the password' "$T/hs/join-error"
+teardown
+
+setup; hs_env
+export NETPLAN_DIR=$T/netplan; J=$T/netplan/70-joined-abc.yaml
+printf 'network:\n  wifis:\n    wlan:\n      access-points:\n        "caf\\u00e9":\n          password: "x"\n' > "$J"
+printf 'longenough\n' > "$PASS_FILE"; JOIN_WAIT=5 hotspot join "$J"
+check "join fails: a non-ASCII name shown as itself, not \\u00e9" grep -qF 'Could not join café:' "$T/hs/join-error"
 teardown
 
 echo

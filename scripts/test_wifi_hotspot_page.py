@@ -5,6 +5,7 @@
 
 import json
 import os
+import shutil
 import socket
 import struct
 import sys
@@ -149,6 +150,59 @@ class NetplanFile(unittest.TestCase):
         self.assertIn('        "Open": {}\n', text)
 
 
+class OddNames(unittest.TestCase):
+    """Characters YAML refuses raw: one in a saved file made netplan refuse
+    every file, so a join cut off before it removed it left no network."""
+
+    NAMES = ("caf\u0080e", "caf\u0085e", "a\u2028b", "a\u2029b", "\u009fx")
+
+    def test_validate_still_lets_them_through_and_the_file_stays_ascii(self):
+        for name in self.NAMES:
+            self.assertIsNone(page.validate(name, "password1"))
+            text = page.netplan_yaml("wlan", name, "password1")
+            self.assertTrue(text.isascii(), name)
+            doc = yaml.safe_load(text)
+            self.assertIn(name, doc["network"]["wifis"]["wlan"]["access-points"])
+
+
+@unittest.skipUnless(shutil.which("netplan"), "netplan is not installed")
+class NetplanCheck(unittest.TestCase):
+    """netplan_accepts with the real netplan, on copies in a scratch folder."""
+
+    def setUp(self):
+        self.etc = tempfile.TemporaryDirectory()
+        self.run = tempfile.TemporaryDirectory()
+        for name, value in (("NETPLAN_DIR", self.etc.name), ("RUN_DIR", self.run.name)):
+            patcher = mock.patch.object(page, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(self.etc.cleanup)
+        self.addCleanup(self.run.cleanup)
+        page.write_private(os.path.join(self.etc.name, "00-home.yaml"),
+                           page.netplan_yaml("wlp132s0f0", "Home", "password1"))
+
+    def test_a_safe_file_passes(self):
+        path = page.joined_path("caf\u0085e")
+        self.assertTrue(page.netplan_accepts(path, page.netplan_yaml("wlp132s0f0", "caf\u0085e", "password1")))
+
+    def test_the_old_raw_form_is_refused(self):
+        path = page.joined_path("caf\u0080e")
+        raw = page.netplan_yaml("wlp132s0f0", "x", "password1").replace('"x"', '"caf\u0080e"')
+        self.assertFalse(page.netplan_accepts(path, raw))
+
+    def test_nothing_is_written_to_the_real_folder_and_no_scratch_left(self):
+        path = page.joined_path("Cafe")
+        page.netplan_accepts(path, page.netplan_yaml("wlp132s0f0", "Cafe", "password1"))
+        self.assertEqual(os.listdir(self.etc.name), ["00-home.yaml"])
+        self.assertEqual(os.listdir(self.run.name), [])
+
+    def test_a_broken_file_already_there_is_caught_too(self):
+        with open(os.path.join(self.etc.name, "70-joined-bad.yaml"), "w") as f:
+            f.write("network: [\n")
+        self.assertFalse(page.netplan_accepts(page.joined_path("Cafe"),
+                                              page.netplan_yaml("wlp132s0f0", "Cafe", "password1")))
+
+
 class Files(unittest.TestCase):
     def test_same_name_same_file(self):
         self.assertEqual(page.joined_path("A"), page.joined_path("A"))
@@ -185,6 +239,23 @@ class Render(unittest.TestCase):
 
     def test_no_networks_says_type_the_name(self):
         self.assertIn("Type the name below", page.render_page([], set(), "d", [], ""))
+
+    def test_home_and_hidden_boxes_start_unticked(self):
+        out = page.render_page([], set(), "d", [], "")
+        self.assertIn('<input id="home" name="home" type="checkbox" value="1">', out)
+        self.assertIn('<input id="hidden" name="hidden" type="checkbox" value="1">', out)
+        self.assertIn("This is my home network", out)
+
+    def test_a_network_already_home_is_marked_so_tapping_ticks_the_box(self):
+        nets = [("Home", -48, False), ("Cafe", -80, True)]
+        out = page.render_page([], set(), "d", nets, "", {b"Home"})
+        self.assertIn('data-ssid="Home" data-open="0" data-home="1"', out)
+        self.assertIn('data-ssid="Cafe" data-open="1" data-home="0"', out)
+        self.assertIn("getElementById('home').checked=n.dataset.home==='1'", out)
+        # Tapping records whether it was shown as home, so only an untick of a
+        # ticked box takes a network off.
+        self.assertIn("getElementById('was_home').value=n.dataset.home", out)
+        self.assertIn('<input id="was_home" name="was_home" type="hidden" value="">', out)
 
     def test_offline_note_and_theme_switch(self):
         out = page.render_page([], set(), "d", [], "")
@@ -257,7 +328,8 @@ class Render(unittest.TestCase):
     def test_decoded_name_joins_as_the_real_network(self):
         (name, _, _), = page.read_scan("-50\t[WPA2-PSK-CCMP][ESS]\tcaf\\xc3\\xa9\n")
         self.assertIsNone(page.validate(name, "longenough"))
-        self.assertIn('"café":', page.netplan_yaml("wlan", name, "longenough"))
+        doc = yaml.safe_load(page.netplan_yaml("wlan", name, "longenough"))
+        self.assertIn("café", doc["network"]["wifis"]["wlan"]["access-points"])
 
     def test_signal_bars(self):
         self.assertEqual([page.signal_bars(x) for x in (-40, -60, -70, -80, -95, None)], [4, 3, 2, 1, 0, 0])
@@ -463,13 +535,113 @@ class RetryLive(unittest.TestCase):
 class Join(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
-        patcher = mock.patch.object(page, "NETPLAN_DIR", self.dir.name)
-        patcher.start()
+        self.run_dir = tempfile.TemporaryDirectory()
+        self.home_list = os.path.join(self.run_dir.name, "home-networks")
+        for name, value in (("NETPLAN_DIR", self.dir.name), ("RUN_DIR", self.run_dir.name),
+                            ("HOME_LIST", self.home_list)):
+            patcher = mock.patch.object(page, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # netplan's own check is tested on its own (NetplanCheck).
+        patcher = mock.patch.object(page, "netplan_accepts", return_value=True)
+        self.accepts = patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(self.dir.cleanup)
+        self.addCleanup(self.run_dir.cleanup)
 
     def files(self):
         return os.listdir(self.dir.name)
+
+    def home(self):
+        try:
+            with open(self.home_list, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def join(self, ssid, password="longenough", started=True, **kw):
+        with mock.patch.object(page, "join_running", return_value=False), \
+             mock.patch.object(page, "start_join", return_value=started):
+            return page.handle_join(ssid, password, **kw)
+
+    def test_a_refused_network_writes_nothing(self):
+        self.accepts.return_value = False
+        status, message = self.join("Cafe")
+        self.assertEqual(status, 400)
+        self.assertIn("could not save", message)
+        self.assertEqual(self.files(), [])
+
+    def change(self):
+        try:
+            with open(os.path.join(self.run_dir.name, "home-change"), "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def listed(self, *names):
+        with open(self.home_list, "wb") as f:
+            f.write(b"".join(n + b"\n" for n in names))
+
+    def test_the_list_itself_is_never_written_by_the_page(self):
+        # Only once the join works (wifi-hotspot join applies the change): a
+        # failed try must change nothing.
+        self.listed(b"Home")
+        self.join("Flat 2", home=True)
+        self.assertEqual(self.home(), b"Home\n")
+        self.assertEqual(self.change(), b"+Flat 2\n")
+
+    def test_a_typed_home_name_with_the_box_as_it_starts_keeps_its_place(self):
+        # The router was down, so home was not in the scan, and was typed.
+        self.listed(b"Home")
+        self.join("Home")
+        self.assertIsNone(self.change())
+        self.assertEqual(self.home(), b"Home\n")
+
+    def test_a_home_network_tapped_then_unticked_is_taken_off(self):
+        self.listed(b"Cafe", b"Home")
+        self.join("Cafe", was_home=True)
+        self.assertEqual(self.change(), b"-Cafe\n")
+
+    def test_with_no_list_the_first_join_makes_one(self):
+        # So the box means what it says from then on.
+        self.join("Cafe")
+        self.assertEqual(self.change(), b"=\n")
+
+    def test_a_stale_change_from_before_goes(self):
+        self.listed(b"Home")
+        with open(os.path.join(self.run_dir.name, "home-change"), "wb") as f:
+            f.write(b"+Old\n")
+        self.join("Cafe")
+        self.assertIsNone(self.change())
+
+    def test_the_change_goes_when_the_join_cannot_start(self):
+        status, _ = self.join("Cafe", home=True, started=False)
+        self.assertEqual(status, 500)
+        self.assertIsNone(self.change())
+
+    def test_a_change_that_cannot_be_written_changes_nothing(self):
+        os.mkdir(os.path.join(self.run_dir.name, "home-change"))  # a folder where the file goes
+        status, _ = self.join("Cafe", home=True)
+        self.assertEqual(status, 500)
+        self.assertEqual(self.files(), [])
+
+    def saved(self, ssid):
+        with open(page.joined_path(ssid)) as f:
+            return yaml.safe_load(f)["network"]["wifis"]["wlp132s0f0"]["access-points"][ssid]
+
+    def test_hidden_box_saves_it_as_hidden(self):
+        self.join("Secret", hidden=True)
+        self.assertEqual(self.saved("Secret"), {"hidden": True, "password": "longenough"})
+
+    def test_hidden_only_when_ticked(self):
+        # A saved hidden network keeps the watchdog from being sure none is in
+        # range, so a typed name the radio did not see is not made hidden.
+        with open(os.path.join(self.run_dir.name, "scan"), "w") as f:
+            f.write("-50\t[WPA2]\tSeen\n")
+        self.join("Unseen")
+        self.join("Typed")
+        self.assertNotIn("hidden", self.saved("Unseen"))
+        self.assertNotIn("hidden", self.saved("Typed"))
 
     def test_invalid_writes_nothing(self):
         with mock.patch.object(page, "start_join") as start:
