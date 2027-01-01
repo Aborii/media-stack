@@ -160,7 +160,9 @@ reboot_allowed() {
 
 # The hotspot's start runs the firewall itself, in its own process. In the
 # minute the cable was bounced that run may see the cable with no address and
-# leave its home network out, so the next check runs it again.
+# leave its home network out, so a later check runs it again (the next one
+# with the cable still dead; once it works again, the one that stops the
+# hotspot or finds a phone on it).
 start_hotspot() {
   "$HOTSPOT" start || return 1
   if [ "$bounced_now" = 1 ]; then

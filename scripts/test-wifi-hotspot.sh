@@ -827,7 +827,7 @@ teardown
 
 # The hotspot's start runs the firewall itself, in its own process: in the
 # minute the cable was bounced that run may see the cable with no address, so
-# it is marked to be re-read next minute.
+# it is marked to be re-read at a later check.
 setup
 : > "$T/hs/active"; STATIONS=0 KNOWN_RC=1 WIRED_GW=192.168.71.1 PING_RC=0 watchdog
 check "hotspot restarted in the minute the cable was bounced: firewall marked to retry" test -e "$T/hs/firewall-retry"
