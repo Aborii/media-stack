@@ -862,8 +862,8 @@ catches the size half of that.
 Each run posts to the Telegram backups topic (`TELEGRAM_TOPIC_BACKUPS` in
 `docker-compose.env`, same bot and group as the arr apps): OK or FAILED with
 the archive size, the dumps and whether it reached the PC; a separate warning
-when the archive passes 4 GB; and a message if a run dies partway. The PC's
-hard cap is 8 GB, so the warning arrives with room to act.
+when the archive passes 12 GB; and a message if a run dies partway. The PC's
+hard cap is 16 GB, so the warning arrives with room to act.
 
 **All of that still lands on the disk it is backing up.** So the last step packs
 the newest snapshot plus that run's dumps into one dated `.tar.gz`, checksums
