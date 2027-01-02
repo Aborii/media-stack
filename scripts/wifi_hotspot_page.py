@@ -681,7 +681,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def may_join(client, origin, referer):
     """Only a phone on the hotspot, from this page. Containers, LXD guests and
-    the cable to the PC can route to 10.42.0.1 too, but their source address
+    devices on the cable's network can route to 10.42.0.1 too, but their source address
     is not a hotspot lease; the mini's own address is refused so nothing on
     host networking passes. A form posted from another site carries that
     site's Origin."""

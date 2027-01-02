@@ -118,8 +118,9 @@ pages:
           # traffic moved to wlan1, which left Homepage's tile - hardcoded to
           # wlan0 - reporting an idle link. wl*, not wlan*: the mini names its
           # wifi the systemd way (wlp132s0f0), and wlan* matched nothing there,
-          # so the tile read 0.0 both ways. The wired enp131s0 is left out on
-          # purpose - it carries no internet traffic.
+          # so the tile read 0.0 both ways. The cable to the router (en*,
+          # enp131s0 on the mini) is summed too: while it works it carries all
+          # the traffic and the Wi-Fi is off.
           # Rates are bytes per second, shown as Mbit/s, as of the last page
           # load.
           - type: custom-api
@@ -130,6 +131,11 @@ pages:
             template: |
               {{ $down := 0.0 }}{{ $up := 0.0 }}{{ $names := "" }}
               {{ range .JSON.Array `data.#(interface_name%"wl*")#` }}
+                {{ $down = add $down (.Float "bytes_recv") }}
+                {{ $up = add $up (.Float "bytes_sent") }}
+                {{ $names = printf "%s %s" $names (.String "interface_name") }}
+              {{ end }}
+              {{ range .JSON.Array `data.#(interface_name%"en*")#` }}
                 {{ $down = add $down (.Float "bytes_recv") }}
                 {{ $up = add $up (.Float "bytes_sent") }}
                 {{ $names = printf "%s %s" $names (.String "interface_name") }}
