@@ -25,6 +25,7 @@ Routes:  GET /  JSON for the widget    GET /ui  page with the button
 """
 import json
 import os
+import ssl
 import subprocess
 import time
 import urllib.request
@@ -32,6 +33,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 OFFSITE = os.environ.get("OFFSITE", "/srv/storage/backups/offsite")
 KEY_FILE = os.environ.get("BACKUP_KEY_FILE", "/srv/storage/appdata/backup-receiver.key")
+# The home network first, trusting only the receiver's own certificate, then
+# Tailscale: the order flush-offsite.sh sends in.
+LOCAL_RECEIVER = os.environ.get("LOCAL_RECEIVER_URL", "https://192.168.71.213:8899/status")
+LOCAL_CERT = os.environ.get("LOCAL_CERT", "/srv/storage/appdata/backup-receiver.crt")
 RECEIVER = os.environ.get("RECEIVER_URL", "http://100.72.210.100:8899/status")
 CACHE = os.environ.get("STATUS_CACHE", "/srv/storage/appdata/backup-status-cache.json")
 PORT = int(os.environ.get("STATUS_PORT", "9101"))
@@ -53,6 +58,7 @@ IMMICH_STATUS = os.environ.get("IMMICH_STATUS", "/srv/backups/immich/status.json
 SNAPSHOT_STALE_HOURS = 36
 
 TIMEOUT = 2          # the PC either answers at once or is asleep
+LOCAL_TIMEOUT = 1    # with TIMEOUT, what a sleeping PC costs the dashboard
 COOLDOWN = 300       # seconds between manual triggers
 
 _last_trigger = 0.0
@@ -100,25 +106,42 @@ def queue_state():
     return pending, sent, bad, newest_at, newest_name
 
 
+def ask_receiver():
+    """The receiver's status and the route that answered. Raises if neither does."""
+    with open(KEY_FILE) as fh:
+        headers = {"X-Backup-Key": fh.read().strip()}
+    if os.path.exists(LOCAL_CERT):
+        try:
+            req = urllib.request.Request(LOCAL_RECEIVER, headers=headers)
+            trust = ssl.create_default_context(cafile=LOCAL_CERT)
+            with urllib.request.urlopen(req, timeout=LOCAL_TIMEOUT, context=trust) as r:
+                return json.loads(r.read().decode()), "local"
+        except Exception:
+            pass
+    req = urllib.request.Request(RECEIVER, headers=headers)
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        return json.loads(r.read().decode()), "tailscale"
+
+
 def receiver_state():
-    """Ask the PC. Returns (data, online). Never raises - offline is normal."""
+    """Ask the PC. Returns (data, route), route None when it is offline.
+
+    Never raises - offline is normal.
+    """
     try:
-        key = open(KEY_FILE).read().strip()
-        req = urllib.request.Request(RECEIVER, headers={"X-Backup-Key": key})
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            data = json.loads(r.read().decode())
+        data, route = ask_receiver()
         try:
             with open(CACHE, "w") as fh:
                 json.dump({"at": time.time(), "data": data}, fh)
         except OSError:
             pass
-        return data, True
+        return data, route
     except Exception:
         try:
             with open(CACHE) as fh:
-                return json.load(fh).get("data", {}), False
+                return json.load(fh).get("data", {}), None
         except Exception:
-            return {}, False
+            return {}, None
 
 
 def snapshot_state(prefix, path):
@@ -162,7 +185,8 @@ def snapshot_state(prefix, path):
 
 def build():
     pending, sent, bad, newest_at, newest_name = queue_state()
-    rx, online = receiver_state()
+    rx, route = receiver_state()
+    online = route is not None
     uploading = bool(rx.get("uploading")) and online
     flushing = unit_running(FLUSH_UNIT)
     backing_up = unit_running(BACKUP_UNIT)
@@ -199,6 +223,7 @@ def build():
         "backing_up": backing_up,
         "flush_running": flushing,
         "pc_online": online,
+        "pc_route": route,
         "pc_archives": rx.get("archives", 0),
         "pc_bytes": rx.get("bytes", 0),
         "pc_newest": rx.get("newest"),

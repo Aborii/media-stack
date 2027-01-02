@@ -48,7 +48,14 @@ set -euo pipefail
 
 DEST=${DEST:-/srv/storage/backups}
 OFFSITE="$DEST/offsite"
-UPLOAD_URL=${UPLOAD_URL:-http://100.72.210.100:8899/upload}
+# Two ways to the PC, tried in this order for every archive: straight over the
+# home network, encrypted with the receiver's own certificate (the only one
+# curl accepts there), then Tailscale. The first is skipped until the
+# certificate is in place. UPLOAD_URL, if set, is the only one tried.
+LOCAL_URL=${LOCAL_URL:-https://192.168.71.213:8899/upload}
+LOCAL_CERT=${LOCAL_CERT:-/srv/storage/appdata/backup-receiver.crt}
+TAILSCALE_URL=${TAILSCALE_URL:-http://100.72.210.100:8899/upload}
+UPLOAD_URL=${UPLOAD_URL:-}
 UPLOAD_KEY_FILE=${UPLOAD_KEY_FILE:-/srv/storage/appdata/backup-receiver.key}
 # Resolved archives (sent or bad) are staging litter - the real retention lives
 # on the receiver, which keeps 7. Pending archives are NOT litter and are capped
@@ -132,6 +139,15 @@ if [ ! -f "$UPLOAD_KEY_FILE" ] && [ ${#pending[@]} -gt 0 ]; then
   exit 1
 fi
 
+routes=()
+if [ -n "$UPLOAD_URL" ]; then
+  routes+=("given $UPLOAD_URL")
+else
+  if [ -r "$LOCAL_CERT" ]; then routes+=("local $LOCAL_URL")
+  elif [ ${#pending[@]} -gt 0 ]; then note "no certificate at $LOCAL_CERT - local route skipped"; fi
+  routes+=("tailscale $TAILSCALE_URL")
+fi
+
 sent=0
 for a in "${pending[@]}"; do
   name=$(basename "$a")
@@ -161,22 +177,34 @@ for a in "${pending[@]}"; do
   # The body is kept because the receiver puts the reason for a refusal in it -
   # "checksum mismatch", "too large". curl's stderr is empty on an ordinary 400,
   # so without the body a refusal reads as a bare status code.
-  err=$(mktemp); body=$(mktemp)
-  code=$(curl -sS --max-time 3600 -o "$body" -w '%{http_code}' -T "$a" \
-    -H "X-Backup-Key: $(cat "$UPLOAD_KEY_FILE")" \
-    -H "X-Backup-Name: $name" \
-    -H "X-Backup-Sha256: $sha" \
-    "$UPLOAD_URL" 2>"$err") && rc=0 || rc=$?
-  detail=$(tr -d '\r' < "$body" | head -c 200 | tr '\n' ' ' | sed 's/ *$//')
-  [ -n "$detail" ] || detail=$(tr -d '\r' < "$err" | tail -1)
-  rm -f "$err" "$body"
+  #
+  # An answer from the receiver settles it. Anything else (no connection, a
+  # certificate that is not the PC's, a drop midway) tries the next route.
+  code=000 rc=0 detail=
+  for route in "${routes[@]}"; do
+    via=${route%% *} url=${route#* }
+    tls=(); [ "$via" = "local" ] && tls=(--cacert "$LOCAL_CERT" --capath /dev/null)
+    err=$(mktemp); body=$(mktemp)
+    c=$(curl -sS --connect-timeout 10 --max-time 3600 "${tls[@]}" -o "$body" -w '%{http_code}' -T "$a" \
+      -H "X-Backup-Key: $(cat "$UPLOAD_KEY_FILE")" \
+      -H "X-Backup-Name: $name" \
+      -H "X-Backup-Sha256: $sha" \
+      "$url" 2>"$err") && r=0 || r=$?
+    d=$(tr -d '\r' < "$body" | head -c 200 | tr '\n' ' ' | sed 's/ *$//')
+    [ -n "$d" ] || d=$(tr -d '\r' < "$err" | tail -1)
+    rm -f "$err" "$body"
+    # A route that got somewhere says more than a later one that never connected.
+    if [ "$c" != "000" ] || [ "$code" = "000" ]; then code=$c rc=$r detail=$d; fi
+    case "$c" in 200|400|401|413) break ;; esac
+    note "$via route failed (http $c, curl $r) $d"
+  done
 
   case "$code" in
     200)
       : > "$a.sent"
       rm -f -- "$a.warned" "$OFFSITE/.key-warned"
       sent=$((sent + 1))
-      note "$name  sent ($(du -h "$a" | cut -f1))"
+      note "$name  sent ($(du -h "$a" | cut -f1), $via route)"
       [ "$name" != "$FLUSH_QUIET_NAME" ] && \
         tg_backup "Backup delivered to the PC: $name ($(du -h "$a" | cut -f1))."
       ;;

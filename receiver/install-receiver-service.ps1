@@ -18,18 +18,22 @@
 
     So: SYSTEM. The honest trade-off is that a bug in the receiver would be a bug
     running with full machine privilege. What limits it is that the receiver
-    binds only to the Tailscale address, never extracts an archive, executes
-    nothing, and serves nothing back out.
+    answers only the server on the home network and Tailscale, never extracts an
+    archive, executes nothing, and serves nothing back out.
 
     To undo all of this:
 
         Unregister-ScheduledTask -TaskName 'Pi Backup Receiver' -Confirm:$false
+        Remove-NetFirewallRule -Group 'Pi Backup Receiver'
 #>
 [CmdletBinding()]
 param(
     [string]$Dir      = 'D:\Backups\pi',
     [string]$TaskName = 'Pi Backup Receiver',
-    [string]$Node     = 'C:\nvm4w\nodejs\node.exe'
+    [string]$Node     = 'C:\nvm4w\nodejs\node.exe',
+    # Both as in backup-receiver.js.
+    [string]$LanBind  = '192.168.71.213',
+    [string]$LanPeer  = '192.168.71.10'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,6 +55,27 @@ $acl = Get-Acl $key
 $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
     'NT AUTHORITY\SYSTEM', 'Read', 'Allow')))
 Set-Acl -Path $key -AclObject $acl
+
+# The private half of the certificate: SYSTEM and administrators only.
+$tlsKey = Join-Path $Dir 'tls.key'
+if (Test-Path $tlsKey) {
+    icacls $tlsKey /inheritance:r /grant:r '*S-1-5-18:R' '*S-1-5-32-544:F' | Out-Null
+    if ($LASTEXITCODE) { Write-Error "could not lock down $tlsKey"; exit 1 }
+}
+
+# On the home network only the server may reach the port. The block rule is
+# needed as well: Windows' own rule for node.exe lets in any address, and a
+# block wins over an allow. Tailscale's address is not touched by either.
+$before, $after = foreach ($step in -1, 1) {
+    $b = ([ipaddress]$LanPeer).GetAddressBytes(); [array]::Reverse($b)
+    $n = [BitConverter]::GetBytes([uint32]([BitConverter]::ToUInt32($b, 0) + $step)); [array]::Reverse($n)
+    ([ipaddress]$n).ToString()
+}
+Remove-NetFirewallRule -Group $TaskName -ErrorAction SilentlyContinue
+$rule = @{ Group = $TaskName; Direction = 'Inbound'; Protocol = 'TCP'; LocalPort = 8899; LocalAddress = $LanBind; Profile = 'Any' }
+New-NetFirewallRule @rule -DisplayName "$TaskName (server)" -Action Allow -RemoteAddress $LanPeer | Out-Null
+New-NetFirewallRule @rule -DisplayName "$TaskName (everyone else)" -Action Block `
+    -RemoteAddress "1.0.0.0-$before", "$after-223.255.255.255" | Out-Null
 
 # Backups go here and nothing else does, so the folder you open during a restore
 # holds backups only, in date order, rather than burying them among a script, a
@@ -95,7 +120,7 @@ $settings = New-ScheduledTaskSettingsSet `
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
     -Principal $princ -Settings $settings `
-    -Description 'Receives the Raspberry Pi nightly backup archive over Tailscale.' | Out-Null
+    -Description 'Receives the Raspberry Pi nightly backup archive.' | Out-Null
 
 Start-ScheduledTask -TaskName $TaskName
 Start-Sleep -Seconds 6
@@ -103,7 +128,7 @@ Start-Sleep -Seconds 6
 Write-Host ""
 Write-Host "task state : $((Get-ScheduledTask -TaskName $TaskName).State)"
 $conn = Get-NetTCPConnection -LocalPort 8899 -State Listen -ErrorAction SilentlyContinue
-if ($conn) { Write-Host "listening  : $($conn.LocalAddress):$($conn.LocalPort)" }
+if ($conn) { $conn | ForEach-Object { Write-Host "listening  : $($_.LocalAddress):$($_.LocalPort)" } }
 else       { Write-Host "listening  : not yet - check the log below" }
 Write-Host ""
 Get-Content (Join-Path $Dir 'receiver.log') -Tail 3
