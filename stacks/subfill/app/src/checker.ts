@@ -269,6 +269,26 @@ export class Checker {
     return null;
   }
 
+  // The owner confirmed Fix all for `count` files matching the search. Refused
+  // when it would now take another number than the one they were shown.
+  requestFixAll(count: number, q: string): string | null {
+    const now = this.timing.fixAllCounts(q).total;
+    if (!now) return 'there is nothing left there to fix';
+    if (now !== count) return `the list changed while you were looking: it would now fix ${now} subtitles, not ${count}. Press Fix all again`;
+    this.timing.queueAll(q);
+    console.log(`timing: you chose Fix all: ${now} subtitle(s)`);
+    this.poke();
+    return null;
+  }
+
+  // Takes the fixes not started yet out of the queue. The one under way ends.
+  stopFixes(): string | null {
+    const n = this.timing.unqueueAll();
+    if (!n) return 'no fix is waiting';
+    console.log(`timing: you chose Stop: ${n} waiting fix(es) taken back`);
+    return null;
+  }
+
   async fixNext(): Promise<boolean> {
     // An Undo pressed first finishes first.
     for (let u: Promise<unknown> | null = null; u !== this.undoing; ) await (u = this.undoing);
