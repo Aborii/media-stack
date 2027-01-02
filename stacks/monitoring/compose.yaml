@@ -444,8 +444,9 @@ services:
   # repeats the panel per sensor chip, so a device added later gets its own
   # chart with no dashboard edit.
   #
-  # Four parts: node-exporter and intel-gpu-exporter read the hardware,
-  # Prometheus stores it, Grafana draws it. Only Grafana publishes a port.
+  # Five parts: node-exporter and intel-gpu-exporter read the hardware,
+  # cadvisor reads what each container uses, Prometheus stores it, Grafana
+  # draws it. Only Grafana publishes a port.
   #
   # Nothing here phones home. Grafana's usage reporting, update checks, news
   # feed, feedback links, Gravatar and public snapshots are all off below;
@@ -494,6 +495,61 @@ services:
     devices:
       # card1, not card0: this box has no card0.
       - /dev/dri/card1:/dev/dri/card1
+    networks:
+      - mediastack
+
+  # Which container is using the disk. Every other tool here stops at "the
+  # drive is busy"; this reads the kernel's own per-container counters, so the
+  # charts can say "jellyfin, 91 MB/s". Pinned: the flags and the sockets below
+  # were checked against this version's source.
+  #
+  # IT HOLDS THE CONTAINERD SOCKET, which is root on this host for whoever
+  # controls this container; a read-only mount does not limit a socket. There
+  # is no way round it: Docker keeps its images in containerd here, and with
+  # that store cadvisor looks every container up in containerd and drops the
+  # ones it cannot find. Docker itself it asks through the read-only
+  # dockerproxy. In exchange it gets no capabilities, a read-only filesystem,
+  # no view of the host's files, and no published port.
+  cadvisor:
+    image: ghcr.io/google/cadvisor:v0.62.0
+    container_name: cadvisor
+    restart: unless-stopped
+    # The host's cgroup tree. In its own namespace it would see only itself.
+    cgroup: host
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # cadvisor looks for Docker once, at startup. If dockerproxy (another stack,
+    # so no depends_on) is not up yet, it runs on and reports no containers
+    # until it is restarted, so wait for the proxy first.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        until wget -q -T 5 -O /dev/null http://dockerproxy:2375/_ping; do
+          echo "waiting for dockerproxy"; sleep 3
+        done
+        exec /usr/bin/entrypoint.sh "$$@"
+      - cadvisor
+    command:
+      - --docker=tcp://dockerproxy:2375
+      - --containerd=/run/containerd/containerd.sock
+      # Containers only, not every systemd unit.
+      - --docker_only=true
+      - --enable_metrics=cpu,memory,diskIO
+      # Compose labels would otherwise be copied onto every series.
+      - --store_container_labels=false
+      # Once per Prometheus scrape. The default is every second, stretching to
+      # a minute for a container that looks idle.
+      - --housekeeping_interval=10s
+      - --allow_dynamic_housekeeping=false
+    volumes:
+      - /sys:/sys:ro
+      # The file, so after a containerd upgrade restart this container: the old
+      # socket is gone and containers started since would be missing.
+      - /run/containerd/containerd.sock:/run/containerd/containerd.sock:ro
     networks:
       - mediastack
 

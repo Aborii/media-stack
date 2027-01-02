@@ -1,4 +1,4 @@
-# Prometheus for the Grafana hardware dashboard. Two sources, both on this
+# Prometheus for the Grafana hardware dashboard. Three sources, all on this
 # box:
 #
 #   node    node-exporter, on host networking and bound to the docker gateway
@@ -6,6 +6,8 @@
 #           temperature, CPU, memory, disk, network and RAPL power figure.
 #   gpu     intel-gpu-exporter on the mediastack network, reached by name.
 #           Engine load, frequency and power of the i915 iGPU.
+#   containers  cadvisor on the mediastack network, reached by name. Disk, CPU
+#           and memory per container.
 #
 # 10s, not the 15s or 60s defaults: a temperature spike from a Tdarr encode
 # lasts seconds, and a minute-wide sample flattens it out. History is kept by
@@ -27,3 +29,19 @@ scrape_configs:
       - targets: ["intel-gpu-exporter:9100"]
         labels:
           host: aboriis-mini
+
+  - job_name: containers
+    static_configs:
+      - targets: ["cadvisor:8080"]
+        labels:
+          host: aboriis-mini
+    metric_relabel_configs:
+      # Four figures per container out of the dozens cadvisor offers, so 80-odd
+      # containers do not eat into the 10 GB that holds the history.
+      - source_labels: [__name__]
+        regex: container_fs_(reads|writes)_bytes_total|container_cpu_usage_seconds_total|container_memory_working_set_bytes
+        action: keep
+      # The cgroup path and the image add nothing to the name, and both change
+      # when a container is recreated, which would start a new line in the chart.
+      - regex: id|image
+        action: labeldrop
