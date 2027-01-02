@@ -6,6 +6,7 @@ import { LibraryStore } from '../src/library.ts';
 import type { NodeStatus } from '../src/nodes.ts';
 import { PcPower } from '../src/power.ts';
 import { Store } from '../src/store.ts';
+import { TimingStore } from '../src/timingStore.ts';
 import { renderSideNodes } from '../src/views/layout.ts';
 import { renderNodes } from '../src/views/overview.ts';
 import { json } from './helpers.ts';
@@ -59,7 +60,7 @@ test('Turn on calls the power client, and says plainly when it is not allowed', 
 function card(power: NodeStatus['power']): { card: string; side: string } {
   const store = new Store(':memory:');
   const pc: NodeStatus = { name: 'pc', label: 'PC (GPU)', state: 'offline', paused: false, problem: 'Ollama call failed: fetch failed', current: null, lease: null, lastSeen: 1, power };
-  const v = { store, library: new LibraryStore(store.db), now: 60_000, status: { bazarrError: null, lastSync: null, model: 'm', nodes: [pc] } };
+  const v = { store, library: new LibraryStore(store.db), timing: new TimingStore(store.db), now: 60_000, status: { bazarrError: null, lastSync: null, model: 'm', nodes: [pc] } };
   return { card: renderNodes(v, '/queue'), side: renderSideNodes(v) };
 }
 

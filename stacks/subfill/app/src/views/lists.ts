@@ -138,7 +138,13 @@ export function renderActivity(v: View): string {
       const d = new Date(l.at).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
       const head = d !== day ? `<tr><th colspan="3">${esc(d)}</th></tr>` : '';
       day = d;
-      const what = l.title ? itemLink({ key: l.key, title: l.title }) : `<span class="dim">${esc(l.key)} (no longer tracked)</span>`;
+      // A timing fix is on a file subfill does not track: it has Arabic.
+      const inLibrary = l.title ? null : v.library.entry(l.key);
+      const what = l.title
+        ? itemLink({ key: l.key, title: l.title })
+        : inLibrary
+          ? esc(v.library.titleOf(l.key))
+          : `<span class="dim">${esc(l.key)} (no longer tracked)</span>`;
       return `${head}<tr><td class="dim num" style="width:70px">${esc(new Date(l.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))}</td><td>${what}</td><td><pre>${esc(l.message)}</pre></td></tr>`;
     })
     .join('');

@@ -52,6 +52,9 @@ const STATUS_SQL = `CASE
   WHEN l.target_missing = 1 THEN 'missing'
   ELSE 'not_wanted' END`;
 
+const NAMED = 'library l LEFT JOIN shows s ON s.id = l.show_id';
+const NAME_SQL = `CASE WHEN l.kind = 'movie' THEN l.title ELSE printf('%s S%02dE%02d %s', COALESCE(s.title, '?'), l.season, l.episode, l.title) END`;
+
 export type StatusCounts = Record<ArabicStatus, number>;
 
 export type Show = {
@@ -256,6 +259,23 @@ export class LibraryStore {
       .all(this.now()) as { kind: 'episode' | 'movie'; status: ArabicStatus; n: number }[];
     for (const r of rows) out[r.kind][r.status] = Number(r.n);
     return out;
+  }
+
+  // Everything Bazarr lists an Arabic subtitle for, with the name to show it by.
+  withTarget(): { key: string; title: string; path: string; subtitles: Subtitle[] }[] {
+    const rows = this.db.prepare(`SELECT l.key, l.path, l.subtitles, ${NAME_SQL} AS title FROM ${NAMED} WHERE l.target_human = 1`).all() as {
+      key: string;
+      title: string;
+      path: string;
+      subtitles: string;
+    }[];
+    return rows.map((r) => ({ ...r, subtitles: JSON.parse(r.subtitles) as Subtitle[] }));
+  }
+
+  // "Show S01E02 Title" for an episode, the title and year for a film.
+  titleOf(key: string): string {
+    const r = this.db.prepare(`SELECT ${NAME_SQL} AS title FROM ${NAMED} WHERE l.key = ?`).get(key) as { title: string } | undefined;
+    return r?.title ?? key;
   }
 
   // A show's episodes in episode order, for marking or queueing them all at once.

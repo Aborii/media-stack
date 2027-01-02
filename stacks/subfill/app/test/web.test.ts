@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { after, before, test } from 'node:test';
 import { LibraryStore } from '../src/library.ts';
 import { EXCLUDED_NOTE, Store, type Item } from '../src/store.ts';
+import { TimingStore, type Check } from '../src/timingStore.ts';
 import { itemOps, moveOps } from '../src/views/layout.ts';
 import { esc, startWeb, type Status } from '../src/web.ts';
 
@@ -41,6 +42,7 @@ const status: Status = {
 };
 const paused: [string, boolean][] = [];
 const marks: [string, boolean, string[]][] = [];
+const timed: [string, number][] = [];
 const holds: number[] = [];
 const woken: number[] = [];
 let released = 0;
@@ -56,6 +58,10 @@ const server = startWeb(
       markPcWoken: (minutes: number) => void woken.push(minutes),
       exclude: (key: string, on: boolean, keys: string[]) => (marks.push([key, on, keys]), null),
       showFirst: (key: string, keys: string[]) => (marks.push([key, true, keys]), key === 'series:9' ? 'nothing in this show is waiting to be translated' : null),
+    },
+    checker: {
+      requestFix: (id: number) => (timed.push(['fix', id]), id === 99 ? 'it is already being fixed' : null),
+      undo: async (id: number) => (timed.push(['undo', id]), null),
     },
     status: () => status,
     setNodePaused: (name: string, p: boolean) => (paused.push([name, p]), name === 'nope' ? 'no node called nope' : null),
@@ -721,4 +727,76 @@ test('a node is paused and resumed through the API, and an unknown one is a 409'
     assert.equal((await post(body)).status, 400, JSON.stringify(body));
   }
   assert.equal(paused.length, count);
+});
+
+const cookie = 'subfill_session=good';
+const finding = (path: string, state: Check['state'], kind: Check['found']['kind'], over: Partial<Check> = {}) => ({
+  path,
+  key: 'movie:5',
+  title: 'A Film <b>',
+  video_path: '/data/f.mkv',
+  english_path: '/data/f.en.srt',
+  sig: 'x',
+  state,
+  found: { kind, plan: { scale: 1, pieces: [{ from: 0, offset: -5 }] }, coverage: 1, off: { typical: -5, worst: 130 }, missing: 1310 },
+  note: null,
+  ...over,
+});
+
+test('the timing page says it is still checking before the first check is done', async () => {
+  assert.match((await call('/timing', { cookie })).body, /first check of the library is still running/);
+});
+
+test('the timing page lists what is off in words, with Fix, and the other lists apart', async () => {
+  const timing = new TimingStore(store.db);
+  timing.setTotals({ arabic: 10, unchecked: 4 });
+  timing.record(finding('/data/a.ar.srt', 'bad', 'shift'));
+  timing.record(finding('/data/b.ar.srt', 'bad', 'cut', { note: 'Not fixed: <i>none</i> fits' }));
+  timing.record(finding('/data/c.ar.srt', 'unsure', 'speed'));
+  timing.record(finding('/data/d.ar.srt', 'english_off', 'steps'));
+  timing.record(finding('/data/e.ar.srt', 'ok', 'ok'));
+  timing.record(finding('/data/s.ar.srt', 'suspect', 'shift'));
+  timing.retryLater(timing.byPath('/data/s.ar.srt')!.id, 9e15);
+  const off = (await call('/timing', { cookie })).body;
+  assert.match(off, /the sound of 1 of them could not be read and is tried again later/);
+  assert.match(off, /1 keep time but leave more than 5 minutes of scenes without Arabic/);
+  assert.match(off, /A Film &#60;b&#62;/);
+  assert.match(off, /5\.0 s too late all the way through/);
+  assert.match(off, /Made for another cut: about 22 min of scenes have no Arabic/);
+  assert.match(off, /Not fixed: &#60;i&#62;none/);
+  assert.match(off, /Fix: find another/);
+  assert.match(off, /4 of 10 could not be checked/);
+  assert.doesNotMatch(off, /c\.ar\.srt|d\.ar\.srt/);
+  const unsure = (await call('/timing?f=unsure', { cookie })).body;
+  assert.match(unsure, /c\.ar\.srt[\s\S]*another playback speed: up to 2 min off[\s\S]*fix-timing/);
+  const wrongEnglish = (await call('/timing?f=english', { cookie })).body;
+  assert.match(wrongEnglish, /d\.ar\.srt/);
+  assert.doesNotMatch(wrongEnglish, /fix-timing/);
+  assert.match((await call('/timing?q=nomatch', { cookie })).body, /No subtitle matches/);
+  // The live refresh keeps the filter of the page that asks.
+  const live = JSON.parse((await call(`/live?parts=timing&back=${encodeURIComponent('/timing?f=unsure')}`, { cookie })).body);
+  assert.match(live.timing, /c\.ar\.srt/);
+  assert.doesNotMatch(live.timing, /a\.ar\.srt/);
+});
+
+test('Fix and Undo reach the checker, a refusal is shown, and strangers reach neither', async () => {
+  const post = (body: string, c?: string) => call('/action', { method: 'POST', body, cookie: c });
+  assert.equal((await post('key=1&op=fix-timing')).headers.location, '/login?next=%2F');
+  assert.deepEqual(timed, []);
+  assert.equal((await post('key=1&op=fix-timing&back=%2Ftiming', cookie)).headers.location, '/timing');
+  assert.equal((await post('key=3&op=undo-timing&back=%2Ftiming', cookie)).status, 303);
+  const refused = await post('key=99&op=fix-timing', cookie);
+  assert.equal(refused.status, 409);
+  assert.match(refused.body, /already being fixed/);
+  assert.equal((await post('key=1%20OR%201&op=fix-timing', cookie)).status, 409);
+  assert.deepEqual(timed, [['fix', 1], ['undo', 3], ['fix', 99]]);
+});
+
+test('a fix shows on the Fixed list with Undo, and by name in the activity', async () => {
+  const timing = new TimingStore(store.db);
+  const fix = timing.startFix(timing.byPath('/data/a.ar.srt')!);
+  timing.endFix(fix.id, 'working', 'fixed', 'moved its lines to fit the video', 'h');
+  store.log('movie:5', 'fixed the Arabic timing');
+  assert.match((await call('/timing?f=fixed', { cookie })).body, /subfill moved its lines to fit the video[\s\S]*undo-timing/);
+  assert.match((await call('/activity', { cookie })).body, /A Film \(1999\)[\s\S]*fixed the Arabic timing/);
 });

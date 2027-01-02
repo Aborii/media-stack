@@ -1,6 +1,9 @@
 // subfill's entry point: the sync loop (which also reads Bazarr's library for
 // the page), one loop per node, and the page.
 //
+// A third kind of loop checks the timing of the Arabic subtitles already there
+// (checker.ts) and runs the fixes the owner asks for.
+//
 // The sync loop reads Bazarr every SYNC_MINUTES. Each node translates one item
 // at a time from the same queue: the mini inside ACTIVE_HOURS, the PC whenever
 // its Ollama answers (PC_OLLAMA_URL). They are separate loops so an hour-long
@@ -8,6 +11,7 @@
 // human subtitle arrived.
 import path from 'node:path';
 import { Bazarr, BazarrError } from './bazarr.ts';
+import { Checker } from './checker.ts';
 import { readSettings } from './config.ts';
 import { Lease } from './lease.ts';
 import { LibraryStore } from './library.ts';
@@ -15,6 +19,7 @@ import { NodeRunner } from './nodes.ts';
 import { PcPower } from './power.ts';
 import { Ollama } from './ollama.ts';
 import { Store } from './store.ts';
+import { TimingStore } from './timingStore.ts';
 import { ARABIC } from './translate.ts';
 import { startWeb, type Status } from './web.ts';
 import { Worker } from './worker.ts';
@@ -45,6 +50,14 @@ const worker = new Worker({
     retryDelayMs: 3600_000,
     mediaRoot: settings.mediaRoot,
   },
+});
+
+const checker = new Checker({
+  store,
+  timing: new TimingStore(store.db),
+  library,
+  bazarr,
+  config: { mediaRoot: settings.mediaRoot, target: ARABIC.code, sourceLanguages: settings.sourceLanguages },
 });
 
 const nodes: NodeRunner[] = [
@@ -105,6 +118,7 @@ async function syncLoop(): Promise<void> {
     // After the sync, so the page's shows already know about any new item.
     const libraryProblem = await library.refresh(() => bazarr.library(), ARABIC.code);
     if (libraryProblem) console.error('library read failed:', libraryProblem);
+    else checker.libraryRead();
     await sleep(settings.syncMinutes * 60_000);
   }
 }
@@ -114,6 +128,7 @@ const server = startWeb(
     store,
     library,
     worker,
+    checker,
     subtitles: { mediaRoot: settings.mediaRoot, targetCode: ARABIC.code, sourceLanguages: settings.sourceLanguages },
     loginUrl: settings.loginUrl,
     apiToken: settings.apiToken,
@@ -143,6 +158,7 @@ console.log(
 );
 
 void syncLoop();
+void checker.run();
 for (const node of nodes) void node.run();
 
 // Once only: a second signal must not close the store before the first stop
@@ -151,6 +167,8 @@ let stopped: Promise<void> | null = null;
 function stop(): Promise<void> {
   stopped ??= (async () => {
     stopping = true;
+    // A fix it is in the middle of is put back at the next start.
+    checker.stop();
     server.close();
     await Promise.all(nodes.map((n) => n.stop()));
     store.close();

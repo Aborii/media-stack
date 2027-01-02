@@ -7,7 +7,7 @@ Dockge at `:5001` or by `docker compose` from inside the directory.
 |---|---|
 | `vpn` | gluetun, qbittorrent, prowlarr, flaresolverr, byparr |
 | `arr` | sonarr, radarr, bazarr |
-| `subfill` | subfill and its sign-in page: translates subtitles to Arabic when Bazarr finds none, on the `ollama` stack's CPU model and on the PC's GPU when it is awake - see its compose header |
+| `subfill` | subfill and its sign-in page: translates subtitles to Arabic when Bazarr finds none, on the `ollama` stack's CPU model and on the PC's GPU when it is awake; also lists Arabic subtitles that are out of sync, each with a Fix button - see its compose header |
 | `ollama` | the local model server, CPU only: embeddings, and subfill's translation model |
 | `media` | jellyfin, kavita, audiobookshelf |
 | `immich` | server, machine-learning, postgres, valkey |

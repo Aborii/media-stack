@@ -1,6 +1,7 @@
-// Bazarr's API, read only. subfill never asks Bazarr to download, upload or
-// rescan anything: Bazarr ignores the files subfill writes (see the compose
-// header for why), so it keeps searching for a human subtitle on its own.
+// Bazarr's API. Translating only reads it: Bazarr ignores the files subfill
+// writes (see the compose header for why), so it keeps searching for a human
+// subtitle on its own. The one thing subfill asks Bazarr to do is fetch another
+// Arabic subtitle, when the owner pressed Fix on one made for another cut.
 import { Unavailable } from './errors.ts';
 
 export type Subtitle = {
@@ -41,6 +42,24 @@ export type Library = { series: Series[]; entries: LibraryEntry[] };
 // seriesId is the show an episode belongs to; null for a film.
 export type Wanted = { key: string; kind: 'episode' | 'movie'; id: number; seriesId: number | null; title: string; missing: string[] };
 
+// Another subtitle Bazarr can fetch for an episode or film. `id` is Bazarr's
+// own handle for it, new with every search; the page it is from stays the same.
+export type Candidate = { id: string; provider: string; url: string; hi: boolean; originalFormat: boolean; score: number; releases: string[] };
+
+// The settings that decide what becomes of a subtitle fetched for a Fix.
+export type Rules = {
+  // How many days Bazarr goes on swapping a subtitle for a higher scored one; 0
+  // when it does not. `upgradesManual`: also those fetched by hand.
+  upgradeDays: number;
+  upgradesManual: boolean;
+  // Saved under another name or in another folder than <video>.<language>.srt.
+  savesElsewhere: boolean;
+};
+
+export type Job = { id: number; name: string; status: string };
+
+export type Target = { kind: 'episode' | 'movie'; id: number; seriesId: number | null };
+
 type RawSubtitle = { code2?: string; path?: string | null; forced?: boolean; hi?: boolean };
 type RawMissing = { code2?: string; forced?: boolean };
 
@@ -65,12 +84,12 @@ export class Bazarr {
     this.timeoutMs = opts.timeoutMs ?? 60_000;
   }
 
-  private async get(path: string): Promise<unknown> {
+  private async get(path: string, timeoutMs = this.timeoutMs): Promise<unknown> {
     let res: Response;
     try {
       res = await this.fetcher(`${this.base}/api${path}`, {
         headers: { 'X-API-KEY': this.apiKey, accept: 'application/json' },
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
       throw new BazarrError(`Bazarr unreachable: ${(err as Error).message}`);
@@ -79,8 +98,85 @@ export class Bazarr {
     return res.json();
   }
 
-  private async data(path: string): Promise<Record<string, unknown>[]> {
-    const body = (await this.get(path)) as { data?: unknown };
+  private async send(method: 'POST' | 'PATCH', path: string): Promise<void> {
+    let res: Response;
+    try {
+      res = await this.fetcher(`${this.base}/api${path}`, { method, headers: { 'X-API-KEY': this.apiKey }, signal: AbortSignal.timeout(this.timeoutMs) });
+    } catch (err) {
+      throw new BazarrError(`Bazarr unreachable: ${(err as Error).message}`);
+    }
+    if (!res.ok) throw new BazarrError(`Bazarr answered ${res.status} for ${path.split('?')[0]}`);
+  }
+
+  // Every subtitle the providers have for it in one language, best score
+  // first. Bazarr asks each provider in turn, so this takes a minute or two.
+  async search(t: Target, lang: string): Promise<Candidate[]> {
+    const rows = await this.data(t.kind === 'movie' ? `/providers/movies?radarrid=${t.id}` : `/providers/episodes?episodeid=${t.id}`, 5 * 60_000);
+    return rows
+      .filter((r) => String(r.language ?? '').split(':')[0] === lang && String(r.forced) !== 'True' && r.subtitle)
+      .map((r) => ({
+        id: String(r.subtitle),
+        provider: String(r.provider ?? ''),
+        url: String(r.url ?? ''),
+        hi: String(r.hearing_impaired) === 'True',
+        originalFormat: String(r.original_format) === 'True',
+        score: Number(r.score ?? 0),
+        releases: Array.isArray(r.release_info) ? r.release_info.map(String) : [],
+      }));
+  }
+
+  // Asks Bazarr to fetch one and save it beside the video. It only queues a
+  // job: jobs() says when it has run, and the sync job it may start after it.
+  async download(t: Target, c: Candidate): Promise<void> {
+    const flag = (b: boolean) => (b ? 'True' : 'False');
+    const query = new URLSearchParams({
+      ...(t.kind === 'movie' ? { radarrid: String(t.id) } : { seriesid: String(t.seriesId), episodeid: String(t.id) }),
+      hi: flag(c.hi),
+      forced: 'False',
+      original_format: flag(c.originalFormat),
+      provider: c.provider,
+      subtitle: c.id,
+    });
+    await this.send('POST', `/providers/${t.kind === 'movie' ? 'movies' : 'episodes'}?${query}`);
+  }
+
+  async jobs(): Promise<Job[]> {
+    return (await this.data('/system/jobs')).map((j) => ({ id: Number(j.job_id), name: String(j.job_name ?? ''), status: String(j.status ?? '') }));
+  }
+
+  async rules(): Promise<Rules> {
+    const { general: g } = (await this.get('/system/settings')) as { general?: Record<string, unknown> };
+    if (!g) throw new BazarrError('Bazarr sent no settings');
+    return {
+      upgradeDays: g.upgrade_subs === true ? Number(g.days_to_upgrade_subs) || 0 : 0,
+      upgradesManual: g.upgrade_subs === true && g.upgrade_manual === true,
+      savesElsewhere: g.single_language === true || String(g.subfolder ?? 'current') !== 'current',
+    };
+  }
+
+  // When Bazarr last downloaded or upgraded a subtitle in this language for it
+  // by itself; null when it never did. That one stays the one Bazarr upgrades
+  // from, whatever was fetched by hand since.
+  async lastAutomatic(t: Target, lang: string): Promise<number | null> {
+    const rows = await this.data(t.kind === 'movie' ? `/movies/history?radarrid=${t.id}` : `/episodes/history?episodeid=${t.id}`);
+    const times = rows
+      .filter((r) => [1, 3].includes(Number(r.action)) && (r.language as { code2?: string } | null)?.code2 === lang)
+      .map((r) => {
+        // "12/31/26 02:39:00": Bazarr's clock, which compose keeps on this one's.
+        const m = String(r.parsed_timestamp ?? '').match(/^(\d+)\/(\d+)\/(\d+) (\d+):(\d+):(\d+)$/);
+        if (!m) throw new BazarrError(`Bazarr sent a time that cannot be read: ${String(r.parsed_timestamp)}`);
+        return new Date(2000 + Number(m[3]), Number(m[1]) - 1, Number(m[2]), Number(m[4]), Number(m[5]), Number(m[6])).getTime();
+      });
+    return times.length ? Math.max(...times) : null;
+  }
+
+  // Has Bazarr look again at which subtitles are beside the video.
+  async rescan(t: Target): Promise<void> {
+    await this.send('PATCH', t.kind === 'movie' ? `/movies?radarrid=${t.id}&action=scan-disk` : `/series?seriesid=${t.seriesId}&action=scan-disk`);
+  }
+
+  private async data(path: string, timeoutMs?: number): Promise<Record<string, unknown>[]> {
+    const body = (await this.get(path, timeoutMs)) as { data?: unknown };
     if (!Array.isArray(body.data)) throw new BazarrError(`Bazarr sent no list for ${path.split('?')[0]}`);
     return body.data as Record<string, unknown>[];
   }

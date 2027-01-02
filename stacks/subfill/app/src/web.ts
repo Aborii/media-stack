@@ -27,7 +27,10 @@ import { renderQueue } from './views/queue.ts';
 import { renderShow, renderShows } from './views/shows.ts';
 import { renderSubtitles } from './views/subtitles.ts';
 import { renderStats } from './views/stats.ts';
+import { renderTiming, renderTimingBody } from './views/timing.ts';
 import { parseDay } from './stats.ts';
+import type { Checker } from './checker.ts';
+import { TimingStore } from './timingStore.ts';
 import type { Status, View } from './views/view.ts';
 import type { Worker } from './worker.ts';
 
@@ -39,6 +42,8 @@ export type WebDeps = {
   library: LibraryStore;
   worker: Pick<Worker, 'act' | 'exclude' | 'showFirst' | 'holdForPc' | 'releaseHolds' | 'markPcWoken'>;
   status: () => Status;
+  // The timing page's Fix and Undo; without it the page only shows.
+  checker?: Pick<Checker, 'requestFix' | 'undo'>;
   // Pauses or resumes a node by name; returns a problem, or null.
   setNodePaused: (name: string, paused: boolean) => string | null;
   // Turns the PC on through the power client; returns a problem, or null.
@@ -53,7 +58,7 @@ export type WebDeps = {
 
 // The parts of a page /live can send fresh, and the page asking, for the
 // buttons inside them to return to.
-const LIVE_PARTS: Record<string, (v: View, back: string) => string> = { nodes: renderNodes, kpis: renderKpis, side: renderSideNodes };
+const LIVE_PARTS: Record<string, (v: View, back: string) => string> = { nodes: renderNodes, kpis: renderKpis, side: renderSideNodes, timing: renderTimingBody };
 
 // What Malak reads to decide whether to ask about waking the PC.
 export function summary(deps: WebDeps): Record<string, unknown> {
@@ -222,6 +227,7 @@ export function tokenMatches(header: string | undefined, token: string | undefin
 export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const fetcher = deps.fetcher ?? fetch;
   const gate = deps.loginUrl.replace(/\/+$/, '');
+  const timing = new TimingStore(deps.store.db);
   const itemsOf = (key: string) => itemsOfWith(deps.library, key);
 
   async function passToGate(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -347,6 +353,8 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
             ? deps.setNodePaused(key, op === 'pause-node')
             : op === 'exclude' || op === 'include'
               ? deps.worker.exclude(key, op === 'exclude', itemsOf(key))
+              : op === 'fix-timing' || op === 'undo-timing'
+                ? await timingAction(deps, op, key)
               : op === 'show-now'
                 ? deps.worker.showFirst(key, itemsOf(key))
                 : deps.worker.act(key, op);
@@ -354,7 +362,7 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
         return send(res, 303, '', { location: safeBack(form.get('back')) });
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'method not allowed');
-      const v: View = { store: deps.store, library: deps.library, status: deps.status(), now: (deps.now ?? Date.now)() };
+      const v: View = { store: deps.store, library: deps.library, timing, status: deps.status(), now: (deps.now ?? Date.now)() };
       const q = url.searchParams;
       switch (url.pathname) {
         case '/':
@@ -403,6 +411,8 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
             'content-disposition': `attachment; filename="${file.name.replace(/[^\x20-\x7e]|["\\]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(file.name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`,
           });
         }
+        case '/timing':
+          return send(res, 200, renderTiming(v, q));
         case '/stats': {
           // A day to look at: today unless one is asked for, and never the future.
           const asked = parseDay(q.get('day'));
@@ -422,6 +432,13 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
       if (!res.headersSent) send(res, 500, problemPage(`Something went wrong: ${(err as Error).message}`));
     }
   };
+}
+
+async function timingAction(deps: WebDeps, op: 'fix-timing' | 'undo-timing', key: string): Promise<string | null> {
+  if (!deps.checker) return 'the timing check is not running';
+  const id = Number(key);
+  if (!Number.isSafeInteger(id) || id < 1) return 'no such subtitle in the timing list';
+  return op === 'fix-timing' ? deps.checker.requestFix(id) : deps.checker.undo(id);
 }
 
 // The items a show or film mark covers: the show's episodes, or the film.

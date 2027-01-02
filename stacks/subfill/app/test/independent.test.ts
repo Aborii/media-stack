@@ -7,6 +7,7 @@ import type { Lease } from '../src/lease.ts';
 import { LibraryStore } from '../src/library.ts';
 import { NodeRunner, type NodeStatus } from '../src/nodes.ts';
 import { PcPower } from '../src/power.ts';
+import { TimingStore } from '../src/timingStore.ts';
 import { renderNodes } from '../src/views/overview.ts';
 import { episode, json, mediaDir, setup } from './helpers.ts';
 
@@ -51,7 +52,7 @@ async function pcNode(opts: { pc: () => string; modelUp: () => boolean; paused: 
     powerEveryMs: 60_000,
   });
   started.push(node);
-  const card = () => renderNodes({ store, library: new LibraryStore(store.db), now: Date.now(), status: { bazarrError: null, lastSync: null, model: 'm', nodes: [node.status()] } });
+  const card = () => renderNodes({ store, library: new LibraryStore(store.db), timing: new TimingStore(store.db), now: Date.now(), status: { bazarrError: null, lastSync: null, model: 'm', nodes: [node.status()] } });
   return { store, node, power, card, generated: () => generated };
 }
 
@@ -147,7 +148,7 @@ test('a translating PC is on, whatever an older power reading says: no Turn on',
   });
   for (const pc of ['off', 'asleep', 'starting', 'unknown']) {
     const { store } = setup([]);
-    const html = renderNodes({ store, library: new LibraryStore(store.db), now: Date.now(), status: { bazarrError: null, lastSync: null, model: 'm', nodes: [status(pc)] } });
+    const html = renderNodes({ store, library: new LibraryStore(store.db), timing: new TimingStore(store.db), now: Date.now(), status: { bazarrError: null, lastSync: null, model: 'm', nodes: [status(pc)] } });
     assert.match(html, /PC is on/, pc);
     assert.ok(!html.includes('value="pc-turn-on"'), pc);
   }
@@ -156,7 +157,7 @@ test('a translating PC is on, whatever an older power reading says: no Turn on',
 test('a resumed Mini never mentions the PC', () => {
   const { store } = setup([]);
   const mini: NodeStatus = { name: 'mini', label: 'Mini (CPU)', state: 'checking', paused: false, problem: null, current: null, lease: null, lastSeen: 1, power: null };
-  const html = renderNodes({ store, library: new LibraryStore(store.db), now: Date.now(), status: { bazarrError: null, lastSync: null, model: 'm', nodes: [mini] } });
+  const html = renderNodes({ store, library: new LibraryStore(store.db), timing: new TimingStore(store.db), now: Date.now(), status: { bazarrError: null, lastSync: null, model: 'm', nodes: [mini] } });
   assert.match(html, /checking its model/);
   assert.ok(!/\bPC\b/.test(html), html);
 });

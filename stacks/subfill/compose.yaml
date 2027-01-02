@@ -25,8 +25,32 @@
 # stays "missing" there, and Bazarr keeps searching for a human subtitle. When
 # one arrives, subfill sees Arabic is no longer missing and deletes its own
 # file. (A plain .ar.srt would end Bazarr's search for good: it only upgrades
-# subtitles it downloaded itself.) subfill deletes only files it recorded
-# writing, and never overwrites one it did not.
+# subtitles it downloaded itself.) Translating deletes only files subfill
+# recorded writing, and never overwrites one it did not. The one exception is
+# the Timing page's Fix button, below.
+#
+# The Timing page lists the Arabic subtitles that are out of sync. Each one
+# with an English .srt beside it is compared with that, and for the ones that
+# look off a few minutes of the video's sound settle which of the two is wrong.
+# The first run over a big library reads for a few hours in the background, one
+# video at a time; after that only new and changed files are checked. Nothing is
+# changed until Fix is pressed on a file:
+#   - a shift, a wrong playback speed or a gap that changes along the way is
+#     fixed by moving the times; no other byte of the file changes;
+#   - one made for another cut or another video needs another subtitle: Bazarr
+#     is asked to fetch up to 5 others, and the first that fits is used. Each
+#     counts as a download at its provider and shows in Bazarr's history;
+#     pressing Fix again goes on with ones not tried yet.
+# Bazarr swaps subtitles for higher scored ones, whether they fit or not, for
+# "Days to upgrade" after it downloaded them (Settings > Subtitles). So a
+# subtitle is only fetched when "Upgrade Manually Downloaded or Translated
+# Subtitles" is off there and Bazarr has not lately downloaded the Arabic for
+# that video itself; Fix says so otherwise. A retimed file can be swapped in
+# that time too: Fix says until when, and what Bazarr puts there is checked
+# like any new file.
+# Before a fix, every Arabic file beside the video is copied to
+# backups/subfill-timing/ in the media folder. subfill never deletes those
+# copies; Undo on the page puts one back.
 #
 # Two nodes share one queue, newest videos first:
 #   mini  the ollama stack on this CPU: about 45-60 minutes an episode, always
