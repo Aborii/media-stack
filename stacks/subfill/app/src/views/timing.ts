@@ -81,14 +81,14 @@ export function renderTimingBody(v: View, back: string): string {
   const counts = v.timing.counts();
   const states = FILTERS[filter][1];
   const found = states ? v.timing.list(states, SHOWN, q) : null;
-  const fixes = v.timing.fixes('fixed', filter === 'fixed' ? SHOWN : 0);
+  const fixes = v.timing.fixes('fixed', filter === 'fixed' ? SHOWN : 0, filter === 'fixed' ? q : '');
   const count = (f: Filter) => {
     const s = FILTERS[f][1];
-    return s ? s.reduce((n, x) => n + counts[x], 0) : fixes.total;
+    return s ? s.reduce((n, x) => n + counts[x], 0) : v.timing.fixes('fixed', 0).total;
   };
   const chips = (Object.keys(FILTERS) as Filter[])
     .map((f) => {
-      const p = new URLSearchParams({ ...(f ? { f } : {}), ...(q && f !== 'fixed' ? { q } : {}) });
+      const p = new URLSearchParams({ ...(f ? { f } : {}), ...(q ? { q } : {}) });
       return `<a class="${f === filter ? 'on' : ''}" href="/timing${p.size ? `?${p}` : ''}">${FILTERS[f][0]}<span class="c">${count(f).toLocaleString('en')}</span></a>`;
     })
     .join('');
@@ -112,12 +112,12 @@ export function renderTimingBody(v: View, back: string): string {
   const rows = found ? found.checks.map((c) => checkRow(c, v, back)).join('') : fixes.fixes.map((f) => fixRow(f, v, back)).join('');
   const total = found ? found.total : fixes.total;
   const shown = found ? found.checks.length : fixes.fixes.length;
-  const none = q && found ? 'No subtitle matches.' : filter === 'fixed' ? 'Nothing fixed yet.' : totals ? 'Nothing here.' : 'Still checking.';
+  const none = q ? 'No subtitle matches.' : filter === 'fixed' ? 'Nothing fixed yet.' : totals ? 'Nothing here.' : 'Still checking.';
   return `${totals ? '' : '<div class="note">The first check of the library is still running, so this list is not complete yet.</div>'}
 <div class="toolbar"><div class="seg">${chips}</div>${bulk}</div>
 <p class="dim">${ABOUT[filter]}</p>
 <div class="card flush wrap"><table class="stack"><thead><tr><th>Subtitle</th><th>State</th><th>${filter === 'fixed' ? 'What was done' : 'What is wrong'}</th><th>When</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="5" class="dim">${none}</td></tr>`}</tbody></table></div>
-${total > shown ? `<p class="dim">Showing ${shown} of ${n(total)}.${found ? ' Search to find the rest.' : ''}</p>` : ''}
+${total > shown ? `<p class="dim">Showing ${shown} of ${n(total)}. Search to find the rest.</p>` : ''}
 ${state.length ? `<p class="dim">${state.join(' &middot; ')}.</p>` : ''}`;
 }
 
@@ -127,15 +127,16 @@ const KIND: Partial<Record<Kind, string>> = { shift: 'too early or too late all 
 export function renderFixAll(v: View, query: URLSearchParams): string {
   const q = (query.get('q') ?? '').slice(0, 100);
   const back = `/timing${q ? `?${new URLSearchParams({ q })}` : ''}`;
-  const { total, kinds } = v.timing.fixAllCounts(q);
+  const { total, kinds, undone } = v.timing.fixAllCounts(q);
   const n = (x: number) => x.toLocaleString('en');
   const crumb = `<p class="crumb"><a href="${esc(back)}">Timing</a> / Fix all</p>`;
   if (!total) return page({ title: 'subfill - fix all', tab: 'timing', v, body: `${crumb}${pageHeader('Nothing to fix', 'No subtitle there can be fixed by moving its lines.')}<a class="btn" href="${esc(back)}">Back</a>` });
-  const others = v.timing.list(['bad'], 0, q).total - total;
+  const others = v.timing.list(['bad'], 0, q).total - total - undone;
   const body = `${crumb}${pageHeader(`Fix ${n(total)} subtitle${total === 1 ? '' : 's'}?`, q ? `Only the ones matching &quot;${esc(q)}&quot;.` : '')}
 <div class="card"><ul>${kinds.map(([k, c]) => `<li><b>${n(c)}</b> ${esc(KIND[k] ?? k)}</li>`).join('')}</ul>
 <p>Their lines are moved to fit the video, one file after another. The words stay as they are. A copy of each original is kept, and each one gets its own Undo on the Fixed list. You can stop the ones still waiting at any time.</p>
 ${others ? `<p class="dim">Left out: ${n(others)} that need${others === 1 ? 's' : ''} another subtitle. Press Fix on those one by one.</p>` : ''}
+${undone ? `<p class="dim">Left out: ${n(undone)} whose fix you undid before.</p>` : ''}
 <p class="dim">The files under "Not sure" are never part of this.</p>
 <div class="row">${button(`${total}:${q}`, 'fix-all-timing', `Fix all ${n(total)}`, back, 'primary')}<a class="btn" href="${esc(back)}">Cancel</a></div></div>`;
   return page({ title: 'subfill - fix all', tab: 'timing', body, v });
@@ -144,10 +145,7 @@ ${others ? `<p class="dim">Left out: ${n(others)} that need${others === 1 ? 's' 
 export function renderTiming(v: View, query: URLSearchParams): string {
   const filter = filterOf(query);
   const back = `/timing${query.size ? `?${query}` : ''}`;
-  const search =
-    filter === 'fixed'
-      ? ''
-      : `<div class="toolbar"><form class="row" method="get" action="/timing">${filter ? `<input type="hidden" name="f" value="${esc(filter)}">` : ''}<input type="search" name="q" value="${esc((query.get('q') ?? '').slice(0, 100))}" placeholder="Search titles"></form></div>`;
+  const search = `<div class="toolbar"><form class="row" method="get" action="/timing">${filter ? `<input type="hidden" name="f" value="${esc(filter)}">` : ''}<input type="search" name="q" value="${esc((query.get('q') ?? '').slice(0, 100))}" placeholder="Search titles"></form></div>`;
   const body = `${pageHeader('Timing', 'Arabic subtitles that are out of sync with their video. Nothing is changed until you press Fix, and a copy of the original is always kept.')}
 ${search}<div data-live="timing">${renderTimingBody(v, back)}</div>`;
   return page({ title: 'subfill - timing', tab: 'timing', body, v });

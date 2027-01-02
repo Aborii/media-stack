@@ -72,8 +72,15 @@ export type Fix = {
 
 // What "Fix all" takes: the files sure to be off that moving their lines puts
 // right. One that needs another subtitle, or is not sure, is pressed by itself.
-const FIX_ALL = `state = 'bad' AND json_extract(found, '$.kind') IN (${RETIMED.map((k) => `'${k}'`).join(', ')}) AND title LIKE ?`;
-const like = (q: string) => `%${q.replace(/[%_]/g, '')}%`;
+const MOVABLE = `state = 'bad' AND json_extract(found, '$.kind') IN (${RETIMED.map((k) => `'${k}'`).join(', ')})`;
+// The owner undid a fix of this very file (by its modified time, which Undo puts
+// back): they did not like it, so Fix all does not do it again.
+const UNDONE = `EXISTS (SELECT 1 FROM timing_fixes f WHERE f.state = 'undone' AND f.path = timing_checks.path
+  AND substr(sig, 1, instr(sig, '|') - 1) LIKE '%:' || CAST(json_extract(f.kept, '$[0].mtime') AS INTEGER))`;
+// A title holding the words searched for, as they are typed.
+const TITLED = `title LIKE ? ESCAPE '\\'`;
+const like = (q: string) => `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+const FIX_ALL = `${MOVABLE} AND NOT ${UNDONE} AND ${TITLED}`;
 
 type CheckRow = Omit<Check, 'found'> & { found: string };
 type FixRow = Omit<Fix, 'kept'> & { kept: string };
@@ -222,7 +229,7 @@ export class TimingStore {
 
   // Rows in these states, by title: a show's episodes stay together.
   list(states: readonly CheckState[], limit: number, q = ''): { checks: Check[]; total: number } {
-    const where = `state IN (${states.map(() => '?').join(', ')}) AND title LIKE ?`;
+    const where = `state IN (${states.map(() => '?').join(', ')}) AND ${TITLED}`;
     const args = [...states, like(q)];
     const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM timing_checks WHERE ${where}`).get(...args) as { n: number }).n);
     const rows = this.db
@@ -231,13 +238,15 @@ export class TimingStore {
     return { checks: rows.map((r) => toCheck(r)!), total };
   }
 
-  // The files "Fix all" would take, by what is wrong with them.
-  fixAllCounts(q = ''): { total: number; kinds: [Kind, number][] } {
+  // The files "Fix all" would take, by what is wrong with them, and how many it
+  // leaves because an earlier fix was undone.
+  fixAllCounts(q = ''): { total: number; kinds: [Kind, number][]; undone: number } {
     const rows = this.db.prepare(`SELECT json_extract(found, '$.kind') AS kind, COUNT(*) AS n FROM timing_checks WHERE ${FIX_ALL} GROUP BY kind ORDER BY n DESC`).all(like(q)) as {
       kind: Kind;
       n: number;
     }[];
-    return { total: rows.reduce((sum, r) => sum + Number(r.n), 0), kinds: rows.map((r) => [r.kind, Number(r.n)]) };
+    const undone = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM timing_checks WHERE ${MOVABLE} AND ${UNDONE} AND ${TITLED}`).get(like(q)) as { n: number }).n);
+    return { total: rows.reduce((sum, r) => sum + Number(r.n), 0), kinds: rows.map((r) => [r.kind, Number(r.n)]), undone };
   }
 
   // Queues them all, as pressing Fix on each would. Returns how many.
@@ -299,9 +308,9 @@ export class TimingStore {
   }
 
   // Fixes in a state, newest first.
-  fixes(state: FixState, limit: number): { fixes: Fix[]; total: number } {
-    const total = Number((this.db.prepare('SELECT COUNT(*) AS n FROM timing_fixes WHERE state = ?').get(state) as { n: number }).n);
-    const rows = this.db.prepare('SELECT * FROM timing_fixes WHERE state = ? ORDER BY at DESC, id DESC LIMIT ?').all(state, limit) as FixRow[];
+  fixes(state: FixState, limit: number, q = ''): { fixes: Fix[]; total: number } {
+    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM timing_fixes WHERE state = ? AND ${TITLED}`).get(state, like(q)) as { n: number }).n);
+    const rows = this.db.prepare(`SELECT * FROM timing_fixes WHERE state = ? AND ${TITLED} ORDER BY at DESC, id DESC LIMIT ?`).all(state, like(q), limit) as FixRow[];
     return { fixes: rows.map((r) => toFix(r)!), total };
   }
 

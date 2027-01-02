@@ -155,6 +155,7 @@ export class Checker {
   private stopping = false;
   private wake: (() => void) | null = null;
   private poked = false;
+  private askAgainAt = 0;
   private undoing: Promise<unknown> = Promise.resolve();
   private due = false;
 
@@ -273,6 +274,8 @@ export class Checker {
   // when it would now take another number than the one they were shown.
   requestFixAll(count: number, q: string): string | null {
     const now = this.timing.fixAllCounts(q).total;
+    // A second press of the same button: the first one queued them.
+    if (!now && this.timing.counts().queued) return null;
     if (!now) return 'there is nothing left there to fix';
     if (now !== count) return `the list changed while you were looking: it would now fix ${now} subtitles, not ${count}. Press Fix all again`;
     this.timing.queueAll(q);
@@ -321,7 +324,10 @@ export class Checker {
 
   private async fix(c: Check): Promise<string> {
     if (!inMedia(this.cfg.mediaRoot, c.path)) throw new Error('the subtitle is outside the media folder');
-    if ((await this.sign(c.path, c.english_path, c.video_path)) !== c.sig) {
+    const sig = await this.sign(c.path, c.english_path, c.video_path);
+    // The disk away is not a change: the finding stands.
+    if (!sig) throw new Error('its files cannot be found right now; press Fix again once they are back');
+    if (sig !== c.sig) {
       this.timing.forget(c.path);
       this.due = true;
       throw new Error('one of the files changed since it was checked; it will be checked again');
@@ -538,13 +544,17 @@ export class Checker {
   // The same for a retimed file, which is worth having all the same: said, not
   // refused. A file Bazarr puts there instead is checked like any new one.
   private async mayBeReplaced(c: Check): Promise<string> {
+    const unknown = '. Bazarr could not be asked whether it may replace it later';
+    // One that does not answer would hold up each of hundreds of fixes.
+    if (Date.now() < this.askAgainAt) return unknown;
     try {
       const { upgradeDays } = await this.bazarr.rules();
       const until = await this.swapsUntil(targetOf(c, this.library), upgradeDays);
       return until ? `. Bazarr may still replace it with a higher scored one until ${dayOf(until)}` : '';
     } catch (err) {
       console.error(`timing fix: ${(err as Error).message}`);
-      return '. Bazarr could not be asked whether it may replace it later';
+      this.askAgainAt = Date.now() + 5 * 60_000;
+      return unknown;
     }
   }
 

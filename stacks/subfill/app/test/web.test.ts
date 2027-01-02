@@ -838,3 +838,19 @@ test('Fix all and Stop reach the checker as confirmed, and nothing else does', a
   assert.match((await call('/timing', { cookie })).body, /Stop the 2 waiting/);
   timing.unqueueAll();
 });
+
+test('every fix can be found again to undo, however many there are', async () => {
+  const timing = new TimingStore(store.db);
+  for (let i = 0; i < 302; i++) {
+    const path = `/data/many${i}.ar.srt`;
+    timing.record(finding(path, 'bad', 'shift', { title: `Many number ${i}.` }));
+    timing.endFix(timing.startFix(timing.byPath(path)!).id, 'working', 'fixed', 'moved its lines', 'h');
+    timing.forget(path);
+  }
+  const all = (await call('/timing?f=fixed', { cookie })).body;
+  assert.match(all, /Showing 300 of 30\d\. Search to find the rest/);
+  assert.doesNotMatch(all, /Many number 0\./);
+  const one = (await call('/timing?f=fixed&q=number+0.', { cookie })).body;
+  assert.match(one, /Many number 0\.[\s\S]*undo-timing/);
+  assert.match(one, /type="search" name="q" value="number 0."/);
+});
