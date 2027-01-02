@@ -35,6 +35,9 @@ services:
       PUID: ${PUID:?err}
       PGID: ${PGID:?err}
       TZ: ${TIMEZONE:?err}
+      # The app ignores TZ. This is the zone its pages show and the schedule
+      # below runs in; without it both are UTC. Results stay stored in UTC.
+      DISPLAY_TIMEZONE: ${TIMEZONE:?err}
       # Laravel encrypts stored settings with this. It lives in the shared env
       # rather than here because losing or changing it makes every encrypted
       # row unreadable - it is not a value to regenerate casually.
