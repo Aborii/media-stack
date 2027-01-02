@@ -43,11 +43,35 @@ need a restore should hold backups in date order, not a script and a key file
 with the thing you want buried among them.
 
 It reads a shared key from `receiver.key` next to it, refuses to start if that
-key is shorter than 32 characters, and binds to the **Tailscale address only** —
-never `0.0.0.0`. That last part matters: this machine sits on a wifi we do not
-control, and a port on every interface would be reachable by anyone else on it.
-Tailscale also means the transport is already encrypted and the peer already
-authenticated, so the key is a second lock rather than the only one.
+key is shorter than 32 characters, and listens on two addresses, never
+`0.0.0.0`:
+
+| route | address | protected by |
+|---|---|---|
+| local, tried first | `192.168.71.213`, HTTPS | its own certificate, and only the server's wired address `192.168.71.10` is answered |
+| Tailscale, the fallback | `100.72.210.100`, HTTP | Tailscale, which encrypts it and knows both machines |
+
+Each works without the other, and the shared key is a second lock on both. On
+its Wi-Fi fallback the server has another address, so it uses Tailscale.
+
+Both home addresses are reserved in the router. If one changes, change it in
+`backup-receiver.js`, `install-receiver-service.ps1`, `flush-offsite.sh` and
+`backup-status.py`; a new PC address also needs a new certificate.
+
+### The certificate
+
+The local route stays off until `tls.key` and `tls.crt` sit next to the program.
+Make them on the server, valid ten years:
+
+```bash
+d=$(mktemp -d) && receiver/make-cert.sh "$d"
+scp "$d"/tls.key "$d"/tls.crt pc:D:/Backups/pi/
+install -m 644 "$d/tls.crt" /srv/storage/appdata/backup-receiver.crt
+rm -r "$d"
+```
+
+Then run `install-receiver-service.ps1`, elevated: it locks `tls.key` down, opens
+the port to the server alone, and restarts the receiver.
 
 The same key goes on the Pi at `/srv/storage/appdata/backup-receiver.key`,
 mode 600.
@@ -73,6 +97,8 @@ than left behind looking plausible.
 | `BACKUP_HOME` | `D:\Backups\pi` — program, key, log |
 | `BACKUP_DEST` | `<HOME>rchives` — the backups |
 | `BACKUP_BIND` | the Tailscale address |
+| `BACKUP_LAN_BIND` | the home network address |
+| `BACKUP_LAN_PEERS` | addresses answered there, comma separated |
 | `BACKUP_PORT` | `8899` |
 | `BACKUP_KEEP` | `7` |
 
@@ -98,12 +124,12 @@ odejs` at a new folder on every Node version switch and
 would silently take the grant with it.
 
 The trade-off is real: a bug in this receiver would be a bug running with full
-machine privilege. What bounds it is that the receiver binds only to the
-Tailscale address, never extracts an archive, executes nothing, and serves
+machine privilege. What bounds it is that the receiver answers only the server and
+Tailscale, never extracts an archive, executes nothing, and serves
 nothing back out.
 
-The receiver retries its own bind, because at boot it races Tailscale — the
-address it wants does not exist until `tailscaled` has been assigned it, and a
+The receiver retries its own bind, because at boot it races Tailscale and the
+router — an address does not exist until it has been assigned, and a
 bind to a missing address fails instantly with `EADDRNOTAVAIL`. Without the
 retry the service would die seconds into every boot, silently, since nothing is
 listening yet to report it.
@@ -112,6 +138,7 @@ To remove:
 
 ```powershell
 Unregister-ScheduledTask -TaskName 'Pi Backup Receiver' -Confirm:$false
+Remove-NetFirewallRule -Group 'Pi Backup Receiver'
 ```
 
 ## Checking whether it is running

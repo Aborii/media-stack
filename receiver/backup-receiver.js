@@ -28,17 +28,23 @@
  *
  * BINDING
  *
- * It listens on the Tailscale address only, never 0.0.0.0. The wifi this
- * machine sits on is not ours, and a port bound to every interface would be
- * reachable by anyone else on it. Tailscale also means the transport is already
- * encrypted and the peer is already authenticated - the shared key below is a
- * second lock, not the only one.
+ * It listens on two addresses, never 0.0.0.0:
+ *
+ *   - the home network one, over HTTPS with a certificate only the server
+ *     trusts, answering only the server's address. Off until tls.key and
+ *     tls.crt exist;
+ *   - the Tailscale one, over HTTP, because Tailscale already encrypts the
+ *     transport and authenticates the peer.
+ *
+ * Either one being down leaves the other. The shared key below is a second
+ * lock on both, not the only one.
  *
  *   node backup-receiver.js
  */
 'use strict';
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
@@ -52,9 +58,14 @@ const crypto = require('crypto');
 const HOME     = process.env.BACKUP_HOME || 'D:\\Backups\\pi';
 const ARCHIVES = process.env.BACKUP_DEST || path.join(HOME, 'archives');
 const BIND     = process.env.BACKUP_BIND || '100.72.210.100';
+const LAN_BIND = process.env.BACKUP_LAN_BIND || '192.168.71.213';
+// The server's wired address. On its Wi-Fi fallback it uses Tailscale.
+const LAN_PEERS = (process.env.BACKUP_LAN_PEERS || '192.168.71.10').split(',').map((s) => s.trim());
 const PORT     = parseInt(process.env.BACKUP_PORT || '8899', 10);
 const KEEP     = parseInt(process.env.BACKUP_KEEP || '7', 10);
 const KEY_FILE = process.env.BACKUP_KEY_FILE || path.join(HOME, 'receiver.key');
+const TLS_KEY  = path.join(HOME, 'tls.key');
+const TLS_CERT = path.join(HOME, 'tls.crt');
 
 const MIN_BYTES = 1 * 1024 * 1024;          // smaller than this is not a real backup
 // A hard ceiling, not the size budget. backup.sh posts a Telegram warning
@@ -132,7 +143,7 @@ function rotate() {
 // it has handed to the kernel - so live upload progress has to come from here.
 let inflight = null;
 
-const server = http.createServer((req, res) => {
+function handle(req, res) {
   const reply = (code, msg) => { res.writeHead(code, { 'Content-Type': 'text/plain' }); res.end(msg + '\n'); };
 
   // Read-only status, for the dashboard on the Pi. This is the ONE thing this
@@ -255,41 +266,56 @@ const server = http.createServer((req, res) => {
       reply(200, 'ok');
     });
   });
-});
-
-// Started at boot, this races Tailscale: the address it wants to bind to does
-// not exist until tailscaled has come up and been assigned it, and a bind to a
-// missing address fails immediately with EADDRNOTAVAIL. Without a retry the
-// service would die seconds into every boot and nothing would ever be received
-// - silently, because the failure happens before anything is listening to
-// complain about.
-// Node defaults server.requestTimeout to 300s, which silently caps every
-// upload at five minutes. The 288M and 1.1G archives finished inside that and
-// were delivered; 1.8G and 2.5G never could, so each attempt died at 408 and
-// the queue grew without ever draining. Match the sender, which already bounds
-// itself with curl --max-time 3600.
-server.requestTimeout = 3600 * 1000;
-
-let announced = false;
-function start() {
-  server.listen(PORT, BIND, () => {
-    announced = true;
-    log(`listening on ${BIND}:${PORT}, writing to ${ARCHIVES}`);
-  });
 }
 
-server.on('error', (e) => {
-  if (e.code === 'EADDRNOTAVAIL' || e.code === 'EADDRINUSE') {
-    if (!announced) {
+// Started at boot, this races Tailscale and DHCP: the address it wants to bind
+// to may not exist yet, and a bind to a missing address fails immediately with
+// EADDRNOTAVAIL. Without a retry the service would die seconds into every boot
+// and nothing would ever be received - silently, because the failure happens
+// before anything is listening to complain about.
+function serve(server, bind, label, required) {
+  // Node defaults server.requestTimeout to 300s, which silently caps every
+  // upload at five minutes. The 288M and 1.1G archives finished inside that and
+  // were delivered; 1.8G and 2.5G never could, so each attempt died at 408 and
+  // the queue grew without ever draining. Match the sender, which already bounds
+  // itself with curl --max-time 3600.
+  server.requestTimeout = 3600 * 1000;
+  let announced = false, warned = false;
+  const start = () => server.listen(PORT, bind);
+  server.on('listening', () => {
+    announced = true;
+    log(`listening on ${bind}:${PORT} (${label}), writing to ${ARCHIVES}`);
+  });
+  server.on('error', (e) => {
+    if (!announced && (e.code === 'EADDRNOTAVAIL' || e.code === 'EADDRINUSE')) {
       // Log the first attempt only. Retrying every 10s for a few minutes would
-      // otherwise fill the log with the same line before Tailscale is ready.
-      if (!start.warned) { log(`waiting for ${BIND} (${e.code})`); start.warned = true; }
+      // otherwise fill the log with the same line before the address is ready.
+      if (!warned) { log(`waiting for ${bind} (${e.code})`); warned = true; }
       setTimeout(start, 10000);
       return;
     }
-  }
-  log(`FATAL ${e.code || e.message}`);
-  process.exit(1);
-});
+    log(`${required ? 'FATAL' : `${label} route off:`} ${e.code || e.message}`);
+    if (required) process.exit(1);
+  });
+  start();
+}
 
-start();
+serve(http.createServer(handle), BIND, 'tailscale', true);
+
+// Anything wrong with the certificate leaves the Tailscale route alone.
+if (fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT)) {
+  try {
+    const lan = https.createServer({
+      key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CERT), minVersion: 'TLSv1.2',
+    }, handle);
+    // Before the TLS handshake, so nobody else on the network gets a word in.
+    lan.prependListener('connection', (socket) => {
+      if (!LAN_PEERS.includes(socket.remoteAddress)) socket.destroy();
+    });
+    serve(lan, LAN_BIND, 'local', false);
+  } catch (e) {
+    log(`local route off: ${e.code || e.message}`);
+  }
+} else {
+  log('local route off: no tls.key and tls.crt');
+}
