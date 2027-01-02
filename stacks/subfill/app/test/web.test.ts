@@ -43,6 +43,7 @@ const status: Status = {
 const paused: [string, boolean][] = [];
 const marks: [string, boolean, string[]][] = [];
 const timed: [string, number][] = [];
+const bulk: ([number, string] | 'stop')[] = [];
 const holds: number[] = [];
 const woken: number[] = [];
 let released = 0;
@@ -62,6 +63,8 @@ const server = startWeb(
     checker: {
       requestFix: (id: number) => (timed.push(['fix', id]), id === 99 ? 'it is already being fixed' : null),
       undo: async (id: number) => (timed.push(['undo', id]), null),
+      requestFixAll: (count: number, q: string) => (bulk.push([count, q]), count === 9 ? 'the list changed' : null),
+      stopFixes: () => (bulk.push('stop'), null),
     },
     status: () => status,
     setNodePaused: (name: string, p: boolean) => (paused.push([name, p]), name === 'nope' ? 'no node called nope' : null),
@@ -799,4 +802,55 @@ test('a fix shows on the Fixed list with Undo, and by name in the activity', asy
   store.log('movie:5', 'fixed the Arabic timing');
   assert.match((await call('/timing?f=fixed', { cookie })).body, /subfill moved its lines to fit the video[\s\S]*undo-timing/);
   assert.match((await call('/activity', { cookie })).body, /A Film \(1999\)[\s\S]*fixed the Arabic timing/);
+});
+
+test('Fix all asks on a page of its own, which changes nothing by being opened', async () => {
+  const timing = new TimingStore(store.db);
+  timing.record(finding('/data/all1.ar.srt', 'bad', 'speed', { title: 'Bulk & one' }));
+  timing.record(finding('/data/all2.ar.srt', 'bad', 'steps', { title: 'Bulk & two' }));
+  timing.record(finding('/data/all3.ar.srt', 'bad', 'mismatch', { title: 'Bulk & three' }));
+  const list = (await call('/timing?q=Bulk', { cookie })).body;
+  assert.match(list, /href="\/timing\/fix-all\?q=Bulk">Fix all 2 found</);
+  assert.doesNotMatch(list, /stop-timing/);
+  assert.doesNotMatch((await call('/timing?f=unsure', { cookie })).body, /fix-all/);
+  const ask = (await call('/timing/fix-all?q=Bulk+%26', { cookie })).body;
+  assert.match(ask, /Fix 2 subtitles\?/);
+  assert.match(ask, /matching &quot;Bulk &#38;&quot;/);
+  assert.match(ask, /<b>1<\/b> made for another playback speed/);
+  assert.match(ask, /Left out: 1 that needs another subtitle/);
+  assert.match(ask, /name="key" value="2:Bulk &#38;"/);
+  assert.deepEqual(bulk, []);
+  assert.match((await call('/timing/fix-all?q=nomatch', { cookie })).body, /Nothing to fix/);
+  assert.equal((await call('/timing/fix-all')).status, 302);
+});
+
+test('Fix all and Stop reach the checker as confirmed, and nothing else does', async () => {
+  const post = (fields: Record<string, string>, c: string | undefined = cookie) => call('/action', { method: 'POST', body: new URLSearchParams(fields).toString(), cookie: c });
+  assert.equal((await call('/action', { method: 'POST', body: 'key=2%3A&op=fix-all-timing' })).status, 302);
+  for (const key of ['', 'all', '-1:', '1e3:', `2:${'x'.repeat(101)}`]) assert.equal((await post({ key, op: 'fix-all-timing' })).status, 409, key);
+  assert.deepEqual(bulk, []);
+  assert.equal((await post({ key: '2:a:b & c', op: 'fix-all-timing', back: '/timing' })).headers.location, '/timing');
+  assert.match((await post({ key: '9:', op: 'fix-all-timing' })).body, /the list changed/);
+  assert.equal((await post({ key: 'all', op: 'stop-timing', back: '/timing' })).status, 303);
+  assert.deepEqual(bulk, [[2, 'a:b & c'], [9, ''], 'stop']);
+  const timing = new TimingStore(store.db);
+  timing.queueAll('Bulk');
+  assert.match((await call('/timing', { cookie })).body, /Stop the 2 waiting/);
+  timing.unqueueAll();
+});
+
+test('every fix can be found again to undo, however many there are', async () => {
+  const timing = new TimingStore(store.db);
+  for (let i = 0; i < 302; i++) {
+    const path = `/data/many${i}.ar.srt`;
+    timing.record(finding(path, 'bad', 'shift', { title: `Many number ${i}.` }));
+    timing.endFix(timing.startFix(timing.byPath(path)!).id, 'working', 'fixed', 'moved its lines', 'h');
+    timing.forget(path);
+  }
+  const all = (await call('/timing?f=fixed', { cookie })).body;
+  assert.match(all, /Showing 300 of 30\d\. Search to find the rest/);
+  assert.doesNotMatch(all, /Many number 0\./);
+  const one = (await call('/timing?f=fixed&q=number+0.', { cookie })).body;
+  assert.match(one, /Many number 0\.[\s\S]*undo-timing/);
+  assert.match(one, /type="search" name="q" value="number 0."/);
 });

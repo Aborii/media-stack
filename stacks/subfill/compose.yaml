@@ -34,7 +34,8 @@
 # look off a few minutes of the video's sound settle which of the two is wrong.
 # The first run over a big library reads for a few hours in the background, one
 # video at a time; after that only new and changed files are checked. Nothing is
-# changed until Fix is pressed on a file:
+# changed until Fix is pressed on a file, or Fix all is confirmed, which does the
+# first kind below for every file sure to be off, one after another:
 #   - a shift, a wrong playback speed or a gap that changes along the way is
 #     fixed by moving the times; no other byte of the file changes;
 #   - one made for another cut or another video needs another subtitle: Bazarr

@@ -27,7 +27,7 @@ import { renderQueue } from './views/queue.ts';
 import { renderShow, renderShows } from './views/shows.ts';
 import { renderSubtitles } from './views/subtitles.ts';
 import { renderStats } from './views/stats.ts';
-import { renderTiming, renderTimingBody } from './views/timing.ts';
+import { renderFixAll, renderTiming, renderTimingBody } from './views/timing.ts';
 import { parseDay } from './stats.ts';
 import type { Checker } from './checker.ts';
 import { TimingStore } from './timingStore.ts';
@@ -42,8 +42,8 @@ export type WebDeps = {
   library: LibraryStore;
   worker: Pick<Worker, 'act' | 'exclude' | 'showFirst' | 'holdForPc' | 'releaseHolds' | 'markPcWoken'>;
   status: () => Status;
-  // The timing page's Fix and Undo; without it the page only shows.
-  checker?: Pick<Checker, 'requestFix' | 'undo'>;
+  // The timing page's buttons; without it the page only shows.
+  checker?: Pick<Checker, 'requestFix' | 'undo' | 'requestFixAll' | 'stopFixes'>;
   // Pauses or resumes a node by name; returns a problem, or null.
   setNodePaused: (name: string, paused: boolean) => string | null;
   // Turns the PC on through the power client; returns a problem, or null.
@@ -353,7 +353,7 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
             ? deps.setNodePaused(key, op === 'pause-node')
             : op === 'exclude' || op === 'include'
               ? deps.worker.exclude(key, op === 'exclude', itemsOf(key))
-              : op === 'fix-timing' || op === 'undo-timing'
+              : TIMING_OPS.includes(op)
                 ? await timingAction(deps, op, key)
               : op === 'show-now'
                 ? deps.worker.showFirst(key, itemsOf(key))
@@ -411,6 +411,8 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
             'content-disposition': `attachment; filename="${file.name.replace(/[^\x20-\x7e]|["\\]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(file.name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`,
           });
         }
+        case '/timing/fix-all':
+          return send(res, 200, renderFixAll(v, q));
         case '/timing':
           return send(res, 200, renderTiming(v, q));
         case '/stats': {
@@ -434,8 +436,16 @@ export function makeHandler(deps: WebDeps): (req: IncomingMessage, res: ServerRe
   };
 }
 
-async function timingAction(deps: WebDeps, op: 'fix-timing' | 'undo-timing', key: string): Promise<string | null> {
+const TIMING_OPS = ['fix-timing', 'undo-timing', 'fix-all-timing', 'stop-timing'];
+
+async function timingAction(deps: WebDeps, op: string, key: string): Promise<string | null> {
   if (!deps.checker) return 'the timing check is not running';
+  if (op === 'stop-timing') return deps.checker.stopFixes();
+  if (op === 'fix-all-timing') {
+    // "<how many the confirm page showed>:<the search it was for>"
+    const m = key.match(/^(\d+):([^]{0,100})$/);
+    return m ? deps.checker.requestFixAll(Number(m[1]), m[2]) : 'Fix all needs its confirm page';
+  }
   const id = Number(key);
   if (!Number.isSafeInteger(id) || id < 1) return 'no such subtitle in the timing list';
   return op === 'fix-timing' ? deps.checker.requestFix(id) : deps.checker.undo(id);

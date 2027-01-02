@@ -639,3 +639,140 @@ test('a file name as long as one can be is fixed, put back and undone like any o
   assert.equal(await t.checker.undo(fix.id), null);
   assert.equal(t.read(name), srt(late));
 });
+
+// A library of several films, each with its Arabic broken in its own way.
+function many(films: Record<string, Span[]>) {
+  const s = setup({ ar: arabic });
+  const entries = Object.entries(films).map(([title, ar], i) => {
+    const dir = path.join(s.root, 'movies', title);
+    mkdirSync(dir, { recursive: true });
+    const at = (ext: string) => path.join(dir, `${title}.${ext}`);
+    writeFileSync(at('mkv'), 'video');
+    writeFileSync(at('ar.srt'), srt(ar));
+    writeFileSync(at('en.srt'), srt(english, (n) => `Line ${n}`));
+    const subtitles = ['ar', 'en'].map((code2) => ({ code2, path: at(`${code2}.srt`), forced: false, hi: false }));
+    return { ...s.entry, key: `movie:${i + 10}`, id: i + 10, title, path: at('mkv'), subtitles };
+  });
+  s.library.replace({ series: [], entries }, 'ar');
+  const text = (title: string) => readFileSync(path.join(s.root, 'movies', title, `${title}.ar.srt`), 'utf8');
+  const state = (title: string) => s.timing.byPath(path.join(s.root, 'movies', title, `${title}.ar.srt`))!.state;
+  return { ...s, text, state };
+}
+
+const slow = move(arabic, (t) => (t * 23.976) / 25);
+
+test('Fix all fixes what moving lines puts right, and nothing else', async () => {
+  const s = many({ Late: late, Slow: slow, Other: other, Fine: arabic });
+  await s.look();
+  s.store.db.prepare("UPDATE timing_checks SET state = 'unsure' WHERE title = 'Slow'").run();
+  assert.deepEqual(s.timing.fixAllCounts(), { total: 1, kinds: [['shift', 1]], undone: 0 });
+  s.store.db.prepare("UPDATE timing_checks SET state = 'bad' WHERE title = 'Slow'").run();
+  assert.equal(s.timing.fixAllCounts().total, 2);
+  assert.equal(s.checker.requestFixAll(2, ''), null);
+  // A double click: the second press is no failure, and changes nothing.
+  assert.equal(s.checker.requestFixAll(2, ''), null);
+  assert.equal(s.timing.counts().queued, 2);
+  while (await s.checker.fixNext());
+  assert.match(s.checker.requestFixAll(2, '')!, /nothing left/);
+  assert.deepEqual(['Late', 'Slow', 'Other', 'Fine'].map(s.state), ['ok', 'ok', 'bad', 'ok']);
+  assert.equal(s.text('Other'), srt(other));
+  assert.equal(s.text('Fine'), srt(arabic));
+  // Each has its own copy and its own Undo.
+  const { fixes, total } = s.timing.fixes('fixed', 5);
+  assert.equal(total, 2);
+  for (const f of fixes) assert.equal(await s.checker.undo(f.id), null);
+  assert.equal(s.text('Late'), srt(late));
+  assert.equal(s.text('Slow'), srt(slow));
+});
+
+test('Fix all keeps to the search, and to the number that was confirmed', async () => {
+  const s = many({ 'Show A': late, 'Show B': late, Film: late });
+  await s.look();
+  assert.equal(s.timing.fixAllCounts('show').total, 2);
+  assert.match(s.checker.requestFixAll(1, 'show')!, /would now fix 2 subtitles, not 1/);
+  assert.equal(s.timing.counts().queued, 0);
+  assert.equal(s.checker.requestFixAll(2, 'show'), null);
+  while (await s.checker.fixNext());
+  assert.deepEqual(['Show A', 'Show B', 'Film'].map(s.state), ['ok', 'ok', 'bad']);
+  assert.equal(s.text('Film'), srt(late));
+});
+
+test('Stop takes the waiting ones back untouched, where they were', async () => {
+  const s = many({ A: late, B: late, C: late });
+  await s.look();
+  s.store.db.prepare("UPDATE timing_checks SET state = 'unsure' WHERE title = 'C'").run();
+  assert.equal(s.checker.requestFixAll(2, ''), null);
+  assert.equal(s.checker.requestFix(s.timing.list(['unsure'], 1).checks[0].id), null);
+  await s.checker.fixNext();
+  assert.equal(s.checker.stopFixes(), null);
+  assert.match(s.checker.stopFixes()!, /no fix is waiting/);
+  assert.equal(await s.checker.fixNext(), false);
+  assert.deepEqual(['A', 'B', 'C'].map(s.state), ['ok', 'bad', 'unsure']);
+  assert.equal(s.text('B'), srt(late));
+  assert.equal(s.text('C'), srt(late));
+});
+
+test('files still waiting when subfill restarts go on after it', async () => {
+  const s = many({ A: late, B: late });
+  await s.look();
+  s.checker.requestFixAll(2, '');
+  await s.checker.fixNext();
+  const next = s.make();
+  next.recover();
+  while (await next.fixNext());
+  assert.deepEqual(['A', 'B'].map(s.state), ['ok', 'ok']);
+});
+
+test('Fix all leaves a file whose fix was undone, until another file takes its place', async () => {
+  const s = many({ A: late, B: late });
+  await s.look();
+  s.checker.requestFixAll(2, '');
+  while (await s.checker.fixNext());
+  const mine = s.timing.fixes('fixed', 5).fixes.find((f) => f.title === 'A')!;
+  assert.equal(await s.checker.undo(mine.id), null);
+  await s.look();
+  assert.equal(s.state('A'), 'bad');
+  assert.deepEqual(s.timing.fixAllCounts(), { total: 0, kinds: [], undone: 1 });
+  assert.match(s.checker.requestFixAll(1, '')!, /nothing left/);
+  // By itself it can still be fixed.
+  await s.fix(s.timing.byPath(mine.path)!);
+  assert.equal(s.state('A'), 'ok');
+  assert.equal(await s.checker.undo(s.timing.fixes('fixed', 5, 'A').fixes[0].id), null);
+  writeFileSync(mine.path, srt(move(arabic, (t) => t + 9)));
+  await s.look();
+  assert.equal(s.timing.fixAllCounts().total, 1);
+});
+
+test('the disk going away while fixes wait loses no finding', async () => {
+  const s = many({ A: late, B: late });
+  await s.look();
+  s.checker.requestFixAll(2, '');
+  renameSync(s.root, `${s.root}-away`);
+  while (await s.checker.fixNext());
+  renameSync(`${s.root}-away`, s.root);
+  assert.deepEqual([s.timing.counts().bad, s.timing.fixes('fixed', 5).total], [2, 0]);
+  assert.match(s.timing.list(['bad'], 1).checks[0].note!, /cannot be found right now/);
+  assert.equal(s.checker.requestFixAll(2, ''), null);
+  while (await s.checker.fixNext());
+  assert.equal(s.timing.counts().ok, 2);
+});
+
+test('a Bazarr that does not answer is asked once, not for every file', async () => {
+  const s = many({ A: late, B: late, C: late });
+  await s.look();
+  let asked = 0;
+  s.bazarr.rules = async () => (asked++, Promise.reject(new Error('timed out')));
+  s.checker.requestFixAll(3, '');
+  while (await s.checker.fixNext());
+  assert.equal(asked, 1);
+  const { fixes } = s.timing.fixes('fixed', 5);
+  assert.equal(fixes.length, 3);
+  for (const f of fixes) assert.match(f.what!, /could not be asked/);
+});
+
+test('a search means what was typed, signs and all', async () => {
+  const s = many({ '100% Wolf': late, Snake_Case: late, Film: late });
+  await s.look();
+  const found = (q: string) => s.timing.fixAllCounts(q).total;
+  assert.deepEqual(['%', '_', '100%', 'e_c', '\\', 'FILM', ''].map(found), [1, 1, 1, 1, 0, 1, 3]);
+});
