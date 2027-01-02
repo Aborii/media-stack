@@ -58,17 +58,12 @@ else
   tg_backup() { :; }
   echo "  notify-telegram.sh missing at $TG_HELPER - this run will not be reported" >&2
 fi
-# The size the archive is meant to stay under. Passing it still delivers - the
-# receiver's hard cap is 8 GB - but it posts a warning, so the growth is found
-# and trimmed while there is still room. Both earlier times the archive grew
-# past 4 GB (a Docker registry cache, then Jellyfin's caches) it was only
-# noticed when the receiver was about to refuse it.
-#
-# 6.5G since the move to the mini, where the archive also carries a busier
-# login home and is about 5.6G after trimming. At 4G it warned every night,
-# and a warning that always fires is one nobody reads. 6.5G still leaves 1.5G
-# of growth to notice before the 8G cap refuses it.
-WARN_BYTES=${WARN_BYTES:-$((6656 * 1024 * 1024))}
+# The PC refuses anything over RECEIVER_MAX_BYTES (MAX_BYTES in
+# receiver/backup-receiver.js; change both together), and WARN_BYTES posts a
+# warning well before that, so growth is trimmed while backups still arrive.
+# The archive is about 8.3G after the excludes below.
+RECEIVER_MAX_BYTES=${RECEIVER_MAX_BYTES:-$((16 * 1024 * 1024 * 1024))}
+WARN_BYTES=${WARN_BYTES:-$((12 * 1024 * 1024 * 1024))}
 HOST=$(hostname)
 stage="checking the destination"
 problems=()
@@ -365,12 +360,17 @@ else
 fi
 
 # Installs, package stores and caches in the login home rebuild themselves, and
-# on the mini they made the archive outgrow the PC's 8G limit: node_modules in
+# on the mini they made the archive outgrow the PC's limit, 8G then: node_modules in
 # ~/dev (~5G), the pnpm store (3.8G), code-server's install and extensions
 # (3G), Node under nvm and Claude Code's old versions. The sources, git
 # history, .claude, ~/scratch, code-server's User/ (settings, keybindings,
 # local history) and media-stack's gitignored docker-compose.env all stay; the
 # extension list is kept in system-state.
+# The Android SDK, Gradle's and Rust's downloads and the MyClaude app builds
+# are made again from their sources. They took the archive from 7.5G to 15G in
+# late December and the PC refused every one. backups/pre-update-* are the
+# rollback copies from a container update; they stay on this machine only. The
+# database dumps beside them in ~/backups are still archived.
 # 'home/aborii/*/node_modules': tar's * crosses slashes, so this is every
 # node_modules under home at any depth, and none anywhere else.
 sys_excludes=(
@@ -387,6 +387,13 @@ sys_excludes=(
   --exclude='home/aborii/.local/lib/code-server-*'
   --exclude=home/aborii/.local/share/claude/versions
   --exclude=home/aborii/.nvm
+  --exclude=home/aborii/Android
+  --exclude=home/aborii/.gradle/caches
+  --exclude=home/aborii/.gradle/wrapper
+  --exclude=home/aborii/.rustup
+  --exclude=home/aborii/.cargo/registry
+  --exclude=home/aborii/myclaude-builds
+  --exclude='home/aborii/backups/pre-update-*'
 )
 # Built under a name the flush does not look at, and renamed only once its
 # checksum exists. Written straight to the final name, the 30-minute flush
@@ -412,9 +419,14 @@ if [ "$rc" -le 1 ] && sha256sum "$BUILDING" | awk '{print $1}' > "$ARCHIVE.sha25
   # below hangs for an hour.
   if [ "$size" -gt "$WARN_BYTES" ]; then
     note "ARCHIVE IS OVER $(numfmt --to=iec "$WARN_BYTES") - find what grew"
+    if [ "$size" -gt "$RECEIVER_MAX_BYTES" ]; then
+      fate="The PC will REFUSE it: it accepts up to $(numfmt --to=iec "$RECEIVER_MAX_BYTES")."
+    else
+      fate="It will still be delivered - the PC accepts up to $(numfmt --to=iec "$RECEIVER_MAX_BYTES")."
+    fi
     tg_backup "Backup WARNING on $HOST: the archive is $(numfmt --to=iec "$size"), over the $(numfmt --to=iec "$WARN_BYTES") line.
 $(basename "$ARCHIVE")
-It will still be delivered - the PC accepts up to 8G - but something in appdata or the login home grew. Compare it with an older archive and exclude whatever rebuilds itself."
+$fate Something in appdata or the login home grew. Compare it with an older archive and exclude whatever rebuilds itself."
   fi
 else
   rm -f -- "$BUILDING" "$ARCHIVE.sha256"
